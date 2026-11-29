@@ -495,22 +495,61 @@ impl ScalarUDFImpl for ObisNormalise {
 ///
 /// Null for a code with no direction **and** for a null code: SQL has one null,
 /// and a sentinel for the other would be a value a reader has to know about.
-#[derive(Debug, PartialEq, Eq, Hash)]
+///
+/// # `obis_lastgang_direction(code)`, the narrower question
+///
+/// [`ObisDirection::lastgang`] is `ObisCode::lastgang_direction`: the direction
+/// of an electricity **Wirkarbeit Lastgang** (`1-0:1.29.x`, `1-0:2.29.x`), null
+/// for everything else — a register total and a Blindarbeit Lastgang included.
+/// It is not `obis_is_lastgang(c) AND obis_direction(c)`: that conjunction is a
+/// rule upstream never states, as `obis_is_energy` would be.
+#[derive(Debug)]
 pub struct ObisDirection {
+    name: &'static str,
+    direction: fn(ObisCode) -> Option<Direction>,
     signature: Signature,
 }
 
+// By the SQL name, as `ObisPredicate`: the name is the function's identity in a
+// session, and a function pointer's address is not stable enough to compare.
+impl PartialEq for ObisDirection {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+impl Eq for ObisDirection {}
+impl std::hash::Hash for ObisDirection {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
+}
+
 impl Default for ObisDirection {
+    /// `obis_direction`: value group C, for any electricity code.
     fn default() -> Self {
+        Self::new("obis_direction", ObisCode::direction)
+    }
+}
+
+impl ObisDirection {
+    fn new(name: &'static str, direction: fn(ObisCode) -> Option<Direction>) -> Self {
         Self {
+            name,
+            direction,
             signature: Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
         }
+    }
+
+    /// `obis_lastgang_direction`: the direction of a Wirkarbeit Lastgang only.
+    #[must_use]
+    pub fn lastgang() -> Self {
+        Self::new("obis_lastgang_direction", ObisCode::lastgang_direction)
     }
 }
 
 impl ScalarUDFImpl for ObisDirection {
     fn name(&self) -> &str {
-        "obis_direction"
+        self.name
     }
     fn signature(&self) -> &Signature {
         &self.signature
@@ -523,7 +562,7 @@ impl ScalarUDFImpl for ObisDirection {
         let (_, codes) = as_obis(&args)?;
         let out: StringArray = codes
             .iter()
-            .map(|c| c.and_then(ObisCode::direction).map(Direction::as_str))
+            .map(|c| c.and_then(self.direction).map(Direction::as_str))
             .collect();
         Ok(ColumnarValue::Array(Arc::new(out)))
     }
@@ -1165,6 +1204,7 @@ pub fn all() -> Vec<ScalarUDF> {
         ScalarUDF::from(ObisTariffRegister::default()),
         ScalarUDF::from(ObisNormalise::default()),
         ScalarUDF::from(ObisDirection::default()),
+        ScalarUDF::from(ObisDirection::lastgang()),
         ScalarUDF::from(EicRegelzone::default()),
         ScalarUDF::from(EicObjectType::default()),
         ScalarUDF::from(EicNormalise::default()),
@@ -1935,6 +1975,73 @@ mod tests {
         // `NOT obis_is_import(...)` would have swept it in with the feed-in.
         assert_eq!(value("blind"), None);
         assert_eq!(value("nothing"), None);
+    }
+
+    /// The `Utf8` answer of a one-row, one-column query, or `None` for null.
+    async fn one_utf8(sql: &str) -> Option<String> {
+        use crate::arrow::array::AsArray;
+        let batches = ctx().sql(sql).await.unwrap().collect().await.unwrap();
+        let c = batches[0].column(0).as_string::<i32>();
+        (!c.is_null(0)).then(|| c.value(0).to_string())
+    }
+
+    #[tokio::test]
+    async fn obis_lastgang_direction_answers_only_a_wirkarbeit_lastgang() {
+        for (code, expected) in [
+            ("1-0:1.29.0", Some("IMPORT")),
+            ("1-0:2.29.0", Some("EXPORT")),
+            // `obis_direction` answers 'IMPORT' for the register total; the
+            // Blindarbeit Lastgang is a Lastgang with no active direction.
+            ("1-0:1.8.0", None),
+            ("1-0:3.29.0", None),
+            ("7-0:3.0.0", None),
+        ] {
+            assert_eq!(
+                one_utf8(&format!("SELECT obis_lastgang_direction('{code}')"))
+                    .await
+                    .as_deref(),
+                expected,
+                "{code}"
+            );
+        }
+        assert_eq!(
+            one_utf8("SELECT obis_lastgang_direction(CAST(NULL AS VARCHAR))").await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn obis_lastgang_direction_is_upstreams_answer() {
+        // The wrapper adds nothing: for every code, SQL says what
+        // `ObisCode::lastgang_direction` says, spelled `Direction::as_str`.
+        for code in [
+            "1-0:1.29.0",
+            "1-0:2.29.0",
+            "1-0:1.29.1",
+            "1-0:2.29.255",
+            "1-0:1.8.0",
+            "1-0:2.8.0",
+            "1-0:1.6.0",
+            "1-0:3.29.0",
+            "1-0:4.29.0",
+            "1-0:1.9.0",
+            "7-0:3.0.0",
+            "7-1:99.33.0",
+            "6-0:1.0.0",
+        ] {
+            let upstream = code
+                .parse::<ObisCode>()
+                .unwrap()
+                .lastgang_direction()
+                .map(Direction::as_str);
+            assert_eq!(
+                one_utf8(&format!("SELECT obis_lastgang_direction('{code}')"))
+                    .await
+                    .as_deref(),
+                upstream,
+                "{code}"
+            );
+        }
     }
 
     #[tokio::test]

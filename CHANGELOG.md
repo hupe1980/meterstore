@@ -2,6 +2,28 @@
 
 MeterStore is pre-1.0. Releases can change the Rust API and SQL schema.
 
+## [0.21.0] — 2026-11-29
+
+### Added
+
+- `obis_lastgang_direction(code)` in SQL: `'IMPORT'` for `1-0:1.29.x`,
+  `'EXPORT'` for `1-0:2.29.x`, null otherwise — `metering`'s
+  `ObisCode::lastgang_direction`.
+
+### Changed — breaking
+
+- `metering` 0.29. A consumer reaches the shared types through it:
+  `metering::jiff`, `metering::rust_decimal`, `metering::dec!`.
+- MeterStore no longer enables `rust_decimal/serde`. A consumer that relied on
+  it enables the feature itself.
+
+### Verification
+
+- `just deps` fails when the resolved graph enables `serde` on `rust_decimal`
+  or `jiff` 1, and names the crate that did.
+- Stored bytes are unchanged: the 0.21.0 stored-form record equals 0.20.0's.
+- 1099 tests pass (604 unit, 465 integration and 30 doc).
+
 ## [0.20.0] — 2026-11-29
 
 ### Added

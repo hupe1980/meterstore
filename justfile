@@ -219,12 +219,41 @@ deps:
     fi
     # It read the graph it expects: the catalogue's `sqlx` beside the hot tier's.
     for expected in "sqlx v0.8." "sqlx v0.9."; do
-      if ! echo "$versions" | grep -q "^$expected"; then
+      if ! grep -q "^$expected" <<< "$versions"; then
         echo "error: no $expected* in the all-features graph — the allowance above names a split that is not there; delete it" >&2
         exit 1
       fi
     done
     echo "single-sourced dependencies OK"
+    # No `serde` on `rust_decimal` or `jiff` 1: enabling it decides how every
+    # consumer's own values serialise. Read from the resolved graph, because
+    # defaults enable it without spelling it; normal edges, because a
+    # dev-dependency's features never reach a consumer.
+    jiff1=$(echo "$versions" | grep -E "^jiff v1\." | head -1 | cut -d' ' -f2)
+    [ -n "$jiff1" ] || { echo "error: no jiff 1.x in the all-features graph" >&2; exit 1; }
+    for spec in rust_decimal "jiff@${jiff1#v}"; do
+      if ! features=$(cargo tree --all-features -e normal,features -i "$spec" --prefix depth --no-dedupe 2>&1); then
+        echo "error: cargo tree failed for $spec, so nothing was checked:" >&2
+        echo "$features" >&2
+        exit 1
+      fi
+      # A here-string: under `pipefail`, a pipe into `grep -q` reports a match
+      # as a failure once the writer takes SIGPIPE.
+      if grep -qE '^1[a-z_]+ feature "serde"$' <<< "$features"; then
+        # The packages directly beneath one of the crate's own feature lines
+        # are the declarations that turned it on.
+        enablers=$(printf '%s\n' "$features" \
+          | awk '/^1[a-z_]+ feature "serde"$/ { f = 1; print; next } f && /^1/ { f = 0 } f' \
+          | awk '/^[0-9]+[A-Za-z0-9_-]+ feature / { prev = $0; next }
+                 { if (prev ~ /^[0-9]+(rust_decimal|jiff) feature /) { sub(/^[0-9]+/, ""); print $1 } prev = $0 }' \
+          | sort -u)
+        echo "error: ${spec%@*}'s serde feature is enabled, by: $(echo $enablers)" >&2
+        echo "  That decides how every consumer's own ${spec%@*} values serialise. Declare the" >&2
+        echo "  dependency with default-features = false and state representations on fields." >&2
+        exit 1
+      fi
+    done
+    echo "no serde feature on rust_decimal or jiff ${jiff1} OK"
 
 # Licence and advisory policy. Every exception in deny.toml carries a reason.
 #

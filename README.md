@@ -126,7 +126,7 @@ An interrupted multi-round append reports confirmed effects through
 |---|---|---|
 | Rust | 1.95 | Minimum supported toolchain |
 | PostgreSQL | **15 or later** | Integration-tested on 15 and 18 |
-| `metering` | **0.28** | The domain layer that supplies MeterStore's public measurement types and its date-time stack (`jiff` 1, re-exported as `metering::jiff`) |
+| `metering` | **0.29** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
 | Apache Iceberg | format v2 | [Deliberately not v3](https://hupe1980.github.io/meterstore/docs/architecture/#format-version) |
 
 The default features support SQL and REST Iceberg catalogs. Enable `s3tables`
@@ -169,7 +169,7 @@ and the **tiering boundary**.
 
 ## 📊 Status
 
-**1097 tests** — unit, property, doc and integration against real PostgreSQL 18 and
+**1099 tests** — unit, property, doc and integration against real PostgreSQL 18 and
 a real Iceberg warehouse, plus an independently implemented correctness oracle
 over generated workloads:
 

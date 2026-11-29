@@ -218,8 +218,10 @@ fn the_features_this_crate_turns_on_for_a_consumer_are_only_additive() {
     // `rust_decimal` is in the graph (sqlx encodes with it, and `value` is one).
     // What must not be in the graph is a *serde* feature on it, which is what
     // would decide the representation of every `Decimal` a consumer owns.
-    // Cargo does not record enabled features in the lockfile, so this is checked
-    // where it can be: nothing in this workspace asks for one.
+    // Cargo does not record enabled features in the lockfile, so the resolved
+    // graph is read where it exists: `just deps` fails when anything turns on
+    // `serde` for `rust_decimal` or `jiff` 1, defaults included, and names the
+    // crate that did.
     let manifest = std::fs::read_to_string(crate_root().join("Cargo.toml")).expect("Cargo.toml");
     let metering_line = manifest
         .lines()

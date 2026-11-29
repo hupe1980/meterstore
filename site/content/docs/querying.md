@@ -437,6 +437,7 @@ SELECT malo_id, SUM(value)
 |---|---|
 | `obis_direction` | `'IMPORT'`, `'EXPORT'` or **null**. Value group **C**, and only for electricity |
 | `obis_is_import` / `obis_is_export` | The same rule as two booleans, for a `WHERE` clause |
+| `obis_lastgang_direction` | `'IMPORT'` for `1-0:1.29.x`, `'EXPORT'` for `1-0:2.29.x`, **null** for everything else: the Wirkarbeit Lastgang and its direction in one call |
 | `obis_is_reactive` | Blindarbeit — C = 3…8, the four quadrants included |
 | `obis_is_lastgang` / `obis_is_zaehlerstand` / `obis_is_vorschub` / `obis_is_maximum` | Messart. D = 29 / 8 / 9 / 6 |
 | `obis_is_fehlerregister` / `obis_is_total_register` | E = 63 is a fault counter; E = 0 is the total |
@@ -462,6 +463,22 @@ GROUP BY 1;
 The strings are `metering::Direction`'s `serde` tags, so they compare literally
 with a JSON payload. `metering::billing::aggregation::sum_by_direction` is the
 Rust counterpart.
+
+### Interval energy by direction: `obis_lastgang_direction`
+
+Splitting a bidirectional Zählpunkt's quarter-hours into Bezug and Einspeisung
+is one call:
+
+```sql
+SELECT obis_lastgang_direction(obis_code) AS direction, SUM(value) AS kwh
+FROM readings
+WHERE obis_lastgang_direction(obis_code) IS NOT NULL
+GROUP BY 1;
+```
+
+It is `metering`'s `ObisCode::lastgang_direction`, narrower than
+`obis_direction`: a register total (`1-0:1.8.0`) and a Blindarbeit Lastgang
+(`1-0:3.29.0`) are null.
 
 **There is no `obis_is_energy`**: composing a domain rule in the storage layer
 starts a second implementation. Spell out the three predicates as above. The

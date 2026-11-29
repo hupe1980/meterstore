@@ -10,7 +10,7 @@ weight = 1
 |---|---|---|
 | Rust | 1.95 | Minimum supported toolchain |
 | PostgreSQL | **15 or later** | Integration-tested on 15 and 18 |
-| `metering` | **0.28** | The domain layer that supplies MeterStore's public measurement types and its date-time stack (`jiff` 1, re-exported as `metering::jiff`) |
+| `metering` | **0.29** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
 | Apache Iceberg | format v2 | Deliberately not v3 — see [Architecture](@/docs/architecture.md#format-version) |
 
 MeterStore needs no server configuration, no restart and no superuser — which is
