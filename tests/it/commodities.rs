@@ -18,13 +18,14 @@
 
 #![cfg(feature = "testkit")]
 
+use crate::ts;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use metering::series::interval::{Sparte, Unit};
 use meterstore::encode::StoredSeries;
 use meterstore::testkit::{MeteringWorkload, Oracle, TestHarness};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// A store holding `workload`'s output, with the first day archived.
 ///
@@ -36,7 +37,7 @@ async fn split_store(workload: &MeteringWorkload) -> (TestHarness, meterstore::M
 
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -49,7 +50,7 @@ async fn split_store(workload: &MeteringWorkload) -> (TestHarness, meterstore::M
 
     store
         .admin()
-        .archive(from + Duration::days(2), 1)
+        .archive(from + SignedDuration::from_hours(24 * 2), 1)
         .await
         .expect("archive");
 
@@ -189,9 +190,9 @@ async fn a_mixed_portfolio_sums_per_unit_and_never_across_them() {
     // a dimensionless number before `unit` existed. Grouping by it is what makes
     // the answer mean anything.
     let harness = TestHarness::start().await.expect("harness");
-    let to = START + Duration::days(2);
+    let to = START + SignedDuration::from_hours(24 * 2);
     harness
-        .ensure_partitions(START, to + Duration::days(1))
+        .ensure_partitions(START, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(START).await.expect("watermark");
@@ -244,10 +245,10 @@ async fn a_mixed_portfolio_sums_per_unit_and_never_across_them() {
 
 /// One gas quarter-hour, valued so a mis-bucketed interval is arithmetically
 /// visible rather than merely miscounted.
-fn gas_quarter(from: OffsetDateTime, value: i64) -> metering::series::interval::MeterInterval {
+fn gas_quarter(from: Timestamp, value: i64) -> metering::series::interval::MeterInterval {
     metering::MeterInterval::new(
         from,
-        from + Duration::minutes(15),
+        from + SignedDuration::from_mins(15),
         rust_decimal::Decimal::new(value, 0),
         metering::QualityFlag::Measured,
     )
@@ -256,11 +257,12 @@ fn gas_quarter(from: OffsetDateTime, value: i64) -> metering::series::interval::
 }
 
 /// A gas delivery covering `[from, to)` at the quarter-hour.
-fn gas_series(malo: &str, from: OffsetDateTime, to: OffsetDateTime, value: i64) -> StoredSeries {
-    let intervals: Vec<_> = std::iter::successors(Some(from), |t| Some(*t + Duration::minutes(15)))
-        .take_while(|t| *t < to)
-        .map(|t| gas_quarter(t, value))
-        .collect();
+fn gas_series(malo: &str, from: Timestamp, to: Timestamp, value: i64) -> StoredSeries {
+    let intervals: Vec<_> =
+        std::iter::successors(Some(from), |t| Some(*t + SignedDuration::from_mins(15)))
+            .take_while(|t| *t < to)
+            .map(|t| gas_quarter(t, value))
+            .collect();
 
     let mut series = meterstore::delivery::MeasurementSeries::new(
         malo.parse().expect("a valid MaLo-ID"),
@@ -296,11 +298,11 @@ async fn a_gas_delivery_scoped_to_its_real_bilanzierungsmonat_is_accepted() {
     //
     // 01:00 UTC on 1 March is 02:00 local: March by the calendar, still the
     // Gastag of February.
-    let straddling = datetime!(2026-03-01 1:00 UTC);
+    let straddling = ts("2026-03-01T01:00Z");
     let series = gas_series(
         "10000000009",
         straddling,
-        straddling + Duration::hours(1),
+        straddling + SignedDuration::from_hours(1),
         7,
     );
 
@@ -313,8 +315,8 @@ async fn a_gas_delivery_scoped_to_its_real_bilanzierungsmonat_is_accepted() {
     let harness = TestHarness::start().await.expect("harness");
     harness
         .ensure_partitions(
-            straddling - Duration::days(1),
-            straddling + Duration::days(1),
+            straddling - SignedDuration::from_hours(24),
+            straddling + SignedDuration::from_hours(24),
         )
         .await
         .expect("partitions");
@@ -331,7 +333,7 @@ async fn a_gas_delivery_scoped_to_its_real_bilanzierungsmonat_is_accepted() {
     let mut wrong = gas_series(
         "10000000009",
         straddling,
-        straddling + Duration::hours(1),
+        straddling + SignedDuration::from_hours(1),
         7,
     );
     wrong.version = meterstore::ScopedVersion::new(
@@ -353,12 +355,12 @@ async fn a_gas_lastgang_groups_onto_the_gastag_not_the_calendar_day() {
     // by the gas day they are 96 and 96; grouped by the calendar day they are
     // 72, 96 and 24 — three buckets, two of them fractions of a day, and every
     // one of them a number a Bilanzkreis would be settled on.
-    let first = datetime!(2026-07-15 4:00 UTC); // 06:00 CEST
-    let last = first + Duration::days(2);
+    let first = ts("2026-07-15T04:00Z"); // 06:00 CEST
+    let last = first + SignedDuration::from_hours(24 * 2);
 
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(first, last + Duration::days(1))
+        .ensure_partitions(first, last + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(first).await.expect("watermark");
@@ -429,12 +431,12 @@ async fn gas_completeness_puts_the_long_day_on_the_saturday() {
     // the 25th. A report on calendar days would call the Saturday four in
     // surplus and the Sunday four short: two findings, on a channel with
     // nothing wrong with it.
-    let first = datetime!(2026-10-24 4:00 UTC); // 06:00 CEST, Saturday
-    let last = datetime!(2026-10-26 5:00 UTC); // 06:00 CET, Monday
+    let first = ts("2026-10-24T04:00Z"); // 06:00 CEST, Saturday
+    let last = ts("2026-10-26T05:00Z"); // 06:00 CET, Monday
 
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(first, last + Duration::days(1))
+        .ensure_partitions(first, last + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(first).await.expect("watermark");
@@ -465,12 +467,12 @@ async fn gas_completeness_puts_the_long_day_on_the_saturday() {
 #[tokio::test]
 async fn a_gap_in_a_gas_day_is_still_found() {
     // The other direction: the Gastag boundary must not become a place gaps hide.
-    let first = datetime!(2026-10-24 4:00 UTC);
-    let last = datetime!(2026-10-26 5:00 UTC);
+    let first = ts("2026-10-24T04:00Z");
+    let last = ts("2026-10-26T05:00Z");
 
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(first, last + Duration::days(1))
+        .ensure_partitions(first, last + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(first).await.expect("watermark");
@@ -478,13 +480,13 @@ async fn a_gap_in_a_gas_day_is_still_found() {
 
     // Everything except the last hour of the long Saturday Gastag — four
     // intervals that end at 06:00 local on the Sunday.
-    let cut = datetime!(2026-10-25 4:00 UTC);
+    let cut = ts("2026-10-25T04:00Z");
     harness
         .ingest(
             &store,
             &[
                 gas_series("10000000009", first, cut, 4),
-                gas_series("10000000009", datetime!(2026-10-25 5:00 UTC), last, 4),
+                gas_series("10000000009", ts("2026-10-25T05:00Z"), last, 4),
             ],
         )
         .await
@@ -496,7 +498,7 @@ async fn a_gap_in_a_gas_day_is_still_found() {
     assert_eq!(row.surplus, 0);
     assert_eq!(
         row.first_gap,
-        Some(time::macros::date!(2026 - 10 - 24)),
+        Some(jiff::civil::date(2026, 10, 24)),
         "and attributed to the Gastag that began on the Saturday"
     );
 }

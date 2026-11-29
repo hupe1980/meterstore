@@ -6,6 +6,26 @@
 
 use std::result::Result as StdResult;
 
+/// One reading's interval slot, named the way the store keys it.
+///
+/// The stored column text, like [`Displacement`](crate::session::Displacement)'s
+/// fields, plus the slot's interval start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Slot {
+    /// Marktlokation.
+    pub malo_id: String,
+    /// The measured channel, canonical.
+    pub obis_code: String,
+    /// Interval start.
+    pub from: jiff::Timestamp,
+}
+
+impl std::fmt::Display for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {} at {}", self.malo_id, self.obis_code, self.from)
+    }
+}
+
 /// Convenience alias used throughout the crate.
 pub type Result<T> = StdResult<T, Error>;
 
@@ -79,10 +99,16 @@ pub enum Error {
         detail: String,
     },
 
-    /// The reading's scoped version differs from the correction's expected predecessor.
-    /// Read its current delivery before deciding whether the correction still applies.
-    #[error("the expected predecessor {expected:?} differs from the current version {actual:?}")]
+    /// A slot's scoped version differs from the correction's expected predecessor.
+    /// Nothing in the correction was written. Read the named slot's current
+    /// delivery before deciding whether the correction still applies.
+    #[error(
+        "reading {slot}: the expected predecessor {expected:?} differs from the current \
+         version {actual:?}; nothing was written"
+    )]
     PredecessorMismatch {
+        /// The stale slot.
+        slot: Box<Slot>,
         /// The caller's observed version.
         expected: crate::ScopedVersion,
         /// The winner at this reading's full identity, or `None` for an absent slot.
@@ -116,9 +142,9 @@ pub enum Error {
         /// Table the window belongs to.
         table: String,
         /// The window's start.
-        from: time::OffsetDateTime,
+        from: jiff::Timestamp,
         /// The window's exclusive end.
-        to: time::OffsetDateTime,
+        to: jiff::Timestamp,
     },
 
     /// An erasure entered through a reference the retention sweep expired.
@@ -138,7 +164,7 @@ pub enum Error {
         /// The reference the request named.
         reference: String,
         /// When the sweep expired it.
-        expired_at: time::OffsetDateTime,
+        expired_at: jiff::Timestamp,
     },
 
     /// A suppression tombstone prevents registration of the identifier.
@@ -487,7 +513,12 @@ impl Error {
                 table: table.clone(),
                 detail: detail.clone(),
             },
-            Self::PredecessorMismatch { expected, actual } => Self::PredecessorMismatch {
+            Self::PredecessorMismatch {
+                slot,
+                expected,
+                actual,
+            } => Self::PredecessorMismatch {
+                slot: slot.clone(),
                 expected: expected.clone(),
                 actual: actual.clone(),
             },

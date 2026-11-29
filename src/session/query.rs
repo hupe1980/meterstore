@@ -488,6 +488,7 @@ fn walk(plan: &Arc<dyn ExecutionPlan>, found: &mut Vec<Tier>) {
 mod tests {
     use super::*;
     use crate::arrow::datatypes::{DataType, Field, Schema};
+    use crate::ts;
 
     fn empty(tiers: Vec<Tier>) -> QueryResult {
         let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
@@ -496,7 +497,7 @@ mod tests {
             schema,
             vec![(
                 "readings_versions".to_string(),
-                TieringWatermark::new(time::macros::datetime!(2026-07-20 00:00 UTC)),
+                TieringWatermark::new(ts("2026-07-20T00:00Z")),
             )],
             tiers,
             ReadMode::Unified,
@@ -522,10 +523,7 @@ mod tests {
     #[test]
     fn the_watermark_travels_with_the_rows() {
         let r = empty(vec![Tier::Cold]);
-        assert_eq!(
-            r.watermark().get(),
-            time::macros::datetime!(2026-07-20 00:00 UTC)
-        );
+        assert_eq!(r.watermark().get(), ts("2026-07-20T00:00Z"));
     }
 
     #[test]
@@ -563,7 +561,7 @@ mod tests {
             schema,
             vec![(
                 "readings_versions".to_string(),
-                TieringWatermark::new(time::macros::datetime!(2026-07-20 00:00 UTC)),
+                TieringWatermark::new(ts("2026-07-20T00:00Z")),
             )],
             vec![Tier::Cold],
             ReadMode::Unified,

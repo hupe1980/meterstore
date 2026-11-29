@@ -13,20 +13,20 @@
 #![cfg(feature = "testkit")]
 
 use datafusion::common::ScalarValue;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::arrow::datatypes::{DataType, Field};
 use meterstore::config::TableConfig;
 use meterstore::encode::StoredSeries;
 use meterstore::testkit::{MeteringWorkload, TestHarness};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// A tenant-scoped table: one identity column, as a multi-operator deployment
 /// declares it.
 fn tenanted() -> meterstore::ValidatedTableConfig {
     TableConfig::new(TestHarness::TABLE)
-        .settlement_lag(Duration::days(1))
+        .settlement_lag(SignedDuration::from_hours(24))
         .identity_column(Field::new("tenant", DataType::Utf8, false))
         .build()
         .expect("config")
@@ -46,7 +46,7 @@ fn for_tenant(workload: &MeteringWorkload, tenant: &str) -> Vec<StoredSeries> {
 async fn two_tenants() -> TestHarness {
     let harness = TestHarness::with_config(tenanted()).await.expect("harness");
     harness
-        .ensure_partitions(START, START + Duration::days(4))
+        .ensure_partitions(START, START + SignedDuration::from_hours(24 * 4))
         .await
         .expect("partitions");
     harness.seed_watermark(START).await.expect("watermark");
@@ -70,7 +70,7 @@ async fn two_tenants() -> TestHarness {
 
     store
         .admin()
-        .archive(START + Duration::days(2), 1)
+        .archive(START + SignedDuration::from_hours(24 * 2), 1)
         .await
         .expect("archive");
 

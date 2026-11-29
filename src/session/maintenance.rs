@@ -32,7 +32,8 @@
 //! itself never reads a clock — it routes on `from`, a data value — so the only
 //! thing wall time decides is *when* a window becomes eligible.
 
-use time::{Duration, OffsetDateTime};
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use tracing::{info, warn};
 
 use crate::error::Result;
@@ -223,7 +224,7 @@ pub const RETENTION_LABEL: &str = "<retention>";
 pub struct Maintenance {
     /// The tables this loop maintains, in the order they are visited.
     stores: Vec<crate::session::MeterStore>,
-    interval: Duration,
+    interval: SignedDuration,
     max_windows: usize,
     expire_snapshots: bool,
     retention: Option<RetentionSweep>,
@@ -243,7 +244,7 @@ struct RetentionSweep {
 impl Maintenance {
     /// Default cadence: often enough that a daily window is archived promptly
     /// without the job being the thing that wakes the database up.
-    pub const DEFAULT_INTERVAL: Duration = Duration::minutes(15);
+    pub const DEFAULT_INTERVAL: SignedDuration = SignedDuration::from_mins(15);
 
     /// How many windows one cycle will catch up at most.
     ///
@@ -300,7 +301,7 @@ impl Maintenance {
     }
 
     /// How often [`spawn`](Self::spawn) runs a cycle.
-    pub fn interval(mut self, interval: Duration) -> Self {
+    pub fn interval(mut self, interval: SignedDuration) -> Self {
         self.interval = interval;
         self
     }
@@ -388,7 +389,7 @@ impl Maintenance {
     ///
     /// [`healthy`](MaintenanceOutcome::healthy) is false while any table failed,
     /// so a caller checking only that still notices.
-    pub async fn run_once(&self, now: OffsetDateTime) -> Result<MaintenanceOutcome> {
+    pub async fn run_once(&self, now: Timestamp) -> Result<MaintenanceOutcome> {
         let mut tables = Vec::with_capacity(self.stores.len());
         for store in &self.stores {
             // **A failing table does not end the cycle.** The tables share
@@ -469,7 +470,7 @@ impl Maintenance {
     async fn run_table(
         &self,
         store: &crate::session::MeterStore,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<TableMaintenance> {
         let archival = store.admin().archive(now, self.max_windows).await?;
 
@@ -521,7 +522,7 @@ impl Maintenance {
     pub fn spawn(self) -> MaintenanceHandle {
         let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
         let period = std::time::Duration::from_secs(
-            u64::try_from(self.interval.whole_seconds().max(1)).unwrap_or(900),
+            u64::try_from(self.interval.as_secs().max(1)).unwrap_or(900),
         );
         let tables = self.tables().join(", ");
 
@@ -538,7 +539,7 @@ impl Maintenance {
                     _ = ticker.tick() => {
                         // The clock is read here and nowhere deeper, so every
                         // decision in a cycle is made against one instant.
-                        let now = OffsetDateTime::now_utc();
+                        let now = Timestamp::now();
                         if let Err(e) = self.run_once(now).await {
                             warn!(tables = %tables, error = %e, "maintenance cycle failed; retrying next tick");
                         }
@@ -586,15 +587,11 @@ impl MaintenanceHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ts;
     use crate::watermark::{ArchivalWindow, TieringWatermark};
-    use time::macros::datetime;
 
     fn window() -> ArchivalWindow {
-        ArchivalWindow::new(
-            datetime!(2026-07-20 00:00 UTC),
-            datetime!(2026-07-21 00:00 UTC),
-        )
-        .unwrap()
+        ArchivalWindow::new(ts("2026-07-20T00:00Z"), ts("2026-07-21T00:00Z")).unwrap()
     }
 
     fn archived(rows: u64) -> ArchivalOutcome {
@@ -779,7 +776,7 @@ mod tests {
         // A cadence longer than the archival step would let the hot tier grow a
         // window at a time, and a zero window cap would make every cycle a
         // no-op with nothing reporting a failure.
-        assert!(Maintenance::DEFAULT_INTERVAL < Duration::DAY);
+        assert!(Maintenance::DEFAULT_INTERVAL < SignedDuration::from_hours(24));
         const { assert!(Maintenance::DEFAULT_MAX_WINDOWS >= 1) };
     }
 }

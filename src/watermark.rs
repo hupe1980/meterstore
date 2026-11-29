@@ -13,8 +13,7 @@
 
 use std::fmt;
 
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
+use jiff::Timestamp;
 
 use crate::error::{Error, Result};
 
@@ -52,12 +51,12 @@ pub const ARCHIVAL_STEP_PROPERTY: &str = "meterstore.archival_step";
 ///
 /// Whole seconds: a step is a partition width, and sub-second widths are refused
 /// long before this.
-pub fn step_to_property(step: time::Duration) -> String {
-    step.whole_seconds().to_string()
+pub fn step_to_property(step: jiff::SignedDuration) -> String {
+    step.as_secs().to_string()
 }
 
 /// Parse an archival step from [`ARCHIVAL_STEP_PROPERTY`].
-pub fn step_from_property(value: &str) -> Result<time::Duration> {
+pub fn step_from_property(value: &str) -> Result<jiff::SignedDuration> {
     let seconds: i64 = value
         .parse()
         .map_err(|_| Error::decode(ARCHIVAL_STEP_PROPERTY, format!("{value:?}")))?;
@@ -67,7 +66,7 @@ pub fn step_from_property(value: &str) -> Result<time::Duration> {
             format!("{value:?}: an archival step must be positive"),
         ));
     }
-    Ok(time::Duration::seconds(seconds))
+    Ok(jiff::SignedDuration::from_secs(seconds))
 }
 
 /// The snapshot summary property recording the archived row count.
@@ -107,28 +106,28 @@ pub enum Tier {
 
 /// The hot/cold boundary for one table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TieringWatermark(OffsetDateTime);
+pub struct TieringWatermark(Timestamp);
 
 impl TieringWatermark {
     /// A watermark at the Unix epoch — nothing has been archived yet.
     pub const fn empty() -> Self {
-        Self(OffsetDateTime::UNIX_EPOCH)
+        Self(Timestamp::UNIX_EPOCH)
     }
 
     /// Construct a watermark at the given instant.
-    pub const fn new(at: OffsetDateTime) -> Self {
+    pub const fn new(at: Timestamp) -> Self {
         Self(at)
     }
 
     /// The boundary instant.
-    pub const fn get(self) -> OffsetDateTime {
+    pub const fn get(self) -> Timestamp {
         self.0
     }
 
     /// Which tier an interval starting at `from` belongs to.
     ///
     /// This is the entire routing rule, and the only place it is written.
-    pub fn tier_for(self, from: OffsetDateTime) -> Tier {
+    pub fn tier_for(self, from: Timestamp) -> Tier {
         if from < self.0 { Tier::Cold } else { Tier::Hot }
     }
 
@@ -162,16 +161,16 @@ impl TieringWatermark {
         Ok(next)
     }
 
-    /// Serialize for the Iceberg snapshot summary.
-    pub fn to_property(self) -> Result<String> {
-        self.0
-            .format(&Rfc3339)
-            .map_err(|e| Error::encode(WATERMARK_PROPERTY, e.to_string()))
+    /// Serialize for the Iceberg snapshot summary, as RFC 3339.
+    #[must_use]
+    pub fn to_property(self) -> String {
+        self.0.to_string()
     }
 
     /// Parse from the Iceberg snapshot summary.
     pub fn from_property(value: &str) -> Result<Self> {
-        OffsetDateTime::parse(value, &Rfc3339)
+        value
+            .parse::<Timestamp>()
             .map(Self)
             .map_err(|e| Error::decode(WATERMARK_PROPERTY, format!("{value:?}: {e}")))
     }
@@ -179,10 +178,7 @@ impl TieringWatermark {
 
 impl fmt::Display for TieringWatermark {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0.format(&Rfc3339) {
-            Ok(s) => f.write_str(&s),
-            Err(_) => write!(f, "{:?}", self.0),
-        }
+        fmt::Display::fmt(&self.0, f)
     }
 }
 
@@ -193,13 +189,13 @@ impl fmt::Display for TieringWatermark {
 /// no query would look for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchivalWindow {
-    from: OffsetDateTime,
-    to: OffsetDateTime,
+    from: Timestamp,
+    to: Timestamp,
 }
 
 impl ArchivalWindow {
     /// Construct a window, rejecting empty or inverted ranges.
-    pub fn new(from: OffsetDateTime, to: OffsetDateTime) -> Result<Self> {
+    pub fn new(from: Timestamp, to: Timestamp) -> Result<Self> {
         if to <= from {
             return Err(Error::config(format!(
                 "archival window end {to} must be after start {from}"
@@ -209,12 +205,12 @@ impl ArchivalWindow {
     }
 
     /// Inclusive lower bound.
-    pub const fn from(self) -> OffsetDateTime {
+    pub const fn from(self) -> Timestamp {
         self.from
     }
 
     /// Exclusive upper bound.
-    pub const fn to(self) -> OffsetDateTime {
+    pub const fn to(self) -> Timestamp {
         self.to
     }
 
@@ -224,17 +220,14 @@ impl ArchivalWindow {
     }
 
     /// Whether an interval start falls inside this window.
-    pub fn contains(self, from: OffsetDateTime) -> bool {
+    pub fn contains(self, from: Timestamp) -> bool {
         from >= self.from && from < self.to
     }
 
     /// Format for the `archived_range` snapshot property.
-    pub fn to_property(self) -> Result<String> {
-        let f = |t: OffsetDateTime| {
-            t.format(&Rfc3339)
-                .map_err(|e| Error::encode(ARCHIVED_RANGE_PROPERTY, e.to_string()))
-        };
-        Ok(format!("{}/{}", f(self.from)?, f(self.to)?))
+    #[must_use]
+    pub fn to_property(self) -> String {
+        format!("{}/{}", self.from, self.to)
     }
 }
 
@@ -253,10 +246,10 @@ impl ArchivalWindow {
 /// back something that is *not* on the grid from a function whose entire job is
 /// to put it there, and the symptom — a window naming a partition nothing
 /// creates — surfaces nowhere near here.
-pub fn align_to_step(ts: OffsetDateTime, step: time::Duration) -> Result<OffsetDateTime> {
-    let secs = ts.unix_timestamp();
-    let step_s = step.whole_seconds().max(1);
-    OffsetDateTime::from_unix_timestamp(secs - secs.rem_euclid(step_s)).map_err(|e| {
+pub fn align_to_step(ts: Timestamp, step: jiff::SignedDuration) -> Result<Timestamp> {
+    let secs = ts.as_second();
+    let step_s = step.as_secs().max(1);
+    Timestamp::from_second(secs - secs.rem_euclid(step_s)).map_err(|e| {
         Error::config(format!(
             "cannot align {ts} to a step of {step_s} seconds: {e}"
         ))
@@ -276,14 +269,14 @@ pub fn align_to_step(ts: OffsetDateTime, step: time::Duration) -> Result<OffsetD
 /// * `step` — window size, which must equal the hot table's partition step.
 pub fn next_window(
     watermark: TieringWatermark,
-    now: OffsetDateTime,
-    settlement_lag: time::Duration,
-    step: time::Duration,
+    now: Timestamp,
+    settlement_lag: jiff::SignedDuration,
+    step: jiff::SignedDuration,
 ) -> Result<Option<ArchivalWindow>> {
-    if step <= time::Duration::ZERO {
+    if step <= jiff::SignedDuration::ZERO {
         return Err(Error::config("archival step must be positive"));
     }
-    if settlement_lag < time::Duration::ZERO {
+    if settlement_lag < jiff::SignedDuration::ZERO {
         return Err(Error::config("settlement lag must not be negative"));
     }
 
@@ -305,7 +298,7 @@ pub fn next_window(
              archival window would not correspond to a hot partition. The step of a \
              table that has already archived cannot be changed in place: create a new \
              table at the new step",
-            step.whole_seconds(),
+            step.as_secs(),
         )));
     }
 
@@ -321,10 +314,10 @@ pub fn next_window(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use time::Duration;
-    use time::macros::datetime;
+    use crate::ts;
+    use jiff::SignedDuration;
 
-    const DAY: Duration = Duration::DAY;
+    const DAY: SignedDuration = SignedDuration::from_hours(24);
 
     fn wm(s: &str) -> TieringWatermark {
         TieringWatermark::from_property(s).unwrap()
@@ -334,25 +327,25 @@ mod tests {
     fn tier_boundary_is_half_open() {
         // `from < watermark` is cold; `from >= watermark` is hot. The boundary
         // instant itself must be hot, or a row could belong to neither tier.
-        let w = TieringWatermark::new(datetime!(2026-07-20 00:00 UTC));
+        let w = TieringWatermark::new(ts("2026-07-20T00:00Z"));
 
-        assert_eq!(w.tier_for(datetime!(2026-07-19 23:59:59 UTC)), Tier::Cold);
-        assert_eq!(w.tier_for(datetime!(2026-07-20 00:00 UTC)), Tier::Hot);
-        assert_eq!(w.tier_for(datetime!(2026-07-20 00:00:01 UTC)), Tier::Hot);
+        assert_eq!(w.tier_for(ts("2026-07-19T23:59:59Z")), Tier::Cold);
+        assert_eq!(w.tier_for(ts("2026-07-20T00:00Z")), Tier::Hot);
+        assert_eq!(w.tier_for(ts("2026-07-20T00:00:01Z")), Tier::Hot);
     }
 
     #[test]
     fn empty_watermark_puts_everything_in_the_hot_tier() {
         let w = TieringWatermark::empty();
-        assert_eq!(w.tier_for(datetime!(1970-01-01 00:00 UTC)), Tier::Hot);
-        assert_eq!(w.tier_for(datetime!(2026-07-20 00:00 UTC)), Tier::Hot);
+        assert_eq!(w.tier_for(ts("1970-01-01T00:00Z")), Tier::Hot);
+        assert_eq!(w.tier_for(ts("2026-07-20T00:00Z")), Tier::Hot);
     }
 
     #[test]
     fn watermark_is_monotonic() {
-        let w = TieringWatermark::new(datetime!(2026-07-20 00:00 UTC));
-        let back = TieringWatermark::new(datetime!(2026-07-19 00:00 UTC));
-        let fwd = TieringWatermark::new(datetime!(2026-07-21 00:00 UTC));
+        let w = TieringWatermark::new(ts("2026-07-20T00:00Z"));
+        let back = TieringWatermark::new(ts("2026-07-19T00:00Z"));
+        let fwd = TieringWatermark::new(ts("2026-07-21T00:00Z"));
 
         assert!(!w.can_advance_to(back));
         assert!(w.can_advance_to(fwd));
@@ -373,8 +366,8 @@ mod tests {
 
     #[test]
     fn watermark_round_trips_through_the_snapshot_property() {
-        let w = TieringWatermark::new(datetime!(2026-07-20 12:34:56 UTC));
-        assert_eq!(wm(&w.to_property().unwrap()), w);
+        let w = TieringWatermark::new(ts("2026-07-20T12:34:56Z"));
+        assert_eq!(wm(&w.to_property()), w);
     }
 
     #[test]
@@ -385,7 +378,7 @@ mod tests {
 
     #[test]
     fn window_rejects_empty_and_inverted_ranges() {
-        let t = datetime!(2026-07-20 00:00 UTC);
+        let t = ts("2026-07-20T00:00Z");
         assert!(ArchivalWindow::new(t, t).is_err());
         assert!(ArchivalWindow::new(t, t - DAY).is_err());
         assert!(ArchivalWindow::new(t, t + DAY).is_ok());
@@ -393,56 +386,48 @@ mod tests {
 
     #[test]
     fn window_containment_is_half_open() {
-        let w = ArchivalWindow::new(
-            datetime!(2026-07-20 00:00 UTC),
-            datetime!(2026-07-21 00:00 UTC),
-        )
-        .unwrap();
+        let w = ArchivalWindow::new(ts("2026-07-20T00:00Z"), ts("2026-07-21T00:00Z")).unwrap();
 
-        assert!(w.contains(datetime!(2026-07-20 00:00 UTC)));
-        assert!(w.contains(datetime!(2026-07-20 23:59:59 UTC)));
-        assert!(!w.contains(datetime!(2026-07-21 00:00 UTC)));
-        assert!(!w.contains(datetime!(2026-07-19 23:59:59 UTC)));
+        assert!(w.contains(ts("2026-07-20T00:00Z")));
+        assert!(w.contains(ts("2026-07-20T23:59:59Z")));
+        assert!(!w.contains(ts("2026-07-21T00:00Z")));
+        assert!(!w.contains(ts("2026-07-19T23:59:59Z")));
     }
 
     #[test]
     fn window_resulting_watermark_is_its_exclusive_end() {
         // Guarantees the tiers stay disjoint and gapless across an advance.
-        let w = ArchivalWindow::new(
-            datetime!(2026-07-20 00:00 UTC),
-            datetime!(2026-07-21 00:00 UTC),
-        )
-        .unwrap();
+        let w = ArchivalWindow::new(ts("2026-07-20T00:00Z"), ts("2026-07-21T00:00Z")).unwrap();
         let next = w.resulting_watermark();
 
         assert_eq!(next.get(), w.to());
-        assert_eq!(next.tier_for(datetime!(2026-07-20 12:00 UTC)), Tier::Cold);
-        assert_eq!(next.tier_for(datetime!(2026-07-21 00:00 UTC)), Tier::Hot);
+        assert_eq!(next.tier_for(ts("2026-07-20T12:00Z")), Tier::Cold);
+        assert_eq!(next.tier_for(ts("2026-07-21T00:00Z")), Tier::Hot);
     }
 
     #[test]
     fn next_window_waits_until_a_full_step_is_below_the_horizon() {
-        let w = TieringWatermark::new(datetime!(2026-07-01 00:00 UTC));
-        let lag = Duration::days(7);
+        let w = TieringWatermark::new(ts("2026-07-01T00:00Z"));
+        let lag = SignedDuration::from_hours(24 * 7);
 
         // Horizon is 2026-07-01: the window [07-01, 07-02) ends after it.
-        let now = datetime!(2026-07-08 00:00 UTC);
+        let now = ts("2026-07-08T00:00Z");
         assert!(next_window(w, now, lag, DAY).unwrap().is_none());
 
         // Horizon is 2026-07-02: the window now closes exactly at the horizon.
-        let now = datetime!(2026-07-09 00:00 UTC);
+        let now = ts("2026-07-09T00:00Z");
         let got = next_window(w, now, lag, DAY).unwrap().unwrap();
-        assert_eq!(got.from(), datetime!(2026-07-01 00:00 UTC));
-        assert_eq!(got.to(), datetime!(2026-07-02 00:00 UTC));
+        assert_eq!(got.from(), ts("2026-07-01T00:00Z"));
+        assert_eq!(got.to(), ts("2026-07-02T00:00Z"));
     }
 
     #[test]
     fn next_window_never_reaches_into_the_settlement_lag() {
         // The whole point of the lag: late corrections must still find their
         // interval in the hot tier.
-        let w = TieringWatermark::new(datetime!(2026-07-01 00:00 UTC));
-        let now = datetime!(2026-07-09 12:00 UTC);
-        let lag = Duration::days(7);
+        let w = TieringWatermark::new(ts("2026-07-01T00:00Z"));
+        let now = ts("2026-07-09T12:00Z");
+        let lag = SignedDuration::from_hours(24 * 7);
 
         let win = next_window(w, now, lag, DAY).unwrap().unwrap();
         assert!(
@@ -453,9 +438,9 @@ mod tests {
 
     #[test]
     fn next_window_advances_one_step_at_a_time() {
-        let lag = Duration::ZERO;
-        let now = datetime!(2026-07-10 00:00 UTC);
-        let mut w = TieringWatermark::new(datetime!(2026-07-01 00:00 UTC));
+        let lag = SignedDuration::ZERO;
+        let now = ts("2026-07-10T00:00Z");
+        let mut w = TieringWatermark::new(ts("2026-07-01T00:00Z"));
 
         let mut windows = Vec::new();
         while let Some(win) = next_window(w, now, lag, DAY).unwrap() {
@@ -474,21 +459,21 @@ mod tests {
     #[test]
     fn alignment_matches_the_hot_tier_partition_bounds() {
         assert_eq!(
-            align_to_step(datetime!(2026-07-20 13:47:03 UTC), DAY).unwrap(),
-            datetime!(2026-07-20 00:00 UTC)
+            align_to_step(ts("2026-07-20T13:47:03Z"), DAY).unwrap(),
+            ts("2026-07-20T00:00Z")
         );
         assert_eq!(
-            align_to_step(datetime!(2026-07-20 00:00 UTC), DAY).unwrap(),
-            datetime!(2026-07-20 00:00 UTC)
+            align_to_step(ts("2026-07-20T00:00Z"), DAY).unwrap(),
+            ts("2026-07-20T00:00Z")
         );
         assert_eq!(
-            align_to_step(datetime!(2026-07-20 13:47 UTC), Duration::hours(6)).unwrap(),
-            datetime!(2026-07-20 12:00 UTC)
+            align_to_step(ts("2026-07-20T13:47Z"), SignedDuration::from_hours(6)).unwrap(),
+            ts("2026-07-20T12:00Z")
         );
         // `rem_euclid`, not `%`: a pre-epoch instant must round down too.
         assert_eq!(
-            align_to_step(datetime!(1969-12-31 13:00 UTC), DAY).unwrap(),
-            datetime!(1969-12-31 00:00 UTC)
+            align_to_step(ts("1969-12-31T13:00Z"), DAY).unwrap(),
+            ts("1969-12-31T00:00Z")
         );
     }
 
@@ -499,27 +484,32 @@ mod tests {
         // relation nothing creates, so each would look empty, the watermark
         // would advance over rows still in PostgreSQL, and they would be
         // stranded below it with nothing but `invariant_violations` to say so.
-        let misaligned = TieringWatermark::new(datetime!(2026-07-20 06:00 UTC));
-        let now = datetime!(2026-08-01 00:00 UTC);
+        let misaligned = TieringWatermark::new(ts("2026-07-20T06:00Z"));
+        let now = ts("2026-08-01T00:00Z");
 
-        let err = next_window(misaligned, now, Duration::ZERO, DAY).unwrap_err();
+        let err = next_window(misaligned, now, SignedDuration::ZERO, DAY).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("aligned"), "{msg}");
 
         // The same instant is aligned to a six-hour step, and that still works.
         assert!(
-            next_window(misaligned, now, Duration::ZERO, Duration::hours(6))
-                .unwrap()
-                .is_some()
+            next_window(
+                misaligned,
+                now,
+                SignedDuration::ZERO,
+                SignedDuration::from_hours(6)
+            )
+            .unwrap()
+            .is_some()
         );
     }
 
     #[test]
     fn next_window_rejects_nonsensical_configuration() {
         let w = TieringWatermark::empty();
-        let now = datetime!(2026-07-10 00:00 UTC);
+        let now = ts("2026-07-10T00:00Z");
 
-        assert!(next_window(w, now, Duration::ZERO, Duration::ZERO).is_err());
-        assert!(next_window(w, now, -Duration::days(1), DAY).is_err());
+        assert!(next_window(w, now, SignedDuration::ZERO, SignedDuration::ZERO).is_err());
+        assert!(next_window(w, now, -SignedDuration::from_hours(24), DAY).is_err());
     }
 }

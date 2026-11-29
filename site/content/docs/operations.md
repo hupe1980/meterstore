@@ -8,7 +8,7 @@ weight = 8
 
 ```rust
 let handle = store.admin().maintenance()
-    .interval(Duration::minutes(15))
+    .interval(SignedDuration::from_mins(15))
     .expire_snapshots(false)      // snapshot retention is a compliance decision
     .spawn();
 ```

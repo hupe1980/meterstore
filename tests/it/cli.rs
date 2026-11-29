@@ -517,7 +517,7 @@ async fn the_erasure_trail_is_readable_from_the_shell() {
     let subject = subjects(store)
         .register(
             "tenant-a:12345678905",
-            time::macros::datetime!(2026-07-20 00:00 UTC),
+            crate::ts("2026-07-20T00:00Z"),
             metering::series::interval::Sparte::Strom,
         )
         .await
@@ -527,7 +527,7 @@ async fn the_erasure_trail_is_readable_from_the_shell() {
             &subject,
             "DSAR-2026-0042",
             "privacy-team",
-            time::macros::datetime!(2026-08-31 09:00 UTC),
+            crate::ts("2026-08-31T09:00Z"),
         )
         .await
         .expect("erase");

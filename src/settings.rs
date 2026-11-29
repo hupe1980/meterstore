@@ -25,8 +25,8 @@
 
 use std::collections::BTreeMap;
 
+use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
-use time::Duration;
 
 use crate::arrow::datatypes::{DataType, Field};
 use crate::config::TableConfig;
@@ -455,7 +455,7 @@ impl std::fmt::Debug for HotSettings {
 
 /// Matches `PostgresHot`'s own default, which is where the reasoning is.
 fn default_ddl_lock_timeout() -> HumanDuration {
-    HumanDuration(Duration::seconds(3))
+    HumanDuration(SignedDuration::from_secs(3))
 }
 
 const fn default_max_connections() -> u32 {
@@ -1349,11 +1349,11 @@ impl ExtraColumn {
 
 /// A duration written the way an operator writes one: `15m`, `1d`, `10y`.
 ///
-/// `time::Duration` has no serde format that reads like a configuration file, and
+/// `jiff::SignedDuration` has no serde format that reads like a configuration file, and
 /// a bare number of seconds would make `snapshot_retention = 315360000` a value
 /// nobody can check by eye.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HumanDuration(pub Duration);
+pub struct HumanDuration(pub SignedDuration);
 
 impl Serialize for HumanDuration {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -1376,7 +1376,7 @@ impl<'de> Deserialize<'de> for HumanDuration {
 /// command line and `--interval 15m` had better mean what `interval = "15m"`
 /// means. Two spellings of one unit is exactly the drift a single parser exists
 /// to prevent.
-pub fn parse_human_duration(text: &str) -> Result<Duration> {
+pub fn parse_human_duration(text: &str) -> Result<SignedDuration> {
     parse_duration(text).map_err(Error::config)
 }
 
@@ -1385,7 +1385,7 @@ pub fn parse_human_duration(text: &str) -> Result<Duration> {
 /// The inverse of [`parse_human_duration`], and what the CLI prints so a value
 /// it reports can be pasted straight back into the file.
 #[must_use]
-pub fn format_human_duration(d: Duration) -> String {
+pub fn format_human_duration(d: SignedDuration) -> String {
     format_duration(d)
 }
 
@@ -1394,7 +1394,7 @@ pub fn format_human_duration(d: Duration) -> String {
 /// A year is 365 days and a week is 7. Neither is a calendar unit here — these
 /// configure retention and headroom, not interval arithmetic, and the calendar
 /// that *does* matter is `metering`'s.
-fn parse_duration(text: &str) -> std::result::Result<Duration, String> {
+fn parse_duration(text: &str) -> std::result::Result<SignedDuration, String> {
     let trimmed = text.trim();
     let split = trimmed
         .find(|c: char| c.is_ascii_alphabetic())
@@ -1410,7 +1410,7 @@ fn parse_duration(text: &str) -> std::result::Result<Duration, String> {
     // other unit here is a retention or a headroom, and the one setting written
     // below a second — a DDL lock timeout — is a wait, not a span.
     if unit.trim() == "ms" {
-        return Ok(Duration::milliseconds(value));
+        return Ok(SignedDuration::from_millis(value));
     }
 
     let seconds = match unit.trim() {
@@ -1429,7 +1429,7 @@ fn parse_duration(text: &str) -> std::result::Result<Duration, String> {
 
     value
         .checked_mul(seconds)
-        .map(Duration::seconds)
+        .map(SignedDuration::from_secs)
         .ok_or_else(|| format!("{trimmed:?} overflows"))
 }
 
@@ -1438,13 +1438,13 @@ fn parse_duration(text: &str) -> std::result::Result<Duration, String> {
 /// Sub-second first, and it is not cosmetic: without it a `750ms` timeout
 /// renders as `0s`, which is the spelling that *disables* the timeout. A
 /// round-tripped file would then silently turn the setting off.
-fn format_duration(d: Duration) -> String {
-    let millis = d.whole_milliseconds();
+fn format_duration(d: SignedDuration) -> String {
+    let millis = d.as_millis();
     if millis % 1_000 != 0 {
         return format!("{millis}ms");
     }
 
-    let s = d.whole_seconds();
+    let s = d.as_secs();
     for (unit, size) in [
         ("y", 31_536_000),
         ("w", 604_800),
@@ -1580,8 +1580,8 @@ min_snapshots_to_keep = 20
 
         let table = settings.single_table().unwrap();
         assert_eq!(table.name(), "readings");
-        assert_eq!(table.archival_step(), Duration::DAY);
-        assert_eq!(table.settlement_lag(), Duration::days(7));
+        assert_eq!(table.archival_step(), SignedDuration::from_hours(24));
+        assert_eq!(table.settlement_lag(), SignedDuration::from_hours(24 * 7));
 
         // Every shape the page shows reaches the validated types, including the
         // two the page added last: a checked identifier column and the registry
@@ -2312,14 +2312,29 @@ settlment_lag = "7d"
     fn durations_parse_the_way_operators_write_them() {
         assert_eq!(
             parse_duration("250ms").unwrap(),
-            Duration::milliseconds(250)
+            SignedDuration::from_millis(250)
         );
-        assert_eq!(parse_duration("30s").unwrap(), Duration::seconds(30));
-        assert_eq!(parse_duration("15m").unwrap(), Duration::minutes(15));
-        assert_eq!(parse_duration("6h").unwrap(), Duration::hours(6));
-        assert_eq!(parse_duration("7d").unwrap(), Duration::days(7));
-        assert_eq!(parse_duration("2w").unwrap(), Duration::weeks(2));
-        assert_eq!(parse_duration("10y").unwrap(), Duration::days(3_650));
+        assert_eq!(
+            parse_duration("30s").unwrap(),
+            SignedDuration::from_secs(30)
+        );
+        assert_eq!(
+            parse_duration("15m").unwrap(),
+            SignedDuration::from_mins(15)
+        );
+        assert_eq!(parse_duration("6h").unwrap(), SignedDuration::from_hours(6));
+        assert_eq!(
+            parse_duration("7d").unwrap(),
+            SignedDuration::from_hours(24 * 7)
+        );
+        assert_eq!(
+            parse_duration("2w").unwrap(),
+            SignedDuration::from_hours(24 * 7 * 2)
+        );
+        assert_eq!(
+            parse_duration("10y").unwrap(),
+            SignedDuration::from_hours(24 * 3_650)
+        );
     }
 
     #[test]
@@ -2344,7 +2359,7 @@ settlment_lag = "7d"
             "#,
         )
         .unwrap();
-        assert_eq!(quiet.hot.ddl_lock_timeout.0, Duration::seconds(3));
+        assert_eq!(quiet.hot.ddl_lock_timeout.0, SignedDuration::from_secs(3));
 
         let stated: Settings = toml::from_str(
             r#"
@@ -2356,13 +2371,19 @@ settlment_lag = "7d"
             "#,
         )
         .unwrap();
-        assert_eq!(stated.hot.ddl_lock_timeout.0, Duration::milliseconds(750));
+        assert_eq!(
+            stated.hot.ddl_lock_timeout.0,
+            SignedDuration::from_millis(750)
+        );
 
         // And it survives a round trip, so normalising a hand-written file does
         // not quietly drop it.
         let text = stated.to_toml().unwrap();
         let back = Settings::from_toml(&text).unwrap();
-        assert_eq!(back.hot.ddl_lock_timeout.0, Duration::milliseconds(750));
+        assert_eq!(
+            back.hot.ddl_lock_timeout.0,
+            SignedDuration::from_millis(750)
+        );
     }
 
     #[test]

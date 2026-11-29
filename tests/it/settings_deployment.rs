@@ -13,12 +13,12 @@
 
 #![cfg(feature = "testkit")]
 
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use metering::series::interval::{MeterInterval, Sparte};
 use meterstore::Settings;
 use meterstore::delivery::{MeasurementSeries, MeasurementSource};
 use meterstore::testkit::TestHarness;
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
 /// The deployment's subject registry, reached through the one table handle these
 /// tests hold.
@@ -31,7 +31,7 @@ fn subjects(store: &meterstore::MeterStore) -> &meterstore::SubjectRegistry {
         .expect("this store was built with a registry")
 }
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 const MALO: &str = "12345678905";
 
 /// A file describing a SQL-catalogue deployment on a real database and a real
@@ -75,7 +75,7 @@ async fn a_configuration_file_builds_a_working_store() {
     assert_eq!(deployment.tables.len(), 1);
     let config = deployment.tables[0].clone();
     assert_eq!(config.name(), TestHarness::TABLE);
-    assert_eq!(config.settlement_lag(), Duration::DAY);
+    assert_eq!(config.settlement_lag(), SignedDuration::from_hours(24));
 
     // The tiers the file described, assembled into a store — including the one
     // step that is not field access: the cold table has to exist before a table
@@ -86,7 +86,7 @@ async fn a_configuration_file_builds_a_working_store() {
     let intervals = vec![
         MeterInterval::new(
             START,
-            START + Duration::minutes(15),
+            START + SignedDuration::from_mins(15),
             rust_decimal::Decimal::new(42, 0),
             metering::QualityFlag::Measured,
         )
@@ -118,7 +118,7 @@ async fn a_configuration_file_builds_a_working_store() {
     let back = store
         .series(MALO)
         .expect("malo")
-        .range(START, START + Duration::DAY)
+        .range(START, START + SignedDuration::from_hours(24))
         .intervals()
         .await
         .expect("read");

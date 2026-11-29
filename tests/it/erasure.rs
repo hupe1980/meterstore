@@ -10,19 +10,19 @@
 // across the binary instead of starting one per test.
 #![cfg(feature = "testkit")]
 
+use crate::ts;
+use jiff::Timestamp;
 use metering::series::interval::Sparte;
 use meterstore::{
     ErasureCascade, ErasureQuery, ErasureRecord, ErasureTrigger, SubjectRef, SubjectRegistry,
 };
 use sqlx::PgPool;
-use time::OffsetDateTime;
-use time::macros::datetime;
 
 /// An instant in the retention epoch these tests register against.
 ///
 /// A reference belongs to one collection year, so every registration names the
 /// year it is for — here, 2026.
-const IN_2026: OffsetDateTime = datetime!(2026-06-01 00:00 UTC);
+const IN_2026: Timestamp = Timestamp::constant(1780272000, 0); // 2026-06-01T00:00Z
 
 /// A 32-byte suppression key. Test-only: a real deployment loads one from its
 /// secret manager, and losing it silently disables suppression.
@@ -72,7 +72,7 @@ async fn a_reference_resolves_until_it_is_erased() {
         &subject,
         "DSAR-2026-0042",
         "privacy-team",
-        datetime!(2026-07-28 09:00 UTC),
+        ts("2026-07-28T09:00Z"),
     )
     .await
     .unwrap();
@@ -94,14 +94,9 @@ async fn erasure_is_irreversible() {
         .await
         .unwrap();
 
-    r.erase(
-        &subject,
-        "DSAR-1",
-        "privacy-team",
-        datetime!(2026-07-28 09:00 UTC),
-    )
-    .await
-    .unwrap();
+    r.erase(&subject, "DSAR-1", "privacy-team", ts("2026-07-28T09:00Z"))
+        .await
+        .unwrap();
 
     // The natural identifier is unreachable from either direction.
     assert_eq!(r.resolve(&subject).await.unwrap(), None);
@@ -125,7 +120,7 @@ async fn erasure_is_auditable_without_retaining_the_subject() {
         &subject,
         "DSAR-2026-0042",
         "privacy-team",
-        datetime!(2026-07-28 09:00 UTC),
+        ts("2026-07-28T09:00Z"),
     )
     .await
     .unwrap();
@@ -158,14 +153,9 @@ async fn erasing_one_subject_leaves_every_other_intact() {
         .await
         .unwrap();
 
-    r.erase(
-        &a,
-        "DSAR-1",
-        "privacy-team",
-        datetime!(2026-07-28 09:00 UTC),
-    )
-    .await
-    .unwrap();
+    r.erase(&a, "DSAR-1", "privacy-team", ts("2026-07-28T09:00Z"))
+        .await
+        .unwrap();
 
     assert_eq!(r.resolve(&a).await.unwrap(), None);
     assert_eq!(
@@ -214,14 +204,9 @@ async fn erasing_an_unknown_reference_is_recorded_rather_than_ignored() {
     let r = registry().await;
     let unknown = SubjectRef::new("s2026_deadbeefdeadbeefdeadbeefdeadbeef").unwrap();
 
-    r.erase(
-        &unknown,
-        "DSAR-9",
-        "privacy-team",
-        datetime!(2026-07-28 09:00 UTC),
-    )
-    .await
-    .unwrap();
+    r.erase(&unknown, "DSAR-9", "privacy-team", ts("2026-07-28T09:00Z"))
+        .await
+        .unwrap();
 
     assert!(r.is_erased(&unknown).await.unwrap());
 }
@@ -235,14 +220,9 @@ async fn erasure_requires_a_reason() {
         .unwrap();
 
     assert!(
-        r.erase(
-            &subject,
-            "  ",
-            "privacy-team",
-            datetime!(2026-07-28 09:00 UTC)
-        )
-        .await
-        .is_err(),
+        r.erase(&subject, "  ", "privacy-team", ts("2026-07-28T09:00Z"))
+            .await
+            .is_err(),
         "an unexplained erasure cannot be defended later"
     );
 }
@@ -260,14 +240,9 @@ async fn without_a_suppression_key_a_replay_silently_resurrects_a_subject() {
         .register("customer-4821", IN_2026, Sparte::Strom)
         .await
         .unwrap();
-    r.erase(
-        &first,
-        "DSAR-1",
-        "privacy-team",
-        datetime!(2026-07-01 09:00 UTC),
-    )
-    .await
-    .unwrap();
+    r.erase(&first, "DSAR-1", "privacy-team", ts("2026-07-01T09:00Z"))
+        .await
+        .unwrap();
 
     let second = r
         .register("customer-4821", IN_2026, Sparte::Strom)
@@ -293,7 +268,7 @@ async fn a_suppression_key_makes_erasure_stick() {
         &subject,
         "DSAR-2026-0042",
         "privacy-team",
-        datetime!(2026-07-01 09:00 UTC),
+        ts("2026-07-01T09:00Z"),
     )
     .await
     .unwrap();
@@ -326,14 +301,9 @@ async fn the_suppression_list_does_not_retain_the_identifier() {
         .register("customer-4821", IN_2026, Sparte::Strom)
         .await
         .unwrap();
-    r.erase(
-        &subject,
-        "DSAR-1",
-        "privacy-team",
-        datetime!(2026-07-01 09:00 UTC),
-    )
-    .await
-    .unwrap();
+    r.erase(&subject, "DSAR-1", "privacy-team", ts("2026-07-01T09:00Z"))
+        .await
+        .unwrap();
 
     let stored: Vec<u8> = sqlx::query_scalar("SELECT natural_id_hmac FROM meterstore_erasures")
         .fetch_one(&pool)
@@ -357,14 +327,9 @@ async fn a_mistaken_erasure_can_be_lifted_without_restoring_the_old_link() {
         .register("customer-4821", IN_2026, Sparte::Strom)
         .await
         .unwrap();
-    r.erase(
-        &original,
-        "DSAR-1",
-        "privacy-team",
-        datetime!(2026-07-01 09:00 UTC),
-    )
-    .await
-    .unwrap();
+    r.erase(&original, "DSAR-1", "privacy-team", ts("2026-07-01T09:00Z"))
+        .await
+        .unwrap();
     assert!(
         r.register("customer-4821", IN_2026, Sparte::Strom)
             .await
@@ -376,7 +341,7 @@ async fn a_mistaken_erasure_can_be_lifted_without_restoring_the_old_link() {
             "customer-4821",
             "erased in error, ticket OPS-77",
             "privacy-team",
-            datetime!(2026-07-02 09:00 UTC),
+            ts("2026-07-02T09:00Z"),
         )
         .await
         .unwrap()
@@ -468,12 +433,7 @@ async fn a_cascade_goes_with_the_mapping_or_not_at_all() {
         .expect("derived row");
 
     let err = failing
-        .erase(
-            &subject,
-            "rehearsal",
-            "dpo",
-            datetime!(2026-07-28 09:00 UTC),
-        )
+        .erase(&subject, "rehearsal", "dpo", ts("2026-07-28T09:00Z"))
         .await
         .expect_err("a failing cascade fails the erasure");
     assert!(err.to_string().contains("nothing was erased"), "{err}");
@@ -486,12 +446,7 @@ async fn a_cascade_goes_with_the_mapping_or_not_at_all() {
         ErasureCascade::new("DELETE FROM downstream WHERE subject_ref = $1").expect("shape"),
     );
     cascading
-        .erase(
-            &subject,
-            "Art. 17 request",
-            "dpo",
-            datetime!(2026-07-28 09:00 UTC),
-        )
+        .erase(&subject, "Art. 17 request", "dpo", ts("2026-07-28T09:00Z"))
         .await
         .expect("erase");
     assert!(
@@ -537,7 +492,7 @@ async fn a_gas_reference_is_minted_for_the_year_its_readings_are_balanced_in() {
     // can produce for a gas reading is one the write refuses. Both sides read
     // `retention_epoch`, so they cannot drift apart.
     let r = registry().await;
-    let at = datetime!(2026-01-01 0:00 UTC);
+    let at = ts("2026-01-01T00:00Z");
 
     let gas = r.register("customer-4821", at, Sparte::Gas).await.unwrap();
     let power = r
@@ -594,7 +549,7 @@ async fn every_epoch_of_an_identifier_can_be_enumerated() {
         &registrations[1].subject,
         "DSAR-1",
         "privacy-team",
-        datetime!(2026-07-28 09:00 UTC),
+        ts("2026-07-28T09:00Z"),
     )
     .await
     .unwrap();
@@ -620,7 +575,7 @@ async fn erase_all_names_the_identifier_a_request_names() {
             "customer-4821",
             "DSAR-2026-0042",
             "privacy-team",
-            datetime!(2026-07-28 09:00 UTC),
+            ts("2026-07-28T09:00Z"),
         )
         .await
         .unwrap();
@@ -650,7 +605,7 @@ async fn erase_all_suppresses_an_identifier_that_was_never_registered() {
             "customer-not-yet-here",
             "DSAR-2026-0100",
             "privacy-team",
-            datetime!(2026-07-28 09:00 UTC),
+            ts("2026-07-28T09:00Z"),
         )
         .await
         .unwrap();
@@ -673,7 +628,7 @@ async fn erase_all_suppresses_an_identifier_that_was_never_registered() {
         "customer-not-yet-here",
         "DSAR-2026-0100",
         "privacy-team",
-        datetime!(2026-07-29 09:00 UTC),
+        ts("2026-07-29T09:00Z"),
     )
     .await
     .unwrap();
@@ -698,7 +653,7 @@ async fn erase_all_without_a_key_cannot_suppress_and_says_so_by_recording_nothin
             "customer-not-yet-here",
             "DSAR-1",
             "privacy-team",
-            datetime!(2026-07-28 09:00 UTC),
+            ts("2026-07-28T09:00Z"),
         )
         .await
         .unwrap();
@@ -726,14 +681,9 @@ async fn resolvable_answers_for_a_whole_batch_in_one_round_trip() {
         .register("customer-b", IN_2026, Sparte::Strom)
         .await
         .unwrap();
-    r.erase(
-        &dead,
-        "DSAR-1",
-        "privacy-team",
-        datetime!(2026-07-28 09:00 UTC),
-    )
-    .await
-    .unwrap();
+    r.erase(&dead, "DSAR-1", "privacy-team", ts("2026-07-28T09:00Z"))
+        .await
+        .unwrap();
 
     let asked = vec![
         live.as_str().to_string(),
@@ -764,7 +714,7 @@ async fn erase_all_runs_the_cascade_for_every_epoch() {
     registry.create_tables().await.expect("tables");
 
     let mut subjects = Vec::new();
-    for when in [datetime!(2025-07-20 00:00 UTC), IN_2026] {
+    for when in [ts("2025-07-20T00:00Z"), IN_2026] {
         let subject = registry
             .register("DE-METER-1", when, Sparte::Strom)
             .await
@@ -783,7 +733,7 @@ async fn erase_all_runs_the_cascade_for_every_epoch() {
             "DE-METER-1",
             "Art. 17 request",
             "dpo",
-            datetime!(2026-07-28 09:00 UTC),
+            ts("2026-07-28T09:00Z"),
         )
         .await
         .expect("erase");
@@ -813,15 +763,15 @@ async fn the_trail_says_which_duty_each_erasure_discharged() {
         &requested,
         "DSAR-2026-0042",
         "privacy-team",
-        datetime!(2026-07-28 09:00 UTC),
+        ts("2026-07-28T09:00Z"),
     )
     .await
     .unwrap();
     r.expire_epochs_before(
-        datetime!(2023-01-01 00:00 UTC),
+        ts("2023-01-01T00:00Z"),
         "§ 60 Abs. 6 MsbG",
         "retention-job",
-        datetime!(2026-07-29 03:00 UTC),
+        ts("2026-07-29T03:00Z"),
     )
     .await
     .unwrap();
@@ -852,10 +802,10 @@ async fn the_trail_can_be_read_for_a_period() {
     let r = registry().await;
 
     for (id, at) in [
-        ("customer-a", datetime!(2026-06-30 23:00 UTC)),
-        ("customer-b", datetime!(2026-07-01 00:00 UTC)),
-        ("customer-c", datetime!(2026-09-30 23:59 UTC)),
-        ("customer-d", datetime!(2026-10-01 00:00 UTC)),
+        ("customer-a", ts("2026-06-30T23:00Z")),
+        ("customer-b", ts("2026-07-01T00:00Z")),
+        ("customer-c", ts("2026-09-30T23:59Z")),
+        ("customer-d", ts("2026-10-01T00:00Z")),
     ] {
         let subject = r.register(id, IN_2026, Sparte::Strom).await.unwrap();
         r.erase(&subject, "DSAR", "privacy-team", at).await.unwrap();
@@ -864,23 +814,23 @@ async fn the_trail_can_be_read_for_a_period() {
     let q3 = r
         .erasures(
             &ErasureQuery::new()
-                .since(datetime!(2026-07-01 00:00 UTC))
-                .until(datetime!(2026-10-01 00:00 UTC)),
+                .since(ts("2026-07-01T00:00Z"))
+                .until(ts("2026-10-01T00:00Z")),
         )
         .await
         .unwrap();
 
     assert_eq!(q3.len(), 2, "half-open, so both boundaries land outside");
-    assert_eq!(q3[0].erased_at, datetime!(2026-09-30 23:59 UTC));
-    assert_eq!(q3[1].erased_at, datetime!(2026-07-01 00:00 UTC));
+    assert_eq!(q3[0].erased_at, ts("2026-09-30T23:59Z"));
+    assert_eq!(q3[1].erased_at, ts("2026-07-01T00:00Z"));
 
     // A period stated backwards selects nothing, which reads as "nothing was
     // erased" — the one answer an audit query must not give by accident.
     assert!(
         r.erasures(
             &ErasureQuery::new()
-                .since(datetime!(2026-10-01 00:00 UTC))
-                .until(datetime!(2026-07-01 00:00 UTC))
+                .since(ts("2026-10-01T00:00Z"))
+                .until(ts("2026-07-01T00:00Z"))
         )
         .await
         .is_err()
@@ -899,14 +849,9 @@ async fn lifting_a_suppression_is_itself_recorded() {
         .register("customer-4821", IN_2026, Sparte::Strom)
         .await
         .unwrap();
-    r.erase(
-        &original,
-        "DSAR-1",
-        "privacy-team",
-        datetime!(2026-07-01 09:00 UTC),
-    )
-    .await
-    .unwrap();
+    r.erase(&original, "DSAR-1", "privacy-team", ts("2026-07-01T09:00Z"))
+        .await
+        .unwrap();
 
     assert!(
         r.erasures(&ErasureQuery::new()).await.unwrap()[0]
@@ -919,7 +864,7 @@ async fn lifting_a_suppression_is_itself_recorded() {
             "customer-4821",
             "erased in error, ticket OPS-77",
             "dpo",
-            datetime!(2026-07-02 11:30 UTC),
+            ts("2026-07-02T11:30Z"),
         )
         .await
         .unwrap()
@@ -928,7 +873,7 @@ async fn lifting_a_suppression_is_itself_recorded() {
     let trail = r.erasures(&ErasureQuery::new()).await.unwrap();
     assert_eq!(trail.len(), 1, "the erasure row survives the lift");
     let lift = trail[0].lifted.as_ref().expect("the lift is on the record");
-    assert_eq!(lift.at, datetime!(2026-07-02 11:30 UTC));
+    assert_eq!(lift.at, ts("2026-07-02T11:30Z"));
     assert_eq!(lift.actor, "dpo");
     assert_eq!(lift.reason, "erased in error, ticket OPS-77");
 
@@ -938,14 +883,9 @@ async fn lifting_a_suppression_is_itself_recorded() {
 
     // A second lift finds nothing left to clear.
     assert!(
-        !r.lift_suppression(
-            "customer-4821",
-            "again",
-            "dpo",
-            datetime!(2026-07-03 09:00 UTC)
-        )
-        .await
-        .unwrap()
+        !r.lift_suppression("customer-4821", "again", "dpo", ts("2026-07-03T09:00Z"))
+            .await
+            .unwrap()
     );
 }
 
@@ -970,7 +910,7 @@ async fn a_retired_key_still_recognises_the_erasures_it_recorded() {
         &subject,
         "DSAR-2026-0042",
         "privacy-team",
-        datetime!(2026-07-01 09:00 UTC),
+        ts("2026-07-01T09:00Z"),
     )
     .await
     .unwrap();
@@ -995,12 +935,7 @@ async fn a_retired_key_still_recognises_the_erasures_it_recorded() {
         .await
         .unwrap();
     rotated
-        .erase(
-            &later,
-            "DSAR-2",
-            "privacy-team",
-            datetime!(2026-08-01 09:00 UTC),
-        )
+        .erase(&later, "DSAR-2", "privacy-team", ts("2026-08-01T09:00Z"))
         .await
         .unwrap();
     assert!(rotated.is_suppressed("customer-9999").await.unwrap());
@@ -1009,12 +944,7 @@ async fn a_retired_key_still_recognises_the_erasures_it_recorded() {
     // identifier is genuinely liftable rather than half-lifted.
     assert!(
         rotated
-            .lift_suppression(
-                "customer-4821",
-                "OPS-77",
-                "dpo",
-                datetime!(2026-08-02 09:00 UTC)
-            )
+            .lift_suppression("customer-4821", "OPS-77", "dpo", ts("2026-08-02T09:00Z"))
             .await
             .unwrap()
     );
@@ -1043,14 +973,9 @@ async fn dropping_the_old_key_on_rotation_re_opens_registration_and_says_so() {
         .register("customer-4821", IN_2026, Sparte::Strom)
         .await
         .unwrap();
-    old.erase(
-        &subject,
-        "DSAR-1",
-        "privacy-team",
-        datetime!(2026-07-01 09:00 UTC),
-    )
-    .await
-    .unwrap();
+    old.erase(&subject, "DSAR-1", "privacy-team", ts("2026-07-01T09:00Z"))
+        .await
+        .unwrap();
 
     let replaced = SubjectRegistry::with_erasure_secret(database.clone(), NEW_KEY).expect("secret");
 
@@ -1102,23 +1027,13 @@ async fn a_lifted_suppression_is_not_reported_as_orphaned() {
         .register("customer-4821", IN_2026, Sparte::Strom)
         .await
         .unwrap();
-    old.erase(
-        &subject,
-        "DSAR-1",
-        "privacy-team",
-        datetime!(2026-07-01 09:00 UTC),
-    )
-    .await
-    .unwrap();
-    assert!(
-        old.lift_suppression(
-            "customer-4821",
-            "OPS-9",
-            "dpo",
-            datetime!(2026-07-02 09:00 UTC)
-        )
+    old.erase(&subject, "DSAR-1", "privacy-team", ts("2026-07-01T09:00Z"))
         .await
-        .unwrap()
+        .unwrap();
+    assert!(
+        old.lift_suppression("customer-4821", "OPS-9", "dpo", ts("2026-07-02T09:00Z"))
+            .await
+            .unwrap()
     );
 
     let replaced = SubjectRegistry::with_erasure_secret(database, NEW_KEY).expect("secret");
@@ -1145,12 +1060,7 @@ async fn a_registry_that_lost_its_only_key_reports_every_live_suppression() {
     for id in ["customer-1", "customer-2"] {
         let subject = keyed.register(id, IN_2026, Sparte::Strom).await.unwrap();
         keyed
-            .erase(
-                &subject,
-                "DSAR",
-                "privacy-team",
-                datetime!(2026-07-01 09:00 UTC),
-            )
+            .erase(&subject, "DSAR", "privacy-team", ts("2026-07-01T09:00Z"))
             .await
             .unwrap();
     }
@@ -1281,22 +1191,17 @@ async fn erasure_through_an_expired_reference_is_refused() {
     let old = r.register_in_epoch("customer-4821", 2021).await.unwrap();
     let later = r.register_in_epoch("customer-4821", 2022).await.unwrap();
     r.expire_epochs_before(
-        datetime!(2022-01-01 00:00 UTC),
+        ts("2022-01-01T00:00Z"),
         "§ 60 Abs. 6 MsbG",
         "retention-job",
-        datetime!(2026-07-29 03:00 UTC),
+        ts("2026-07-29T03:00Z"),
     )
     .await
     .unwrap();
     let swept = r.erasures(&ErasureQuery::new()).await.unwrap();
 
     let err = r
-        .erase(
-            &old,
-            "DSAR-2026-0042",
-            "dpo",
-            datetime!(2026-08-01 09:00 UTC),
-        )
+        .erase(&old, "DSAR-2026-0042", "dpo", ts("2026-08-01T09:00Z"))
         .await
         .expect_err("an expired reference cannot reach its subject's other years");
     assert!(
@@ -1320,7 +1225,7 @@ async fn erasure_through_an_expired_reference_is_refused() {
         "customer-4821",
         "DSAR-2026-0042",
         "dpo",
-        datetime!(2026-08-01 09:00 UTC),
+        ts("2026-08-01T09:00Z"),
     )
     .await
     .expect("by identifier");
@@ -1337,20 +1242,15 @@ async fn a_repeated_request_returns_the_record_the_trail_holds() {
         .register("customer-4821", IN_2026, Sparte::Strom)
         .await
         .unwrap();
-    r.erase(&subject, "DSAR-1", "dpo", datetime!(2026-07-28 09:00 UTC))
+    r.erase(&subject, "DSAR-1", "dpo", ts("2026-07-28T09:00Z"))
         .await
         .unwrap();
 
     let repeat = r
-        .erase(
-            &subject,
-            "DSAR-2",
-            "someone-else",
-            datetime!(2026-09-01 09:00 UTC),
-        )
+        .erase(&subject, "DSAR-2", "someone-else", ts("2026-09-01T09:00Z"))
         .await
         .unwrap();
     let trail = r.erasures(&ErasureQuery::new()).await.unwrap();
     assert_eq!(repeat, trail, "the return value and the trail disagree");
-    assert_eq!(repeat[0].erased_at, datetime!(2026-07-28 09:00 UTC));
+    assert_eq!(repeat[0].erased_at, ts("2026-07-28T09:00Z"));
 }

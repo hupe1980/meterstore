@@ -31,14 +31,14 @@ use iceberg::{
     Catalog, Namespace, NamespaceIdent, Result as IcebergResult, TableCommit, TableCreation,
     TableIdent,
 };
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::cold::IcebergCold;
 use meterstore::config::TableConfig;
 use meterstore::testkit::{MeteringWorkload, Oracle, TestHarness};
 use meterstore::tiering::store::ColdStore;
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// A `Catalog` that is not the one MeterStore builds.
 ///
@@ -180,7 +180,7 @@ async fn the_whole_store_runs_on_a_catalog_meterstore_did_not_build() {
 
     let table = "foreign_readings_versions";
     let config = TableConfig::new(table)
-        .settlement_lag(Duration::days(1))
+        .settlement_lag(SignedDuration::from_hours(24))
         .build()
         .expect("config");
 
@@ -202,11 +202,11 @@ async fn the_whole_store_runs_on_a_catalog_meterstore_did_not_build() {
 
     store.admin().create_tables().await.expect("both tiers");
     harness
-        .ensure_partitions(START, START + Duration::days(3))
+        .ensure_partitions(START, START + SignedDuration::from_hours(24 * 3))
         .await
         .expect("partitions");
     harness
-        .seed_watermark_for(table, START, Duration::DAY)
+        .seed_watermark_for(table, START, SignedDuration::from_hours(24))
         .await
         .expect("watermark");
 
@@ -223,7 +223,7 @@ async fn the_whole_store_runs_on_a_catalog_meterstore_did_not_build() {
     // Archive half of it, so the read below genuinely crosses the boundary.
     store
         .admin()
-        .archive(START + Duration::days(2), 8)
+        .archive(START + SignedDuration::from_hours(24 * 2), 8)
         .await
         .expect("archive");
     let watermark = store.watermark().await.expect("watermark");
@@ -282,15 +282,16 @@ async fn the_boundary_is_readable_through_a_foreign_catalog() {
         table,
         meterstore::tiering::store::stream_of(Vec::new()),
         Default::default(),
-        meterstore::watermark::ArchivalWindow::new(START, START + Duration::DAY).expect("window"),
-        Duration::DAY,
-        START + Duration::DAY,
+        meterstore::watermark::ArchivalWindow::new(START, START + SignedDuration::from_hours(24))
+            .expect("window"),
+        SignedDuration::from_hours(24),
+        START + SignedDuration::from_hours(24),
     )
     .await
     .expect("commit");
 
     assert_eq!(
         cold.watermark(table).await.expect("watermark").get(),
-        START + Duration::DAY
+        START + SignedDuration::from_hours(24)
     );
 }

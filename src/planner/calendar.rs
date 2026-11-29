@@ -44,9 +44,11 @@
 //!
 //! [`DayBoundary`]: metering::time::calendar::DayBoundary
 
+use jiff::SignedDuration;
+use jiff::Timestamp;
+use jiff::civil::Date;
 use metering::series::interval::Sparte;
 use metering::{DayBoundary, Resolution};
-use time::{Date, Duration, Month, OffsetDateTime};
 
 /// The daily boundary a commodity is balanced on.
 ///
@@ -80,18 +82,19 @@ pub const fn day_boundary(sparte: Sparte) -> DayBoundary {
 /// ```rust
 /// use meterstore::planner::balancing_day;
 /// use metering::series::interval::Sparte;
-/// use time::macros::{date, datetime};
+/// use jiff::civil::date;
+/// # fn ts(s: &str) -> jiff::Timestamp { s.parse().unwrap() }
 ///
 /// // 03:00 UTC on 15 July is 05:00 local — before the 06:00 gas boundary.
-/// let at = datetime!(2026-07-15 3:00 UTC);
-/// assert_eq!(balancing_day(at, Sparte::Strom), Some(date!(2026 - 07 - 15)));
-/// assert_eq!(balancing_day(at, Sparte::Gas), Some(date!(2026 - 07 - 14)));
+/// let at = ts("2026-07-15T03:00Z");
+/// assert_eq!(balancing_day(at, Sparte::Strom), Some(date(2026, 7, 15)));
+/// assert_eq!(balancing_day(at, Sparte::Gas), Some(date(2026, 7, 14)));
 /// ```
 ///
 /// `None` outside the years `metering`'s calendar covers (1900–9998): there is
 /// no tz rule to answer from, and a guessed day is a wrong one.
 #[must_use]
-pub fn balancing_day(instant: OffsetDateTime, sparte: Sparte) -> Option<Date> {
+pub fn balancing_day(instant: Timestamp, sparte: Sparte) -> Option<Date> {
     day_boundary(sparte).day_of(instant)
 }
 
@@ -109,17 +112,18 @@ pub fn balancing_day(instant: OffsetDateTime, sparte: Sparte) -> Option<Date> {
 /// ```rust
 /// use meterstore::planner::balancing_month;
 /// use metering::series::interval::Sparte;
-/// use time::macros::{date, datetime};
+/// use jiff::civil::date;
+/// # fn ts(s: &str) -> jiff::Timestamp { s.parse().unwrap() }
 ///
 /// // 01:00 UTC on 1 March is 02:00 local: already March, but still the
 /// // February Gastag — and so the February Bilanzierungsmonat.
-/// let at = datetime!(2026-03-01 1:00 UTC);
-/// assert_eq!(balancing_month(at, Sparte::Strom), Some(date!(2026 - 03 - 01)));
-/// assert_eq!(balancing_month(at, Sparte::Gas), Some(date!(2026 - 02 - 01)));
+/// let at = ts("2026-03-01T01:00Z");
+/// assert_eq!(balancing_month(at, Sparte::Strom), Some(date(2026, 3, 1)));
+/// assert_eq!(balancing_month(at, Sparte::Gas), Some(date(2026, 2, 1)));
 /// ```
 #[must_use]
-pub fn balancing_month(instant: OffsetDateTime, sparte: Sparte) -> Option<Date> {
-    balancing_day(instant, sparte)?.replace_day(1).ok()
+pub fn balancing_month(instant: Timestamp, sparte: Sparte) -> Option<Date> {
+    Some(balancing_day(instant, sparte)?.first_of_month())
 }
 
 /// The half-open UTC bounds `[start, end)` of a balancing day.
@@ -129,7 +133,7 @@ pub fn balancing_month(instant: OffsetDateTime, sparte: Sparte) -> Option<Date> 
 /// completeness roll-up clip a partly covered day to the fraction inside the
 /// queried range.
 #[must_use]
-pub fn balancing_day_bounds(day: Date, sparte: Sparte) -> Option<(OffsetDateTime, OffsetDateTime)> {
+pub fn balancing_day_bounds(day: Date, sparte: Sparte) -> Option<(Timestamp, Timestamp)> {
     Some(day_boundary(sparte).day(day)?.range())
 }
 
@@ -147,22 +151,20 @@ pub fn balancing_day_bounds(day: Date, sparte: Sparte) -> Option<(OffsetDateTime
 /// ```rust
 /// use meterstore::planner::balancing_month_bounds;
 /// use metering::series::interval::Sparte;
-/// use time::macros::{date, datetime};
+/// use jiff::civil::date;
+/// # fn ts(s: &str) -> jiff::Timestamp { s.parse().unwrap() }
 ///
-/// let (from, to) = balancing_month_bounds(date!(2026 - 06 - 15), Sparte::Strom).unwrap();
-/// assert_eq!(from, datetime!(2026-05-31 22:00 UTC));
-/// assert_eq!(to, datetime!(2026-06-30 22:00 UTC));
+/// let (from, to) = balancing_month_bounds(date(2026, 6, 15), Sparte::Strom).unwrap();
+/// assert_eq!(from, ts("2026-05-31T22:00Z"));
+/// assert_eq!(to, ts("2026-06-30T22:00Z"));
 ///
 /// // The same span, six hours later.
-/// let (gas_from, gas_to) = balancing_month_bounds(date!(2026 - 06 - 15), Sparte::Gas).unwrap();
-/// assert_eq!(gas_from, datetime!(2026-06-01 4:00 UTC));
-/// assert_eq!(gas_to, datetime!(2026-07-01 4:00 UTC));
+/// let (gas_from, gas_to) = balancing_month_bounds(date(2026, 6, 15), Sparte::Gas).unwrap();
+/// assert_eq!(gas_from, ts("2026-06-01T04:00Z"));
+/// assert_eq!(gas_to, ts("2026-07-01T04:00Z"));
 /// ```
 #[must_use]
-pub fn balancing_month_bounds(
-    day: Date,
-    sparte: Sparte,
-) -> Option<(OffsetDateTime, OffsetDateTime)> {
+pub fn balancing_month_bounds(day: Date, sparte: Sparte) -> Option<(Timestamp, Timestamp)> {
     bilanzierungsmonat(day.year(), day.month(), sparte)
 }
 
@@ -176,31 +178,26 @@ pub fn balancing_month_bounds(
 /// ```rust
 /// use meterstore::planner::bilanzierungsmonat;
 /// use metering::series::interval::Sparte;
-/// use time::Month;
-/// use time::macros::datetime;
+/// # fn ts(s: &str) -> jiff::Timestamp { s.parse().unwrap() }
 ///
 /// // March contains the spring-forward Sunday, so the month is an hour short
 /// // of 31 days — for both commodities.
-/// let (from, to) = bilanzierungsmonat(2026, Month::March, Sparte::Strom).unwrap();
-/// assert_eq!(from, datetime!(2026-02-28 23:00 UTC));
-/// assert_eq!((to - from).whole_hours(), 31 * 24 - 1);
+/// let (from, to) = bilanzierungsmonat(2026, 3, Sparte::Strom).unwrap();
+/// assert_eq!(from, ts("2026-02-28T23:00Z"));
+/// assert_eq!(to.duration_since(from).as_hours(), 31 * 24 - 1);
 ///
-/// let (gas_from, gas_to) = bilanzierungsmonat(2026, Month::March, Sparte::Gas).unwrap();
-/// assert_eq!(gas_from, datetime!(2026-03-01 5:00 UTC));
-/// assert_eq!((gas_to - gas_from).whole_hours(), 31 * 24 - 1);
+/// let (gas_from, gas_to) = bilanzierungsmonat(2026, 3, Sparte::Gas).unwrap();
+/// assert_eq!(gas_from, ts("2026-03-01T05:00Z"));
+/// assert_eq!(gas_to.duration_since(gas_from).as_hours(), 31 * 24 - 1);
 /// ```
 #[must_use]
-pub fn bilanzierungsmonat(
-    year: i32,
-    month: Month,
-    sparte: Sparte,
-) -> Option<(OffsetDateTime, OffsetDateTime)> {
+pub fn bilanzierungsmonat(year: i16, month: i8, sparte: Sparte) -> Option<(Timestamp, Timestamp)> {
     Some(day_boundary(sparte).month(year, month)?.range())
 }
 
 /// How long a balancing day is — 23, 24 or 25 hours.
 #[must_use]
-pub fn balancing_day_length(day: Date, sparte: Sparte) -> Option<Duration> {
+pub fn balancing_day_length(day: Date, sparte: Sparte) -> Option<SignedDuration> {
     Some(day_boundary(sparte).day(day)?.duration())
 }
 
@@ -215,22 +212,22 @@ pub fn balancing_day_length(day: Date, sparte: Sparte) -> Option<Duration> {
 /// use meterstore::planner::expected_intervals_in_balancing_day as intervals;
 /// use metering::Resolution;
 /// use metering::series::interval::Sparte;
-/// use time::macros::date;
+/// use jiff::civil::date;
 ///
 /// let q = Resolution::QUARTER_HOUR;
-/// assert_eq!(intervals(date!(2026 - 07 - 15), q, Sparte::Strom), Some(96));
+/// assert_eq!(intervals(date(2026, 7, 15), q, Sparte::Strom), Some(96));
 ///
 /// // The 25-hour day is the Sunday for the calendar and the **Saturday** for
 /// // gas: the clocks move at 03:00, inside the Gastag that began the morning
 /// // before.
-/// assert_eq!(intervals(date!(2026 - 10 - 25), q, Sparte::Strom), Some(100));
-/// assert_eq!(intervals(date!(2026 - 10 - 24), q, Sparte::Gas), Some(100));
-/// assert_eq!(intervals(date!(2026 - 10 - 25), q, Sparte::Gas), Some(96));
+/// assert_eq!(intervals(date(2026, 10, 25), q, Sparte::Strom), Some(100));
+/// assert_eq!(intervals(date(2026, 10, 24), q, Sparte::Gas), Some(100));
+/// assert_eq!(intervals(date(2026, 10, 25), q, Sparte::Gas), Some(96));
 ///
 /// // A daily series expects one interval per day, gas or not; a monthly one has
 /// // no count within a day at all.
-/// assert_eq!(intervals(date!(2026 - 07 - 15), Resolution::Day, Sparte::Gas), Some(1));
-/// assert_eq!(intervals(date!(2026 - 07 - 15), Resolution::Month, Sparte::Gas), None);
+/// assert_eq!(intervals(date(2026, 7, 15), Resolution::Day, Sparte::Gas), Some(1));
+/// assert_eq!(intervals(date(2026, 7, 15), Resolution::Month, Sparte::Gas), None);
 /// ```
 #[must_use]
 pub fn expected_intervals_in_balancing_day(
@@ -244,7 +241,8 @@ pub fn expected_intervals_in_balancing_day(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use time::macros::{date, datetime};
+    use crate::ts;
+    use jiff::civil::date;
 
     #[test]
     fn the_only_rule_this_module_owns_is_the_sparte_mapping() {
@@ -260,22 +258,13 @@ mod tests {
     fn the_gas_day_starts_six_hours_late() {
         // 05:00 local on 15 July is still the Gastag of the 14th; 07:00 is the
         // 15th. The calendar day never moves.
-        let before = datetime!(2026-07-15 3:00 UTC); // 05:00 local
-        let after = datetime!(2026-07-15 5:00 UTC); // 07:00 local
+        let before = ts("2026-07-15T03:00Z"); // 05:00 local
+        let after = ts("2026-07-15T05:00Z"); // 07:00 local
 
-        assert_eq!(
-            balancing_day(before, Sparte::Gas),
-            Some(date!(2026 - 07 - 14))
-        );
-        assert_eq!(
-            balancing_day(after, Sparte::Gas),
-            Some(date!(2026 - 07 - 15))
-        );
+        assert_eq!(balancing_day(before, Sparte::Gas), Some(date(2026, 7, 14)));
+        assert_eq!(balancing_day(after, Sparte::Gas), Some(date(2026, 7, 15)));
         for at in [before, after] {
-            assert_eq!(
-                balancing_day(at, Sparte::Strom),
-                Some(date!(2026 - 07 - 15))
-            );
+            assert_eq!(balancing_day(at, Sparte::Strom), Some(date(2026, 7, 15)));
         }
     }
 
@@ -285,28 +274,25 @@ mod tests {
         // Bilanzierungsmonat runs 06:00 on the first to 06:00 on the first of
         // the next, so the first six hours of a calendar month belong to the
         // previous one.
-        let early = datetime!(2026-03-01 1:00 UTC); // 02:00 local, 1 March
+        let early = ts("2026-03-01T01:00Z"); // 02:00 local, 1 March
         assert_eq!(
             balancing_month(early, Sparte::Strom),
-            Some(date!(2026 - 03 - 01))
+            Some(date(2026, 3, 1))
         );
-        assert_eq!(
-            balancing_month(early, Sparte::Gas),
-            Some(date!(2026 - 02 - 01))
-        );
+        assert_eq!(balancing_month(early, Sparte::Gas), Some(date(2026, 2, 1)));
 
         // And once past 06:00 local the two agree again.
-        let later = datetime!(2026-03-01 6:00 UTC); // 07:00 local
+        let later = ts("2026-03-01T06:00Z"); // 07:00 local
         for sparte in [Sparte::Strom, Sparte::Gas] {
-            assert_eq!(balancing_month(later, sparte), Some(date!(2026 - 03 - 01)));
+            assert_eq!(balancing_month(later, sparte), Some(date(2026, 3, 1)));
         }
     }
 
     #[test]
     fn a_balancing_month_is_the_month_of_the_balancing_day() {
         // The property the delegation rests on, over a whole year of instants.
-        let mut at = datetime!(2026-01-01 00:00 UTC);
-        let end = datetime!(2027-01-01 00:00 UTC);
+        let mut at = ts("2026-01-01T00:00Z");
+        let end = ts("2027-01-01T00:00Z");
         while at < end {
             for sparte in [Sparte::Strom, Sparte::Gas] {
                 let day = balancing_day(at, sparte).unwrap();
@@ -315,7 +301,7 @@ mod tests {
                 assert_eq!(month.month(), day.month(), "{at} {sparte}");
                 assert_eq!(month.day(), 1, "{at} {sparte}");
             }
-            at += Duration::hours(7);
+            at += SignedDuration::from_hours(7);
         }
     }
 
@@ -324,11 +310,11 @@ mod tests {
         // No gap and no overlap, across both transitions, for both boundaries —
         // which is what lets completeness clip a partly covered day.
         for sparte in [Sparte::Strom, Sparte::Gas] {
-            for start in [date!(2026 - 03 - 28), date!(2026 - 10 - 23)] {
+            for start in [date(2026, 3, 28), date(2026, 10, 23)] {
                 let mut day = start;
                 for _ in 0..4 {
                     let (_, end) = balancing_day_bounds(day, sparte).unwrap();
-                    let next = day.next_day().expect("in range");
+                    let next = day.tomorrow().expect("in range");
                     let (next_start, _) = balancing_day_bounds(next, sparte).unwrap();
                     assert_eq!(end, next_start, "{day} -> {next} ({sparte})");
                     day = next;
@@ -346,28 +332,28 @@ mod tests {
         let q = Resolution::QUARTER_HOUR;
 
         assert_eq!(
-            expected_intervals_in_balancing_day(date!(2026 - 10 - 24), q, Sparte::Gas),
+            expected_intervals_in_balancing_day(date(2026, 10, 24), q, Sparte::Gas),
             Some(100)
         );
         assert_eq!(
-            expected_intervals_in_balancing_day(date!(2026 - 10 - 25), q, Sparte::Gas),
+            expected_intervals_in_balancing_day(date(2026, 10, 25), q, Sparte::Gas),
             Some(96)
         );
         assert_eq!(
-            expected_intervals_in_balancing_day(date!(2026 - 10 - 25), q, Sparte::Strom),
+            expected_intervals_in_balancing_day(date(2026, 10, 25), q, Sparte::Strom),
             Some(100)
         );
 
         assert_eq!(
-            expected_intervals_in_balancing_day(date!(2026 - 03 - 28), q, Sparte::Gas),
+            expected_intervals_in_balancing_day(date(2026, 3, 28), q, Sparte::Gas),
             Some(92)
         );
         assert_eq!(
-            expected_intervals_in_balancing_day(date!(2026 - 03 - 29), q, Sparte::Gas),
+            expected_intervals_in_balancing_day(date(2026, 3, 29), q, Sparte::Gas),
             Some(96)
         );
         assert_eq!(
-            expected_intervals_in_balancing_day(date!(2026 - 03 - 29), q, Sparte::Strom),
+            expected_intervals_in_balancing_day(date(2026, 3, 29), q, Sparte::Strom),
             Some(92)
         );
     }
@@ -379,14 +365,14 @@ mod tests {
         // while a daily electricity one expected 1.
         for sparte in [Sparte::Strom, Sparte::Gas] {
             assert_eq!(
-                expected_intervals_in_balancing_day(date!(2026 - 07 - 15), Resolution::Day, sparte),
+                expected_intervals_in_balancing_day(date(2026, 7, 15), Resolution::Day, sparte),
                 Some(1),
                 "{sparte}"
             );
             // A resolution coarser than a day still has no count within one.
             for coarse in [Resolution::Month, Resolution::Year] {
                 assert_eq!(
-                    expected_intervals_in_balancing_day(date!(2026 - 07 - 15), coarse, sparte),
+                    expected_intervals_in_balancing_day(date(2026, 7, 15), coarse, sparte),
                     None,
                     "{sparte} {coarse:?}"
                 );
@@ -400,11 +386,11 @@ mod tests {
         // intervals on the long Gastag, and 1 440 on an ordinary one.
         let minute = Resolution::from_seconds(60).expect("a minute is a resolution");
         assert_eq!(
-            expected_intervals_in_balancing_day(date!(2026 - 07 - 15), minute, Sparte::Gas),
+            expected_intervals_in_balancing_day(date(2026, 7, 15), minute, Sparte::Gas),
             Some(1_440)
         );
         assert_eq!(
-            expected_intervals_in_balancing_day(date!(2026 - 10 - 24), minute, Sparte::Gas),
+            expected_intervals_in_balancing_day(date(2026, 10, 24), minute, Sparte::Gas),
             Some(1_500)
         );
     }
@@ -412,11 +398,7 @@ mod tests {
     #[test]
     fn day_length_and_bounds_agree() {
         for sparte in [Sparte::Strom, Sparte::Gas] {
-            for day in [
-                date!(2026 - 07 - 15),
-                date!(2026 - 03 - 28),
-                date!(2026 - 10 - 24),
-            ] {
+            for day in [date(2026, 7, 15), date(2026, 3, 28), date(2026, 10, 24)] {
                 let (start, end) = balancing_day_bounds(day, sparte).unwrap();
                 assert_eq!(balancing_day_length(day, sparte), Some(end - start));
             }

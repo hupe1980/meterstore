@@ -1,6 +1,6 @@
 [package]
 name = "meterstore"
-version = "0.19.1"
+version = "0.20.0"
 edition = "2024"
 authors = ["hupe1980"]
 description = "Hot/cold tiered store for metering time series — PostgreSQL for the recent window, Apache Iceberg for history."
@@ -12,7 +12,7 @@ keywords = ["metering", "iceberg", "timeseries", "postgres"]
 categories = ["database", "data-structures"]
 readme = "README.md"
 # Set by the highest dependency floor (`iceberg` 0.11 wants 1.95), not by this
-# crate's own syntax or by `metering` 0.27, both of which need only 1.88.
+# crate's own syntax or by `metering` 0.28, both of which need only 1.88.
 rust-version = "1.95"
 
 # The crate documentation describes Flight SQL, the façade and the testkit, none
@@ -88,24 +88,24 @@ iceberg-catalog-s3tables = { version = "0.11", optional = true }
 # SDK use it — and two providers with neither installed as the process default
 # is a `rustls` panic. The SQL catalogue's `sqlx` names the same backend above.
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
-# Asked of the driver, not the facade: `sqlx/time` names `sqlx-sqlite?/time`, and
-# naming an optional dependency is enough to put it in the resolve graph.
-sqlx-postgres = { version = "0.9", default-features = false, features = ["time", "rust_decimal"] }
+# Asked of the driver, not the facade: `sqlx/rust_decimal` names
+# `sqlx-sqlite?/rust_decimal`, and naming an optional dependency is enough to put
+# it in the resolve graph. No date-time feature: the driver has none for `jiff`,
+# and `pgtime` encodes `timestamptz` and `date` itself.
+sqlx-postgres = { version = "0.9", default-features = false, features = ["rust_decimal"] }
 
 # --- Domain Layer ---
 # The domain layer (hupe1980/metering): every quantity, calendar, unit, quality flag
 # and identifier is its type, and this crate computes with none of them. A floor
 # rather than a preference — `ids::{BdewCode, Eic, MaloId, MeloId}` are what a
 # `check =` column parses with.
-metering = { version = "0.27", features = ["serde"] }
+metering = { version = "0.28", features = ["serde"] }
 
-# `metering`'s choice, not chrono: mixing the two would convert at every row.
-# Deliberately without `serde-human-readable` — `time`'s serde impl is
-# feature-conditional, so enabling it would make the stored shape of `provenance`
-# depend on what else is in the binary. `delivery` formats the instant itself,
-# which is what `formatting` and `parsing` are for.
-time = { version = "0.3", features = ["macros", "formatting", "parsing"] }
-time-tz = "2"
+# `metering`'s date-time stack, the copy it re-exports as `metering::jiff`;
+# `just deps` fails the build if the two diverge. Without `serde`: every field
+# that stores an instant states its representation (`delivery`'s `rfc3339`), so
+# the bytes on disk never depend on a feature someone else enabled.
+jiff = { version = "1", default-features = false, features = ["std"] }
 # Settlement is money — never f64.
 rust_decimal = "1"
 

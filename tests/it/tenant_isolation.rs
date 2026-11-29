@@ -23,18 +23,19 @@ use meterstore::hot::PostgresHot;
 use meterstore::tiering::store::{ColdStore, HotStore, WriteHints, stream_of};
 use meterstore::{MeterStore, ScopedVersion, Version, VersionScope};
 
+use crate::ts;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent};
 use iceberg_catalog_sql::{
     SQL_CATALOG_PROP_BIND_STYLE, SQL_CATALOG_PROP_URI, SQL_CATALOG_PROP_WAREHOUSE, SqlBindStyle,
     SqlCatalogBuilder,
 };
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::delivery::{MeasurementSeries, MeasurementSource};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
 const TABLE: &str = "readings_versions";
-const D20: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
-const D21: OffsetDateTime = datetime!(2026-07-21 00:00 UTC);
+const D20: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
+const D21: Timestamp = Timestamp::constant(1784592000, 0); // 2026-07-21T00:00Z
 
 /// A store whose readings are identified by tenant as well as measuring point.
 async fn store_with_tenant_identity() -> (MeterStore, tempfile::TempDir) {
@@ -78,7 +79,7 @@ async fn store_with_columns(
 
     let config = extend(
         TableConfig::new(TABLE)
-            .settlement_lag(Duration::days(1))
+            .settlement_lag(SignedDuration::from_hours(24))
             .identity_column(Field::new("tenant", DataType::Utf8, false))
             // A coded attribute column: its vocabulary is enforced by a DB CHECK.
             .attribute_column(meterstore::coded_column(
@@ -95,7 +96,7 @@ async fn store_with_columns(
     let cold_dyn: Arc<dyn ColdStore> = cold.clone();
     hot_dyn.create_tables(&config).await.expect("hot table");
     cold_dyn.create_tables(&config).await.expect("cold table");
-    hot.ensure_partitions(TABLE, D20, D21, Duration::DAY)
+    hot.ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .expect("partitions");
 
@@ -118,10 +119,10 @@ fn reading(tenant: &str, kwh: i64, version: u128) -> StoredSeries {
     reading_at(D20, tenant, kwh, version)
 }
 
-fn reading_at(at: OffsetDateTime, tenant: &str, kwh: i64, version: u128) -> StoredSeries {
+fn reading_at(at: Timestamp, tenant: &str, kwh: i64, version: u128) -> StoredSeries {
     let interval = metering::series::interval::MeterInterval::new(
         at,
-        at + Duration::minutes(15),
+        at + SignedDuration::from_mins(15),
         rust_decimal::Decimal::new(kwh, 0),
         metering::QualityFlag::Measured,
     )
@@ -135,7 +136,7 @@ fn reading_at(at: OffsetDateTime, tenant: &str, kwh: i64, version: u128) -> Stor
             operator_id: "test".to_string(),
             reason: "fixture".to_string(),
         },
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     );
 
     StoredSeries::new(
@@ -144,7 +145,7 @@ fn reading_at(at: OffsetDateTime, tenant: &str, kwh: i64, version: u128) -> Stor
             VersionScope::for_interval("9900000000003", at, Sparte::Strom).unwrap(),
             Version::new(version).unwrap(),
         ),
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     )
     .with_extra("tenant", ScalarValue::Utf8(Some(tenant.to_string())))
     .with_extra("bilanzkreis", ScalarValue::Utf8(Some("BK-1".to_string())))
@@ -165,7 +166,7 @@ async fn resolved_deliveries_keep_each_slots_version_and_source_attributes() {
     let first = reading("a", 10, 1);
     let mut next = reading_at(D21, "a", 20, 2)
         .with_extra("bilanzkreis", ScalarValue::Utf8(Some("BK-2".into())));
-    next.recorded_at += Duration::HOUR;
+    next.recorded_at += SignedDuration::from_hours(1);
     store
         .append(&[first.clone(), next.clone(), reading("b", 99, 7)])
         .await
@@ -175,12 +176,16 @@ async fn resolved_deliveries_keep_each_slots_version_and_source_attributes() {
     // The same export spans both tiers after the first day settles.
     for archived in [false, true] {
         if archived {
-            store.admin().archive(D21 + Duration::DAY, 4).await.unwrap();
+            store
+                .admin()
+                .archive(D21 + SignedDuration::from_hours(24), 4)
+                .await
+                .unwrap();
         }
         let deliveries = scoped
             .series("11111111115")
             .unwrap()
-            .range(D20, D21 + Duration::DAY)
+            .range(D20, D21 + SignedDuration::from_hours(24))
             .collect_deliveries()
             .await
             .unwrap();
@@ -481,8 +486,9 @@ async fn identity_columns_survive_archival_into_the_cold_tier() {
             TABLE,
             stream_of(Vec::new()),
             WriteHints::default(),
-            meterstore::watermark::ArchivalWindow::new(D20 - Duration::DAY, D20).unwrap(),
-            Duration::DAY,
+            meterstore::watermark::ArchivalWindow::new(D20 - SignedDuration::from_hours(24), D20)
+                .unwrap(),
+            SignedDuration::from_hours(24),
             D20,
         )
         .await
@@ -490,7 +496,7 @@ async fn identity_columns_survive_archival_into_the_cold_tier() {
 
     store
         .admin()
-        .archive(D21 + Duration::DAY, 4)
+        .archive(D21 + SignedDuration::from_hours(24), 4)
         .await
         .expect("archive");
     assert_eq!(
@@ -632,7 +638,7 @@ async fn scoping_composes_and_does_not_come_off() {
     // A transaction-time read derived from a scoped store stays scoped: a
     // boundary a derived session drops is not a boundary.
     let then = scoped
-        .as_known_at(datetime!(2027-01-01 00:00 UTC))
+        .as_known_at(ts("2027-01-01T00:00Z"))
         .await
         .expect("as_known_at");
     assert_eq!(count(&then, "SELECT COUNT(*) FROM readings").await, 1);
@@ -728,15 +734,16 @@ async fn a_scoped_handle_cannot_store_another_tenants_cold_row_twice() {
             TABLE,
             stream_of(Vec::new()),
             WriteHints::default(),
-            meterstore::watermark::ArchivalWindow::new(D20 - Duration::DAY, D20).unwrap(),
-            Duration::DAY,
+            meterstore::watermark::ArchivalWindow::new(D20 - SignedDuration::from_hours(24), D20)
+                .unwrap(),
+            SignedDuration::from_hours(24),
             D20,
         )
         .await
         .expect("seed watermark");
     store
         .admin()
-        .archive(D21 + Duration::DAY, 4)
+        .archive(D21 + SignedDuration::from_hours(24), 4)
         .await
         .expect("archive");
 
@@ -852,7 +859,7 @@ async fn assertion_attributes_identify_replays_on_both_tiers() {
     let original = reading("ems", 10, 1);
     let mut priced =
         reading("ems", 10, 2).with_extra("spot", ScalarValue::Utf8(Some("-1.25".into())));
-    priced.recorded_at += Duration::HOUR;
+    priced.recorded_at += SignedDuration::from_hours(1);
     let duplicate = original
         .clone()
         .with_extra("bilanzkreis", ScalarValue::Utf8(Some("BK-2".into())));
@@ -912,7 +919,11 @@ async fn assertion_attributes_identify_replays_on_both_tiers() {
             .unwrap_err(),
     );
 
-    store.admin().archive(D21 + Duration::DAY, 4).await.unwrap();
+    store
+        .admin()
+        .archive(D21 + SignedDuration::from_hours(24), 4)
+        .await
+        .unwrap();
     for replay in [&original, &priced] {
         let result = site.append(std::slice::from_ref(replay)).await.unwrap();
         assert_eq!((result.hot_rows, result.cold_rows), (0, 0));
@@ -927,7 +938,7 @@ async fn assertion_attributes_identify_replays_on_both_tiers() {
 
     let mut zero = price_to_zero;
     zero.version = priced.version.next().unwrap();
-    zero.recorded_at += Duration::HOUR;
+    zero.recorded_at += SignedDuration::from_hours(1);
     assert_eq!(
         site.append(std::slice::from_ref(&zero))
             .await
@@ -968,7 +979,11 @@ async fn single_tier_rejection_and_retry_preserve_both_visible_histories() {
     let scoped = store.scoped("tenant", "a").await.unwrap();
     let originals = [reading_at(D20, "a", 10, 1), reading_at(D21, "a", 20, 1)];
     assert_eq!(scoped.append(&originals).await.unwrap().hot_rows, 2);
-    store.admin().archive(D21 + Duration::DAY, 4).await.unwrap();
+    store
+        .admin()
+        .archive(D21 + SignedDuration::from_hours(24), 4)
+        .await
+        .unwrap();
     assert_eq!(store.watermark().await.unwrap().get(), D21);
 
     let both = r#"SELECT "from", version, value FROM readings_versions ORDER BY "from", version"#;
@@ -1031,13 +1046,13 @@ async fn authoritative_retries_preserve_identity_and_transaction_time_per_delive
         delivery.recorded_at = recorded_at;
         delivery
     };
-    let later_slot = D20 + Duration::minutes(15);
+    let later_slot = D20 + SignedDuration::from_mins(15);
     store
         .append(&[make(D20, 10, 1, D21), make(later_slot, 10, 2, D21)])
         .await
         .unwrap();
-    let first = D21 + Duration::HOUR;
-    let second = first + Duration::HOUR;
+    let first = D21 + SignedDuration::from_hours(1);
+    let second = first + SignedDuration::from_hours(1);
     let report = store
         .append_authoritative(&[make(D20, 1, 3, first), make(later_slot, 1, 4, second)])
         .await
@@ -1086,16 +1101,26 @@ async fn selected_native_terms_identify_a_replay_on_both_tiers() {
         ),
         (
             "to",
-            with_interval(interval.to() + Duration::MICROSECOND, interval.quality()),
+            with_interval(
+                interval.to() + SignedDuration::from_micros(1),
+                interval.quality(),
+            ),
         ),
         ("unit", original.clone().in_unit(Unit::CubicMetre)),
     ];
-    let same_end = with_interval(interval.to() + Duration::NANOSECOND, interval.quality());
+    let same_end = with_interval(
+        interval.to() + SignedDuration::from_nanos(1),
+        interval.quality(),
+    );
     store.append(std::slice::from_ref(&original)).await.unwrap();
 
     for cold in [false, true] {
         if cold {
-            store.admin().archive(D21 + Duration::DAY, 4).await.unwrap();
+            store
+                .admin()
+                .archive(D21 + SignedDuration::from_hours(24), 4)
+                .await
+                .unwrap();
             assert!(D20 < store.watermark().await.unwrap().get());
         }
         for (field, delivery) in &changes {
@@ -1171,7 +1196,7 @@ async fn selecting_quality_leaves_unit_and_span_descriptive() {
     changed.series.intervals = vec![
         MeterInterval::new(
             interval.from(),
-            interval.to() + Duration::SECOND,
+            interval.to() + SignedDuration::from_secs(1),
             interval.value(),
             interval.quality(),
         )
@@ -1179,7 +1204,11 @@ async fn selecting_quality_leaves_unit_and_span_descriptive() {
     ];
     for cold in [false, true] {
         if cold {
-            store.admin().archive(D21 + Duration::DAY, 4).await.unwrap();
+            store
+                .admin()
+                .archive(D21 + SignedDuration::from_hours(24), 4)
+                .await
+                .unwrap();
         }
         assert_eq!(
             store
@@ -1202,8 +1231,11 @@ async fn a_predecessor_can_be_consumed_once_per_identity_in_either_tier() {
     let b = store.scoped("tenant", "b").await.unwrap();
     let original = reading("a", 10, 7);
     let mut change = reading("a", 25, 7);
-    change.recorded_at += Duration::HOUR;
-    let absent = a.correct_if_current(&change).await.unwrap_err();
+    change.recorded_at += SignedDuration::from_hours(1);
+    let absent = a
+        .correct_if_current(std::slice::from_ref(&change))
+        .await
+        .unwrap_err();
     assert!(matches!(
         absent,
         meterstore::Error::PredecessorMismatch { actual: None, .. }
@@ -1218,24 +1250,43 @@ async fn a_predecessor_can_be_consumed_once_per_identity_in_either_tier() {
         VersionScope::for_interval("9910000000010", D20, Sparte::Strom).unwrap(),
         change.version.version(),
     );
-    let wrong = a.correct_if_current(&wrong_scope).await.unwrap_err();
+    let wrong = a
+        .correct_if_current(std::slice::from_ref(&wrong_scope))
+        .await
+        .unwrap_err();
     assert!(
         matches!(wrong, meterstore::Error::PredecessorMismatch { actual: Some(ref actual), .. } if actual == &change.version)
     );
-    assert!(b.correct_if_current(&change).await.is_err());
+    assert!(
+        b.correct_if_current(std::slice::from_ref(&change))
+            .await
+            .is_err()
+    );
     let mut empty = change.clone();
     empty.series.intervals.clear();
-    assert!(a.correct_if_current(&empty).await.is_err());
+    assert!(
+        a.correct_if_current(std::slice::from_ref(&empty))
+            .await
+            .is_err()
+    );
     let mut multiple = change.clone();
     multiple
         .series
         .intervals
         .push(change.series.intervals[0].clone());
-    assert!(a.correct_if_current(&multiple).await.is_err());
+    assert!(
+        a.correct_if_current(std::slice::from_ref(&multiple))
+            .await
+            .is_err()
+    );
 
     for archived in [false, true] {
         if archived {
-            store.admin().archive(D21 + Duration::DAY, 4).await.unwrap();
+            store
+                .admin()
+                .archive(D21 + SignedDuration::from_hours(24), 4)
+                .await
+                .unwrap();
             assert!(store.watermark().await.unwrap().get() > D20);
         }
         let deliveries = a
@@ -1253,16 +1304,18 @@ async fn a_predecessor_can_be_consumed_once_per_identity_in_either_tier() {
         let next = expected.next().unwrap();
         let other = store.scoped("tenant", "a").await.unwrap();
         let (left, right) = tokio::join!(
-            a.correct_if_current(&change),
-            other.correct_if_current(&change)
+            a.correct_if_current(std::slice::from_ref(&change)),
+            other.correct_if_current(std::slice::from_ref(&change))
         );
         let (success, failure) = match (left, right) {
-            (Ok(success), Err(failure)) | (Err(failure), Ok(success)) => (success, failure),
+            (Ok(mut success), Err(failure)) | (Err(failure), Ok(mut success)) => {
+                (success.remove(0), failure)
+            }
             pair => panic!("exactly one correction must succeed: {pair:?}"),
         };
         assert!(!failure.is_retryable());
         assert!(
-            matches!(failure, meterstore::Error::PredecessorMismatch { expected: ref exp, actual: Some(ref actual) } if exp == &expected && actual == &next)
+            matches!(failure, meterstore::Error::PredecessorMismatch { expected: ref exp, actual: Some(ref actual), .. } if exp == &expected && actual == &next)
         );
         assert_eq!(success.effect, meterstore::session::Effect::Superseded);
         assert_eq!(success.superseded.unwrap().version, expected);
@@ -1272,13 +1325,222 @@ async fn a_predecessor_can_be_consumed_once_per_identity_in_either_tier() {
         let independent = reading("a", 70, next.version().get() + 2);
         a.append(std::slice::from_ref(&independent)).await.unwrap();
         change.version = next;
-        let stale = a.correct_if_current(&change).await.unwrap_err();
+        let stale = a
+            .correct_if_current(std::slice::from_ref(&change))
+            .await
+            .unwrap_err();
         assert!(
             matches!(stale, meterstore::Error::PredecessorMismatch { actual: Some(ref actual), .. } if actual == &independent.version)
         );
         change.version = independent.version;
-        change.recorded_at += Duration::HOUR;
+        change.recorded_at += SignedDuration::from_hours(1);
     }
     assert_eq!(count(&b, "SELECT COUNT(*) FROM readings_versions").await, 1);
     assert_eq!(count(&a, "SELECT COUNT(*) FROM readings_versions").await, 5);
+}
+
+/// Fifteen-minute slot `n` of 20 July, for tenant `a`.
+fn slot(n: i64, kwh: i64, version: u128) -> StoredSeries {
+    reading_at(D20 + SignedDuration::from_mins(15 * n), "a", kwh, version)
+}
+
+/// A correction approved against several slots is published whole or not at
+/// all: a predecessor that moved after the approval refuses every successor,
+/// on the hot tier and below the watermark alike. Committing slot by slot
+/// would leave the earlier slots corrected under an approval that no longer
+/// holds, with no operation that could take them back.
+#[tokio::test]
+async fn a_correction_batch_lands_whole_or_not_at_all_in_either_tier() {
+    let (store, _warehouse) = store_with_tenant_identity().await;
+    let a = store.scoped("tenant", "a").await.unwrap();
+    let originals: Vec<_> = (0..8).map(|n| slot(n, 10, 7)).collect();
+    a.append(&originals).await.unwrap();
+    let mut approved: Vec<_> = (0..8)
+        .map(|n| {
+            let mut s = slot(n, 99, 7);
+            s.recorded_at += SignedDuration::from_hours(1);
+            s
+        })
+        .collect();
+
+    for archived in [false, true] {
+        if archived {
+            store
+                .admin()
+                .archive(D21 + SignedDuration::from_hours(24), 4)
+                .await
+                .unwrap();
+            assert!(store.watermark().await.unwrap().get() > D20);
+        }
+        let rows = count(&a, "SELECT COUNT(*) FROM readings_versions").await;
+
+        // Slot 5 moves after the approval was made.
+        let moved = slot(5, 50, approved[5].version.version().get() + 2);
+        a.append(std::slice::from_ref(&moved)).await.unwrap();
+        let refused = a.correct_if_current(&approved).await.unwrap_err();
+        assert!(!refused.is_retryable());
+        match refused {
+            meterstore::Error::PredecessorMismatch {
+                ref slot,
+                ref actual,
+                ..
+            } => {
+                assert_eq!(
+                    slot.from,
+                    D20 + SignedDuration::from_mins(75),
+                    "names slot 5"
+                );
+                assert_eq!(actual.as_ref(), Some(&moved.version));
+            }
+            other => panic!("expected PredecessorMismatch, got {other:?}"),
+        }
+        assert_eq!(
+            count(&a, "SELECT COUNT(*) FROM readings_versions").await,
+            rows + 1,
+            "only the independent delivery was written (archived: {archived})"
+        );
+
+        // Re-approved against what slot 5 now holds, the whole day lands.
+        approved[5].version = moved.version.clone();
+        let written = a.correct_if_current(&approved).await.unwrap();
+        assert_eq!(written.len(), 8);
+        for (n, (displacement, correction)) in written.iter().zip(&approved).enumerate() {
+            assert_eq!(
+                displacement.from,
+                D20 + SignedDuration::from_mins(15 * n as i64)
+            );
+            assert_eq!(
+                displacement.superseded.as_ref().unwrap().version,
+                correction.version
+            );
+            assert_eq!(
+                displacement.written.version,
+                correction.version.next().unwrap()
+            );
+        }
+
+        // An exact repeat finds every predecessor consumed.
+        assert!(matches!(
+            a.correct_if_current(&approved).await,
+            Err(meterstore::Error::PredecessorMismatch { .. })
+        ));
+        for (correction, displacement) in approved.iter_mut().zip(&written) {
+            correction.version = displacement.written.version.clone();
+            correction.recorded_at += SignedDuration::from_hours(1);
+        }
+    }
+}
+
+/// Of two approvals sharing a slot and its predecessor, one commits; the other
+/// writes nothing, including on the slots only it named.
+#[tokio::test]
+async fn overlapping_correction_batches_commit_exactly_one_in_either_tier() {
+    let (store, _warehouse) = store_with_tenant_identity().await;
+    let a = store.scoped("tenant", "a").await.unwrap();
+    let other = store.scoped("tenant", "a").await.unwrap();
+    a.append(&(0..8).map(|n| slot(n, 10, 7)).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    let mut version = 7;
+    for archived in [false, true] {
+        if archived {
+            store
+                .admin()
+                .archive(D21 + SignedDuration::from_hours(24), 4)
+                .await
+                .unwrap();
+        }
+        let rows = count(&a, "SELECT COUNT(*) FROM readings_versions").await;
+        let left: Vec<_> = (0..5).map(|n| slot(n, 20, version)).collect();
+        let right: Vec<_> = (3..8).map(|n| slot(n, 30, version)).collect();
+        let (l, r) = tokio::join!(
+            a.correct_if_current(&left),
+            other.correct_if_current(&right)
+        );
+        let won = match (l, r) {
+            (Ok(won), Err(lost)) | (Err(lost), Ok(won)) => {
+                // A lost snapshot race is retryable; its retry finds the shared
+                // slots consumed.
+                assert!(matches!(
+                    lost,
+                    meterstore::Error::PredecessorMismatch { .. }
+                        | meterstore::Error::ConcurrentWrite
+                ));
+                won
+            }
+            pair => panic!("exactly one approval must commit: {pair:?}"),
+        };
+        assert_eq!(won.len(), 5);
+        assert_eq!(
+            count(&a, "SELECT COUNT(*) FROM readings_versions").await,
+            rows + 5,
+            "archived: {archived}"
+        );
+        // Bring every slot to one version for the next round.
+        version += 2;
+        a.append(&(0..8).map(|n| slot(n, 10, version)).collect::<Vec<_>>())
+            .await
+            .unwrap();
+    }
+}
+
+/// A correction the store cannot make atomic is refused before anything is
+/// written: slots on both sides of the watermark, or one slot named twice.
+#[tokio::test]
+async fn a_correction_batch_the_store_cannot_make_atomic_is_refused() {
+    let (store, _warehouse) = store_with_tenant_identity().await;
+    let a = store.scoped("tenant", "a").await.unwrap();
+    a.append(&[slot(0, 10, 7), slot(1, 10, 7)]).await.unwrap();
+
+    let twice = a
+        .correct_if_current(&[slot(0, 20, 7), slot(0, 30, 7)])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(twice, meterstore::Error::Encode { .. }),
+        "{twice:?}"
+    );
+    assert!(matches!(
+        a.correct_if_current(&[]).await,
+        Err(meterstore::Error::Encode { .. })
+    ));
+
+    // Every series passes the session's scope, not only the first: a second
+    // tenant's slot inside tenant a's approval writes nothing for either.
+    let before = count(&store, "SELECT COUNT(*) FROM readings_versions").await;
+    let foreign = a
+        .correct_if_current(&[slot(1, 20, 7), reading_at(D20, "b", 20, 7)])
+        .await
+        .unwrap_err();
+    // The scope refusal, before any predecessor is read.
+    assert!(
+        matches!(foreign, meterstore::Error::Config(_)),
+        "{foreign:?}"
+    );
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM readings_versions").await,
+        before
+    );
+
+    store
+        .admin()
+        .archive(D21 + SignedDuration::from_hours(24), 4)
+        .await
+        .unwrap();
+    let watermark = store.watermark().await.unwrap().get();
+    let hot = reading_at(watermark, "a", 10, 7);
+    a.append(std::slice::from_ref(&hot)).await.unwrap();
+    let rows = count(&a, "SELECT COUNT(*) FROM readings_versions").await;
+    let mixed = a
+        .correct_if_current(&[slot(0, 20, 7), reading_at(watermark, "a", 20, 7)])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(mixed, meterstore::Error::MixedTierBatch { .. }),
+        "{mixed:?}"
+    );
+    assert_eq!(
+        count(&a, "SELECT COUNT(*) FROM readings_versions").await,
+        rows
+    );
 }

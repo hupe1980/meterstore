@@ -8,9 +8,12 @@
 //! competing with the operational workload the tiering exists to protect.
 
 use async_trait::async_trait;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use sqlx::{PgPool, Row};
-use time::{Duration, OffsetDateTime};
+
+use crate::pgtime::{PgDate, PgTimestamp};
 use tracing::{debug, info, warn};
 
 use crate::arrow::array::{
@@ -30,7 +33,7 @@ pub struct PostgresHot {
     pool: PgPool,
     scan_chunk_rows: usize,
     integrity_constraints: bool,
-    ddl_lock_timeout: Duration,
+    ddl_lock_timeout: SignedDuration,
 }
 
 impl PostgresHot {
@@ -53,7 +56,7 @@ impl PostgresHot {
     /// on a table that ingest is writing to continuously. Long enough that an
     /// ordinary transaction commits and the DDL proceeds; short enough that a
     /// forgotten `BEGIN` does not take the write path down with it.
-    const DEFAULT_DDL_LOCK_TIMEOUT: Duration = Duration::seconds(3);
+    const DEFAULT_DDL_LOCK_TIMEOUT: SignedDuration = SignedDuration::from_secs(3);
 
     /// The hot tier over a [`Database`](crate::Database).
     ///
@@ -87,8 +90,8 @@ impl PostgresHot {
     /// The full argument is under [Operations][ops].
     ///
     /// [ops]: https://hupe1980.github.io/meterstore/docs/operations/#locks-and-why-ddl-gives-up
-    pub fn ddl_lock_timeout(mut self, timeout: Duration) -> Self {
-        self.ddl_lock_timeout = timeout.max(Duration::ZERO);
+    pub fn ddl_lock_timeout(mut self, timeout: SignedDuration) -> Self {
+        self.ddl_lock_timeout = timeout.max(SignedDuration::ZERO);
         self
     }
 
@@ -443,7 +446,7 @@ async fn add_integrity_constraints(
     conn: &mut sqlx::PgConnection,
     table: &str,
     partition: &str,
-    lock_timeout: Duration,
+    lock_timeout: SignedDuration,
 ) -> Result<()> {
     // Ships in contrib; supplies the GiST equality operators for text and
     // numeric, without which the constraint cannot combine `=` with `&&`.
@@ -606,8 +609,8 @@ impl PostgresHot {
         table: &str,
         merge_key: &[String],
         batch: &RecordBatch,
-        guard: Option<(Duration, &dyn ColdStore)>,
-        expected: Option<&crate::ScopedVersion>,
+        guard: Option<(SignedDuration, &dyn ColdStore)>,
+        expected: Option<&[crate::ScopedVersion]>,
     ) -> Result<Vec<crate::session::Displacement>> {
         // The reporting snapshot is valid only for a committed transaction.
         // Both a serialization failure and a deadlock confirm a complete abort.
@@ -631,16 +634,16 @@ impl PostgresHot {
         table: &str,
         merge_key: &[String],
         batch: &RecordBatch,
-        guard: Option<(Duration, &dyn ColdStore)>,
-        expected: Option<&crate::ScopedVersion>,
+        guard: Option<(SignedDuration, &dyn ColdStore)>,
+        expected: Option<&[crate::ScopedVersion]>,
     ) -> Result<Vec<crate::session::Displacement>> {
         use crate::session::{Displacement, Effect, StoredValue};
 
         let n = batch.num_rows();
-        if expected.is_some() && n != 1 {
+        if expected.is_some_and(|e| e.len() != n) {
             return Err(Error::encode(
                 "intervals",
-                "a conditional correction requires one row",
+                "a conditional correction names one predecessor per row",
             ));
         }
         if n == 0 {
@@ -721,7 +724,7 @@ impl PostgresHot {
         // already present, which is what separates a replay from a backfill.
         let malo: Vec<String> = rows.iter().map(|(k, ..)| k.0.clone()).collect();
         let obis: Vec<String> = rows.iter().map(|(k, ..)| k.1.clone()).collect();
-        let from: Vec<OffsetDateTime> = rows.iter().map(|(k, ..)| k.2).collect();
+        let from: Vec<Timestamp> = rows.iter().map(|(k, ..)| k.2).collect();
         let mut tx = match guard {
             Some((step, cold)) => self.begin_single_tier(table, step, cold, &from).await?,
             None => self
@@ -755,12 +758,12 @@ impl PostgresHot {
         let stored = sqlx::query(checked(sql, identifiers)?)
             .bind(&malo)
             .bind(&obis)
-            .bind(&from)
+            .bind(from.iter().copied().map(PgTimestamp).collect::<Vec<_>>())
             .fetch_all(&mut *tx)
             .await
             .map_err(pg)?;
 
-        type Key = (String, String, OffsetDateTime, Vec<(String, String)>);
+        type Key = (String, String, Timestamp, Vec<(String, String)>);
         let mut current: std::collections::HashMap<Key, StoredValue> = Default::default();
         let mut exact: std::collections::HashMap<(Key, u128), StoredValue> = Default::default();
 
@@ -772,7 +775,7 @@ impl PostgresHot {
             let key: Key = (
                 row.try_get(0).map_err(pg)?,
                 row.try_get(1).map_err(pg)?,
-                row.try_get(2).map_err(pg)?,
+                row.try_get::<PgTimestamp, _>(2).map_err(pg)?.0,
                 ident,
             );
 
@@ -780,7 +783,10 @@ impl PostgresHot {
             let quality: String = row.try_get(5).map_err(pg)?;
             let scope: String = row.try_get(7).map_err(pg)?;
             let held = StoredValue {
-                to: row.try_get(col::TO).map_err(pg)?,
+                to: row
+                    .try_get::<Option<PgTimestamp>, _>(col::TO)
+                    .map_err(pg)?
+                    .map(|t| t.0),
                 value: row.try_get(3).map_err(pg)?,
                 assertion_attributes: assertions
                     .iter()
@@ -796,7 +802,7 @@ impl PostgresHot {
                     crate::version::VersionScope::parse(&scope)?,
                     decimal_to_version(row.try_get(6).map_err(pg)?)?,
                 ),
-                recorded_at: row.try_get(8).map_err(pg)?,
+                recorded_at: row.try_get::<PgTimestamp, _>(8).map_err(pg)?.0,
             };
 
             exact.insert((key.clone(), held.version.version().get()), held.clone());
@@ -811,14 +817,20 @@ impl PostgresHot {
             }
         }
 
+        // Every row's predecessor before any row is published, in this
+        // transaction: one stale slot refuses the whole correction.
         if let Some(expected) = expected {
-            let (key, written) = &rows[0];
-            expected.require_current(current.get(key).map(|held| &held.version))?;
-            if written.version != expected.next()? {
-                return Err(Error::encode(
-                    col::VERSION,
-                    "a conditional correction must write the predecessor's successor",
-                ));
+            for ((key, written), expected) in rows.iter().zip(expected) {
+                expected.require_current(
+                    current.get(key).map(|held| &held.version),
+                    (&key.0, &key.1, key.2),
+                )?;
+                if written.version != expected.next()? {
+                    return Err(Error::encode(
+                        col::VERSION,
+                        "a conditional correction must write the predecessor's successor",
+                    ));
+                }
             }
         }
         let inserted = self.insert_rows(&mut tx, table, merge_key, batch).await?;
@@ -936,7 +948,7 @@ impl PostgresHot {
         let mut obis = Vec::with_capacity(n);
         let mut sparte = Vec::with_capacity(n);
         let mut from = Vec::with_capacity(n);
-        let mut to: Vec<Option<OffsetDateTime>> = Vec::with_capacity(n);
+        let mut to: Vec<Option<PgTimestamp>> = Vec::with_capacity(n);
         let mut value = Vec::with_capacity(n);
         let mut unit = Vec::with_capacity(n);
         let mut quality = Vec::with_capacity(n);
@@ -955,8 +967,8 @@ impl PostgresHot {
             melo.push(r.melo.map(str::to_string));
             obis.push(r.obis.to_string());
             sparte.push(r.sparte.to_string());
-            from.push(r.from);
-            to.push(r.to);
+            from.push(PgTimestamp(r.from));
+            to.push(r.to.map(PgTimestamp));
             value.push(r.value);
             unit.push(r.unit.to_string());
             quality.push(r.quality.to_string());
@@ -966,8 +978,8 @@ impl PostgresHot {
             provenance.push(r.provenance.map(str::to_string));
             version.push(r.version);
             version_scope.push(r.version_scope.to_string());
-            recorded_at.push(r.recorded_at);
-            balancing_day.push(r.balancing_day);
+            recorded_at.push(PgTimestamp(r.recorded_at));
+            balancing_day.push(PgDate(r.balancing_day));
         }
 
         // Extra column values, as text arrays. Config validation restricts
@@ -1347,16 +1359,16 @@ impl PostgresHot {
                     .chain(extra.iter().map(String::as_str));
                 let mut query = sqlx::query(checked(sql, identifiers)?);
                 if let Some(start) = range.start() {
-                    query = query.bind(start);
+                    query = query.bind(PgTimestamp(start));
                 }
                 if let Some(end) = range.end() {
-                    query = query.bind(end);
+                    query = query.bind(PgTimestamp(end));
                 }
                 if let Some(values) = &cursor {
                     for value in values {
                         query = match value {
                             CursorValue::Text(v) => query.bind(v.clone()),
-                            CursorValue::Timestamp(v) => query.bind(*v),
+                            CursorValue::Timestamp(v) => query.bind(PgTimestamp(*v)),
                             CursorValue::Numeric(v) => query.bind(*v),
                         };
                     }
@@ -1419,9 +1431,9 @@ impl PostgresHot {
         &self,
         table: &str,
         id: &PartitionId,
-        step: Duration,
+        step: SignedDuration,
     ) -> Result<bool> {
-        let name = id.relation_name()?;
+        let name = id.relation_name();
         if self.relation_exists(&name).await? {
             return Ok(false);
         }
@@ -1438,9 +1450,9 @@ impl PostgresHot {
         conn: &mut sqlx::PgConnection,
         table: &str,
         id: &PartitionId,
-        step: Duration,
+        step: SignedDuration,
     ) -> Result<bool> {
-        let name = id.relation_name()?;
+        let name = id.relation_name();
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(lock_key("partition", &name))
             .execute(&mut *conn)
@@ -1540,7 +1552,7 @@ impl PostgresHot {
         }
         let mut relations = vec![table.to_string()];
         for partition in partitions_of(&self.pool, table, Attachment::Detached).await? {
-            relations.push(partition.relation_name()?);
+            relations.push(partition.relation_name());
         }
         let mut tx = self.begin_ddl().await?;
         for relation in &relations {
@@ -1569,10 +1581,10 @@ impl PostgresHot {
     /// from the one this fixes.
     async fn begin_ddl(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
         let mut tx = self.pool.begin().await.map_err(pg)?;
-        if self.ddl_lock_timeout > Duration::ZERO {
+        if self.ddl_lock_timeout > SignedDuration::ZERO {
             // Interpolated rather than bound: `SET` takes no parameters, and the
             // value is an integer this crate computed from its own configuration.
-            let ms = self.ddl_lock_timeout.whole_milliseconds().max(1);
+            let ms = self.ddl_lock_timeout.as_millis().max(1);
             sqlx::query(checked(format!("SET LOCAL lock_timeout = {ms}"), [""; 0])?)
                 .execute(&mut *tx)
                 .await
@@ -1586,9 +1598,9 @@ impl PostgresHot {
     async fn begin_single_tier(
         &self,
         table: &str,
-        step: Duration,
+        step: SignedDuration,
         cold: &dyn ColdStore,
-        starts: &[OffsetDateTime],
+        starts: &[Timestamp],
     ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
         let mut tx = self.begin_ddl().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
@@ -1622,7 +1634,7 @@ impl PostgresHot {
         let mut start = crate::watermark::align_to_step(first, step)?;
         while start <= last {
             let id = PartitionId::new(table, start);
-            if !relation_exists_in(&mut tx, &id.relation_name()?).await? {
+            if !relation_exists_in(&mut tx, &id.relation_name()).await? {
                 self.create_partition_in(&mut tx, table, &id, step).await?;
             }
             start += step;
@@ -1909,7 +1921,7 @@ fn pg_type(ty: &crate::arrow::datatypes::DataType) -> Result<&'static str> {
 #[derive(Debug, Clone)]
 enum CursorValue {
     Text(String),
-    Timestamp(OffsetDateTime),
+    Timestamp(Timestamp),
     Numeric(Decimal),
 }
 
@@ -1931,7 +1943,7 @@ impl CursorValue {
 
         Ok(match kind {
             Some(DataType::Timestamp(_, _)) => {
-                Self::Timestamp(row.try_get::<OffsetDateTime, _>(index).map_err(pg)?)
+                Self::Timestamp(row.try_get::<PgTimestamp, _>(index).map_err(pg)?.0)
             }
             Some(DataType::Decimal128(_, _)) => {
                 Self::Numeric(row.try_get::<Decimal, _>(index).map_err(pg)?)
@@ -2017,11 +2029,12 @@ fn rows_to_batches(
         obis.push(row.try_get::<String, _>(2).map_err(pg)?);
         sparte.push(row.try_get::<String, _>(3).map_err(pg)?);
         from.push(schema::micros(
-            row.try_get::<OffsetDateTime, _>(4).map_err(pg)?,
+            row.try_get::<PgTimestamp, _>(4).map_err(pg)?.0,
         ));
         to.push(
-            row.try_get::<Option<OffsetDateTime>, _>(5)
+            row.try_get::<Option<PgTimestamp>, _>(5)
                 .map_err(pg)?
+                .map(|t| t.0)
                 .map(schema::micros),
         );
         value.push(decimal_to_i128(
@@ -2042,11 +2055,9 @@ fn rows_to_batches(
         )?);
         version_scope.push(row.try_get::<String, _>(14).map_err(pg)?);
         recorded_at.push(schema::micros(
-            row.try_get::<OffsetDateTime, _>(15).map_err(pg)?,
+            row.try_get::<PgTimestamp, _>(15).map_err(pg)?.0,
         ));
-        balancing_day.push(schema::date32(
-            row.try_get::<time::Date, _>(16).map_err(pg)?,
-        ));
+        balancing_day.push(schema::date32(row.try_get::<PgDate, _>(16).map_err(pg)?.0));
     }
 
     let tz: std::sync::Arc<str> = "UTC".into();
@@ -2103,9 +2114,9 @@ struct RowView<'a> {
     melo: Option<&'a str>,
     obis: &'a str,
     sparte: &'a str,
-    from: OffsetDateTime,
+    from: Timestamp,
     /// `None` on a point table: a register reading is an instant, not a span.
-    to: Option<OffsetDateTime>,
+    to: Option<Timestamp>,
     value: Decimal,
     unit: &'a str,
     quality: &'a str,
@@ -2115,9 +2126,9 @@ struct RowView<'a> {
     provenance: Option<&'a str>,
     version: Decimal,
     version_scope: &'a str,
-    recorded_at: OffsetDateTime,
+    recorded_at: Timestamp,
     /// Derived by the encoder, never here — this only carries it across.
-    balancing_day: time::Date,
+    balancing_day: jiff::civil::Date,
 }
 
 impl<'a> RowView<'a> {
@@ -2139,7 +2150,7 @@ impl<'a> RowView<'a> {
                 .map(|a| a.value(row))
         }
         /// A timestamp that may be absent — `to` on a point table.
-        fn ts_opt(batch: &RecordBatch, name: &str, row: usize) -> Result<Option<OffsetDateTime>> {
+        fn ts_opt(batch: &RecordBatch, name: &str, row: usize) -> Result<Option<Timestamp>> {
             let column = batch
                 .column_by_name(name)
                 .and_then(|c| c.as_any().downcast_ref::<TimestampMicrosecondArray>())
@@ -2147,20 +2158,20 @@ impl<'a> RowView<'a> {
             if column.is_null(row) {
                 return Ok(None);
             }
-            OffsetDateTime::from_unix_timestamp_nanos(i128::from(column.value(row)) * 1_000)
+            Timestamp::from_nanosecond(i128::from(column.value(row)) * 1_000)
                 .map(Some)
                 .map_err(|e| Error::encode(name, e.to_string()))
         }
-        fn ts(batch: &RecordBatch, name: &str, row: usize) -> Result<OffsetDateTime> {
+        fn ts(batch: &RecordBatch, name: &str, row: usize) -> Result<Timestamp> {
             let micros = batch
                 .column_by_name(name)
                 .and_then(|c| c.as_any().downcast_ref::<TimestampMicrosecondArray>())
                 .ok_or_else(|| Error::encode(name, "expected a timestamp column"))?
                 .value(row);
-            OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1_000)
+            Timestamp::from_nanosecond(i128::from(micros) * 1_000)
                 .map_err(|e| Error::encode(name, e.to_string()))
         }
-        fn date(batch: &RecordBatch, name: &str, row: usize) -> Result<time::Date> {
+        fn date(batch: &RecordBatch, name: &str, row: usize) -> Result<jiff::civil::Date> {
             let days = batch
                 .column_by_name(name)
                 .and_then(|c| {
@@ -2332,6 +2343,9 @@ fn scan_err(relation: &str, e: sqlx::Error) -> Error {
 
 /// Map a `sqlx` failure into our error type.
 fn pg(e: sqlx::Error) -> Error {
+    if let Some(undecodable) = crate::pgtime::decode_failure(&e) {
+        return undecodable;
+    }
     let Some(db) = e.as_database_error() else {
         return Error::Storage(e.to_string());
     };
@@ -2385,7 +2399,7 @@ const LOCK_NOT_AVAILABLE: &str = "55P03";
 /// The timeout is the whole point of the DDL path (see [`Error::LockTimeout`]),
 /// so the one error it exists to produce is named rather than flattened into a
 /// storage failure whose message a caller would have to grep.
-fn pg_ddl(relation: &str, operation: &str, timeout: Duration, e: sqlx::Error) -> Error {
+fn pg_ddl(relation: &str, operation: &str, timeout: SignedDuration, e: sqlx::Error) -> Error {
     // The partition creation lock can outlive a serializable writer's
     // snapshot: a competing creator has committed the relation, while this
     // transaction still sees an empty catalogue. Retry with a fresh snapshot.
@@ -2407,7 +2421,7 @@ fn pg_ddl(relation: &str, operation: &str, timeout: Duration, e: sqlx::Error) ->
         true => Error::LockTimeout {
             relation: relation.to_string(),
             operation: operation.to_string(),
-            waited_ms: timeout.whole_milliseconds().max(0) as u64,
+            waited_ms: timeout.as_millis().max(0) as u64,
         },
         false => pg(e),
     }
@@ -2555,11 +2569,11 @@ impl HotStore for PostgresHot {
     async fn ensure_partitions(
         &self,
         table: &str,
-        from: OffsetDateTime,
-        until: OffsetDateTime,
-        step: Duration,
+        from: Timestamp,
+        until: Timestamp,
+        step: SignedDuration,
     ) -> Result<Vec<PartitionId>> {
-        if step <= Duration::ZERO {
+        if step <= SignedDuration::ZERO {
             return Err(Error::config("partition step must be positive"));
         }
 
@@ -2618,7 +2632,7 @@ impl HotStore for PostgresHot {
         // attached ones, so whatever still matches the naming convention with no
         // parent is exactly the detached leftovers.
         for orphan in self.orphaned_partitions(table).await? {
-            let name = orphan.relation_name()?;
+            let name = orphan.relation_name();
             sqlx::query(checked(
                 format!(r#"DROP TABLE IF EXISTS "{name}""#),
                 [name.as_str()],
@@ -2650,7 +2664,7 @@ impl HotStore for PostgresHot {
     }
 
     async fn partition_exists(&self, partition: &PartitionId) -> Result<bool> {
-        self.relation_exists(&partition.relation_name()?).await
+        self.relation_exists(&partition.relation_name()).await
     }
 
     /// Detach a partition, under the DDL lock timeout.
@@ -2667,7 +2681,7 @@ impl HotStore for PostgresHot {
     /// [`deferred`](field@crate::ArchivalOutcome::deferred) and retries on the next
     /// one, with nothing changed in between.
     async fn detach_partition(&self, partition: &PartitionId) -> Result<()> {
-        let name = partition.relation_name()?;
+        let name = partition.relation_name();
         let table = partition.table();
         let mut tx = self.begin_ddl().await?;
 
@@ -2722,7 +2736,7 @@ impl HotStore for PostgresHot {
         config: &crate::ValidatedTableConfig,
         batch: &RecordBatch,
         cold: &dyn ColdStore,
-        expected: Option<&crate::ScopedVersion>,
+        expected: Option<&[crate::ScopedVersion]>,
     ) -> Result<Vec<crate::session::Displacement>> {
         self.insert_reporting(
             config.name(),
@@ -2840,7 +2854,7 @@ impl HotStore for PostgresHot {
                 continue;
             }
 
-            let name = partition.relation_name()?;
+            let name = partition.relation_name();
             debug!(table, partition = %name, "scanning a hot partition");
             streams.push(self.chunked_scan(&name, range, spec));
         }
@@ -2863,11 +2877,11 @@ impl HotStore for PostgresHot {
         // A detached partition holds exactly one window by construction, so the
         // range is unbounded *within* that relation and the chunking is the same
         // machinery the query path uses.
-        Ok(self.chunked_scan(&partition.relation_name()?, TimeRange::unbounded(), spec))
+        Ok(self.chunked_scan(&partition.relation_name(), TimeRange::unbounded(), spec))
     }
 
     async fn distinct_malo_ids(&self, partition: &PartitionId) -> Result<Option<u64>> {
-        let name = partition.relation_name()?;
+        let name = partition.relation_name();
         // Answerable from the `(malo_id, "from")` index as an index-only scan,
         // so it touches no heap pages and evicts nothing the operational
         // workload is using — which is the same reason archival prefers a closed
@@ -2896,9 +2910,9 @@ impl HotStore for PostgresHot {
     async fn drop_partition(
         &self,
         partition: &PartitionId,
-        reclaimed_below: OffsetDateTime,
+        reclaimed_below: Timestamp,
     ) -> Result<Reclamation> {
-        let name = partition.relation_name()?;
+        let name = partition.relation_name();
         let mut tx = self.begin_ddl().await?;
 
         // **Expire first, then ask.** The sweep is the reclaimer's own work
@@ -2923,13 +2937,14 @@ impl HotStore for PostgresHot {
         // read but before the commit. That one is caught on the reader's side,
         // which re-reads `reclaimed_below` after pinning, and failing that by
         // the scan's own guard. Both are loud.
-        let floor = sqlx::query_scalar::<_, Option<OffsetDateTime>>(
+        let floor = sqlx::query_scalar::<_, Option<PgTimestamp>>(
             r#"SELECT min(watermark) FROM meterstore_pins WHERE "table" = $1"#,
         )
         .bind(partition.table())
         .fetch_one(&mut *tx)
         .await
-        .map_err(pg)?;
+        .map_err(pg)?
+        .map(|t| t.0);
 
         if let Some(floor) = floor
             && floor < reclaimed_below
@@ -2969,7 +2984,7 @@ impl HotStore for PostgresHot {
                        )"#,
         )
         .bind(partition.table())
-        .bind(reclaimed_below)
+        .bind(PgTimestamp(reclaimed_below))
         .execute(&mut *tx)
         .await
         .map_err(pg)?;
@@ -2982,8 +2997,8 @@ impl HotStore for PostgresHot {
     async fn pin_reader(
         &self,
         table: &str,
-        watermark: OffsetDateTime,
-        expires_at: OffsetDateTime,
+        watermark: Timestamp,
+        expires_at: Timestamp,
     ) -> Result<Option<ReaderPin>> {
         let id = sqlx::query_scalar::<_, i64>(
             r#"INSERT INTO meterstore_pins ("table", watermark, expires_at)
@@ -2991,8 +3006,8 @@ impl HotStore for PostgresHot {
                RETURNING pin"#,
         )
         .bind(table)
-        .bind(watermark)
-        .bind(expires_at)
+        .bind(PgTimestamp(watermark))
+        .bind(PgTimestamp(expires_at))
         .fetch_one(&self.pool)
         .await
         .map_err(pg)?;
@@ -3008,13 +3023,14 @@ impl HotStore for PostgresHot {
         Ok(())
     }
 
-    async fn reclaimed_below(&self, table: &str) -> Result<Option<OffsetDateTime>> {
-        sqlx::query_scalar::<_, OffsetDateTime>(
+    async fn reclaimed_below(&self, table: &str) -> Result<Option<Timestamp>> {
+        sqlx::query_scalar::<_, PgTimestamp>(
             r#"SELECT reclaimed_below FROM meterstore_reclaimed WHERE "table" = $1"#,
         )
         .bind(table)
         .fetch_optional(&self.pool)
         .await
+        .map(|t| t.map(|t| t.0))
         .map_err(pg)
     }
 
@@ -3022,7 +3038,7 @@ impl HotStore for PostgresHot {
         partitions_of(&self.pool, table, Attachment::Detached).await
     }
 
-    async fn partition_starts(&self, table: &str) -> Result<Option<Vec<OffsetDateTime>>> {
+    async fn partition_starts(&self, table: &str) -> Result<Option<Vec<Timestamp>>> {
         Ok(Some(
             partitions_of(&self.pool, table, Attachment::Any)
                 .await?
@@ -3035,7 +3051,7 @@ impl HotStore for PostgresHot {
     async fn invariant_violations(&self, table: &str, watermark: TieringWatermark) -> Result<u64> {
         let sql = format!(r#"SELECT count(*) FROM "{table}" WHERE "from" < $1"#);
         let count = sqlx::query_scalar::<_, i64>(checked(sql, [table])?)
-            .bind(watermark.get())
+            .bind(PgTimestamp(watermark.get()))
             .fetch_one(&self.pool)
             .await
             .map_err(pg)?;
@@ -3097,9 +3113,8 @@ fn column_ddl(f: &crate::arrow::datatypes::Field) -> Result<String> {
 /// Partition bounds cannot be parameterised, so this is the one place a value
 /// reaches SQL as text. It is a `Timestamp` we produced ourselves — never user
 /// input — and the format is fixed.
-fn pg_timestamp(ts: OffsetDateTime) -> Result<String> {
-    ts.format(&time::format_description::well_known::Rfc3339)
-        .map_err(|e| Error::encode("partition bound", e.to_string()))
+fn pg_timestamp(ts: Timestamp) -> Result<String> {
+    Ok(ts.to_string())
 }
 
 /// Convert a Postgres `NUMERIC` into the fixed-point column representation.
@@ -3185,7 +3200,7 @@ mod tests {
     }
 
     use super::*;
-    use time::macros::datetime;
+    use crate::ts;
 
     #[test]
     fn partitions_are_created_on_the_shared_alignment() {
@@ -3194,9 +3209,12 @@ mod tests {
         // and archives as empty. This asserts the hot tier uses the
         // shared one rather than a private copy.
         assert_eq!(
-            crate::watermark::align_to_step(datetime!(2026-07-20 13:47:03 UTC), Duration::DAY)
-                .unwrap(),
-            datetime!(2026-07-20 00:00 UTC)
+            crate::watermark::align_to_step(
+                ts("2026-07-20T13:47:03Z"),
+                SignedDuration::from_hours(24)
+            )
+            .unwrap(),
+            ts("2026-07-20T00:00Z")
         );
     }
 

@@ -7,20 +7,20 @@
 #![cfg(feature = "testkit")]
 
 use datafusion::scalar::ScalarValue;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::MeterStore;
 use meterstore::arrow::datatypes::{DataType, Field};
 use meterstore::config::{TableConfig, ValidatedTableConfig};
 use meterstore::testkit::{MeteringWorkload, TestHarness};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 fn config(attributes: &[(&str, bool)]) -> ValidatedTableConfig {
     attributes
         .iter()
         .fold(
-            TableConfig::new(TestHarness::TABLE).settlement_lag(Duration::DAY),
+            TableConfig::new(TestHarness::TABLE).settlement_lag(SignedDuration::from_hours(24)),
             |c, (name, nullable)| c.attribute_column(Field::new(*name, DataType::Utf8, *nullable)),
         )
         .build()
@@ -28,7 +28,7 @@ fn config(attributes: &[(&str, bool)]) -> ValidatedTableConfig {
 }
 
 /// One day of one measuring point, each series carrying `extra`.
-fn day(start: OffsetDateTime, extra: &[(&str, &str)]) -> Vec<meterstore::encode::StoredSeries> {
+fn day(start: Timestamp, extra: &[(&str, &str)]) -> Vec<meterstore::encode::StoredSeries> {
     MeteringWorkload::new(start)
         .seed(0x25)
         .malo_ids(1)
@@ -55,7 +55,7 @@ async fn count(store: &MeterStore, sql: &str) -> i64 {
 
 async fn harness(config: ValidatedTableConfig) -> TestHarness {
     let h = TestHarness::with_config(config).await.expect("harness");
-    h.ensure_partitions(START, START + Duration::days(4))
+    h.ensure_partitions(START, START + SignedDuration::from_hours(24 * 4))
         .await
         .expect("partitions");
     h.seed_watermark(START).await.expect("watermark");
@@ -80,7 +80,10 @@ async fn a_nullable_column_added_later_archives() {
     // Declared and not yet applied: refused, naming the remedy — not a
     // retryable storage failure a supervisor would loop on.
     let err = after
-        .append(&day(START + Duration::DAY, &[("bilanzkreis", "BK-1")]))
+        .append(&day(
+            START + SignedDuration::from_hours(24),
+            &[("bilanzkreis", "BK-1")],
+        ))
         .await
         .expect_err("the hot table has no such column yet");
     assert!(
@@ -92,7 +95,10 @@ async fn a_nullable_column_added_later_archives() {
         .hot_writer()
         .await
         .expect("writer")
-        .append(&day(START + Duration::DAY, &[("bilanzkreis", "BK-1")]))
+        .append(&day(
+            START + SignedDuration::from_hours(24),
+            &[("bilanzkreis", "BK-1")],
+        ))
         .await
         .expect_err("the bulk writer meets the same missing column");
     assert!(
@@ -102,17 +108,20 @@ async fn a_nullable_column_added_later_archives() {
 
     after.admin().create_tables().await.expect("apply");
     after
-        .append(&day(START + Duration::DAY, &[("bilanzkreis", "BK-1")]))
+        .append(&day(
+            START + SignedDuration::from_hours(24),
+            &[("bilanzkreis", "BK-1")],
+        ))
         .await
         .expect("day two, carrying the column");
     after
         .admin()
-        .archive(START + Duration::days(3), 4)
+        .archive(START + SignedDuration::from_hours(24 * 3), 4)
         .await
         .expect("archive");
     assert_eq!(
         after.watermark().await.expect("watermark").get(),
-        START + Duration::days(2),
+        START + SignedDuration::from_hours(24 * 2),
         "both days archived"
     );
 
@@ -159,17 +168,20 @@ async fn a_column_no_longer_declared_archives_with_its_values() {
         .build()
         .await
         .expect("a withdrawn nullable column is safe");
-    h.ingest(&withdrawn, &day(START + Duration::DAY, &[]))
-        .await
-        .expect("day two");
+    h.ingest(
+        &withdrawn,
+        &day(START + SignedDuration::from_hours(24), &[]),
+    )
+    .await
+    .expect("day two");
     withdrawn
         .admin()
-        .archive(START + Duration::days(3), 4)
+        .archive(START + SignedDuration::from_hours(24 * 3), 4)
         .await
         .expect("archive");
     assert_eq!(
         withdrawn.watermark().await.unwrap().get(),
-        START + Duration::days(2)
+        START + SignedDuration::from_hours(24 * 2)
     );
 
     // A late correction under the withdrawn declaration carries no value for
@@ -228,7 +240,7 @@ async fn a_permuted_declaration_is_matched_by_name_on_the_hot_path() {
     h.ingest(
         &permuted,
         &day(
-            START + Duration::DAY,
+            START + SignedDuration::from_hours(24),
             &[("bilanzkreis", "BK-1"), ("netzgebiet", "NG-9")],
         ),
     )
@@ -287,7 +299,7 @@ async fn a_snapshot_from_before_a_column_was_added_still_reads() {
     h.ingest(&before, &day(START, &[])).await.unwrap();
     before
         .admin()
-        .archive(START + Duration::days(2), 4)
+        .archive(START + SignedDuration::from_hours(24 * 2), 4)
         .await
         .unwrap();
     let pinned = before.admin().snapshots().await.unwrap()[0].snapshot_id;

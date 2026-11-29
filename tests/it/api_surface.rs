@@ -220,3 +220,27 @@ fn no_published_signature_names_sqlx() {
         "a published signature names the driver; take or return a `meterstore::Database`: {offenders:#?}"
     );
 }
+
+#[test]
+fn the_date_time_stack_is_metering_s() {
+    // One date-time stack across the store and the domain it serves: a
+    // consumer passes `metering`'s `jiff` values in and gets them back, with no
+    // conversion and no second crate. A `time` dependency here would let a
+    // signature name it, and a caller on `metering` alone could not build one.
+    let manifest =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+            .expect("Cargo.toml");
+    for name in ["time", "time-tz", "chrono"] {
+        assert!(
+            !manifest
+                .lines()
+                .any(|l| l.trim_start().starts_with(&format!("{name} ="))),
+            "Cargo.toml declares {name}; the date-time stack is `jiff`, through `metering`"
+        );
+    }
+    let jiff = manifest
+        .lines()
+        .find(|l| l.trim_start().starts_with("jiff ="))
+        .expect("jiff is a direct dependency, pinned to metering's major");
+    assert!(jiff.contains("version = \"1\""), "{jiff}");
+}

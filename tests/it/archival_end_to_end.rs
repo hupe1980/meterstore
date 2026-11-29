@@ -19,23 +19,24 @@ use meterstore::tiering::Archiver;
 use meterstore::tiering::store::{ColdStore, HotStore, PartitionId, WriteHints, stream_of};
 use meterstore::watermark::{ArchivalWindow, TieringWatermark};
 
+use crate::ts;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent};
 use iceberg_catalog_sql::{
     SQL_CATALOG_PROP_BIND_STYLE, SQL_CATALOG_PROP_URI, SQL_CATALOG_PROP_WAREHOUSE, SqlBindStyle,
     SqlCatalogBuilder,
 };
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::delivery::MeasurementSource;
 use sqlx::PgPool;
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
 const TABLE: &str = "readings_versions";
-const D20: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
-const D21: OffsetDateTime = datetime!(2026-07-21 00:00 UTC);
-const D22: OffsetDateTime = datetime!(2026-07-22 00:00 UTC);
-const D23: OffsetDateTime = datetime!(2026-07-23 00:00 UTC);
-const D24: OffsetDateTime = datetime!(2026-07-24 00:00 UTC);
-const NOW: OffsetDateTime = datetime!(2026-07-30 00:00 UTC);
+const D20: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
+const D21: Timestamp = Timestamp::constant(1784592000, 0); // 2026-07-21T00:00Z
+const D22: Timestamp = Timestamp::constant(1784678400, 0); // 2026-07-22T00:00Z
+const D23: Timestamp = Timestamp::constant(1784764800, 0); // 2026-07-23T00:00Z
+const D24: Timestamp = Timestamp::constant(1784851200, 0); // 2026-07-24T00:00Z
+const NOW: Timestamp = Timestamp::constant(1785369600, 0); // 2026-07-30T00:00Z
 
 struct Harness {
     hot: PostgresHot,
@@ -95,7 +96,7 @@ impl Harness {
         }
     }
 
-    async fn insert_readings(&self, start: OffsetDateTime, count: i64, version: i64) {
+    async fn insert_readings(&self, start: Timestamp, count: i64, version: i64) {
         let source = MeasurementSource::Mscons {
             pid: 13_005,
             message_ref: None,
@@ -104,7 +105,7 @@ impl Harness {
         let detail = serde_json::to_string(&source).unwrap();
 
         for i in 0..count {
-            let from = start + Duration::minutes(15 * i);
+            let from = start + SignedDuration::from_mins(15 * i);
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"INSERT INTO "{TABLE}"
                    (malo_id, melo_id, obis_code, sparte, "from", "to", value, unit, quality,
@@ -116,8 +117,8 @@ impl Harness {
             .bind(format!("1234567890{}", i % 3))
             .bind(None::<String>)
             .bind(meterstore::canonical_obis("1-0:1.8.0").unwrap())
-            .bind(from)
-            .bind(from + Duration::minutes(15))
+            .bind(crate::Pg(from))
+            .bind(crate::Pg(from + SignedDuration::from_mins(15)))
             .bind(rust_decimal::Decimal::new(1_234_567 + i, 6))
             .bind(metering::QualityFlag::Measured.as_str())
             .bind(Some("PT15M"))
@@ -126,7 +127,7 @@ impl Harness {
             .bind(Some("[]"))
             .bind(rust_decimal::Decimal::new(version, 0))
             .bind("9900000000003:2026-07")
-            .bind(datetime!(2026-07-27 06:00 UTC))
+            .bind(crate::Pg(ts("2026-07-27T06:00Z")))
             .execute(&self.pool)
             .await
             .expect("insert");
@@ -174,7 +175,7 @@ impl Harness {
             self.hot.clone(),
             Arc::clone(&self.cold),
             TableConfig::new(TABLE)
-                .settlement_lag(Duration::days(7))
+                .settlement_lag(SignedDuration::from_hours(24 * 7))
                 .build()
                 .unwrap(),
         )
@@ -200,7 +201,7 @@ async fn a_fresh_table_reaches_its_first_real_window_in_one_commit() {
     // Driven from an unseeded boundary, which is the only way this shows up.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D22, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D22, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 96, 20_260_727_000_001).await;
@@ -234,7 +235,7 @@ async fn a_fresh_table_reaches_its_first_real_window_in_one_commit() {
 async fn archives_a_window_end_to_end() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D22, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D22, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 96, 20_260_727_000_001).await;
@@ -246,8 +247,8 @@ async fn archives_a_window_end_to_end() {
             TABLE,
             stream_of(Vec::new()),
             WriteHints::default(),
-            ArchivalWindow::new(D20 - Duration::DAY, D20).unwrap(),
-            Duration::DAY,
+            ArchivalWindow::new(D20 - SignedDuration::from_hours(24), D20).unwrap(),
+            SignedDuration::from_hours(24),
             D20,
         )
         .await
@@ -275,7 +276,7 @@ async fn the_watermark_survives_being_read_back_from_the_snapshot() {
             stream_of(Vec::new()),
             WriteHints::default(),
             window,
-            Duration::DAY,
+            SignedDuration::from_hours(24),
             NOW,
         )
         .await
@@ -298,7 +299,7 @@ async fn the_watermark_advances_monotonically_across_commits() {
                 stream_of(Vec::new()),
                 WriteHints::default(),
                 w,
-                Duration::DAY,
+                SignedDuration::from_hours(24),
                 NOW,
             )
             .await
@@ -318,7 +319,7 @@ async fn a_correction_append_does_not_move_the_watermark() {
             stream_of(Vec::new()),
             WriteHints::default(),
             ArchivalWindow::new(D20, D21).unwrap(),
-            Duration::DAY,
+            SignedDuration::from_hours(24),
             D21,
         )
         .await
@@ -337,7 +338,7 @@ async fn a_correction_append_does_not_move_the_watermark() {
 async fn catch_up_drains_a_backlog_and_then_stops() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D22, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D22, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 10, 20_260_727_000_001).await;
@@ -348,8 +349,8 @@ async fn catch_up_drains_a_backlog_and_then_stops() {
             TABLE,
             stream_of(Vec::new()),
             WriteHints::default(),
-            ArchivalWindow::new(D20 - Duration::DAY, D20).unwrap(),
-            Duration::DAY,
+            ArchivalWindow::new(D20 - SignedDuration::from_hours(24), D20).unwrap(),
+            SignedDuration::from_hours(24),
             D20,
         )
         .await
@@ -371,7 +372,7 @@ async fn catch_up_drains_a_backlog_and_then_stops() {
 async fn the_invariant_holds_after_archival() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D22, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D22, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 8, 20_260_727_000_001).await;
@@ -382,8 +383,8 @@ async fn the_invariant_holds_after_archival() {
             TABLE,
             stream_of(Vec::new()),
             WriteHints::default(),
-            ArchivalWindow::new(D20 - Duration::DAY, D20).unwrap(),
-            Duration::DAY,
+            ArchivalWindow::new(D20 - SignedDuration::from_hours(24), D20).unwrap(),
+            SignedDuration::from_hours(24),
             D20,
         )
         .await
@@ -403,7 +404,7 @@ async fn an_orphan_from_an_interrupted_run_is_reclaimed() {
     // the partition and commit the window, then leave it.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 4, 20_260_727_000_001).await;
@@ -416,7 +417,7 @@ async fn an_orphan_from_an_interrupted_run_is_reclaimed() {
             stream_of(Vec::new()),
             WriteHints::default(),
             ArchivalWindow::new(D20, D21).unwrap(),
-            Duration::DAY,
+            SignedDuration::from_hours(24),
             D21,
         )
         .await
@@ -545,7 +546,7 @@ async fn an_archival_commit_reports_the_size_it_actually_wrote() {
     // so the least it can do is measure it on the one occasion it is measurable.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 96, 20_260_727_000_001).await;
@@ -569,7 +570,7 @@ async fn an_archival_commit_reports_the_size_it_actually_wrote() {
 async fn parquet_files_are_actually_written_to_the_warehouse() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 96, 20_260_727_000_001).await;
@@ -579,8 +580,8 @@ async fn parquet_files_are_actually_written_to_the_warehouse() {
             TABLE,
             stream_of(Vec::new()),
             WriteHints::default(),
-            ArchivalWindow::new(D20 - Duration::DAY, D20).unwrap(),
-            Duration::DAY,
+            ArchivalWindow::new(D20 - SignedDuration::from_hours(24), D20).unwrap(),
+            SignedDuration::from_hours(24),
             D20,
         )
         .await
@@ -632,7 +633,7 @@ async fn snapshot_expiry_bounds_metadata_growth() {
                 stream_of(Vec::new()),
                 WriteHints::default(),
                 ArchivalWindow::new(from, to).unwrap(),
-                Duration::DAY,
+                SignedDuration::from_hours(24),
                 to,
             )
             .await
@@ -643,7 +644,12 @@ async fn snapshot_expiry_bounds_metadata_growth() {
     // the floor still protects the most recent ones.
     let expired = h
         .cold
-        .expire_snapshots(TABLE, Duration::days(1), 1, datetime!(2030-01-01 00:00 UTC))
+        .expire_snapshots(
+            TABLE,
+            SignedDuration::from_hours(24),
+            1,
+            ts("2030-01-01T00:00Z"),
+        )
         .await
         .unwrap();
 
@@ -675,7 +681,7 @@ async fn expiry_removes_exactly_what_meterstore_selected() {
                 stream_of(Vec::new()),
                 WriteHints::default(),
                 ArchivalWindow::new(from, to).unwrap(),
-                Duration::DAY,
+                SignedDuration::from_hours(24),
                 to,
             )
             .await
@@ -711,7 +717,7 @@ async fn expiry_removes_exactly_what_meterstore_selected() {
     // deciding what survives — and it is meterstore's floor, not the library's.
     const KEEP: usize = 3;
     h.cold
-        .expire_snapshots(TABLE, Duration::ZERO, KEEP, datetime!(2030-01-01 00:00 UTC))
+        .expire_snapshots(TABLE, SignedDuration::ZERO, KEEP, ts("2030-01-01T00:00Z"))
         .await
         .unwrap();
 
@@ -735,14 +741,14 @@ async fn expiry_never_removes_the_current_snapshot() {
             stream_of(Vec::new()),
             WriteHints::default(),
             ArchivalWindow::new(D20, D21).unwrap(),
-            Duration::DAY,
+            SignedDuration::from_hours(24),
             D21,
         )
         .await
         .unwrap();
 
     h.cold
-        .expire_snapshots(TABLE, Duration::ZERO, 1, datetime!(2030-01-01 00:00 UTC))
+        .expire_snapshots(TABLE, SignedDuration::ZERO, 1, ts("2030-01-01T00:00Z"))
         .await
         .unwrap();
 
@@ -772,7 +778,7 @@ async fn expiry_cannot_strand_the_boundary_behind_a_foreign_commit() {
             stream_of(Vec::new()),
             WriteHints::default(),
             ArchivalWindow::new(D20, D21).unwrap(),
-            Duration::DAY,
+            SignedDuration::from_hours(24),
             D21,
         )
         .await
@@ -784,7 +790,7 @@ async fn expiry_cannot_strand_the_boundary_behind_a_foreign_commit() {
     h.foreign_commit().await;
 
     h.cold
-        .expire_snapshots(TABLE, Duration::ZERO, 1, datetime!(2030-01-01 00:00 UTC))
+        .expire_snapshots(TABLE, SignedDuration::ZERO, 1, ts("2030-01-01T00:00Z"))
         .await
         .unwrap();
 
@@ -809,7 +815,7 @@ async fn the_boundary_can_be_restamped_onto_a_foreign_snapshot() {
             stream_of(Vec::new()),
             WriteHints::default(),
             ArchivalWindow::new(D20, D21).unwrap(),
-            Duration::DAY,
+            SignedDuration::from_hours(24),
             D21,
         )
         .await

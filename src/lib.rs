@@ -237,6 +237,7 @@ pub mod error;
 pub mod evolution;
 pub mod hot;
 pub mod observe;
+mod pgtime;
 pub mod planner;
 pub mod serve;
 pub mod session;
@@ -244,6 +245,12 @@ pub mod settings;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod tiering;
+
+/// An instant from an RFC 3339 literal, for tests: `ts("2026-07-20T00:00Z")`.
+#[cfg(test)]
+pub(crate) fn ts(text: &str) -> jiff::Timestamp {
+    text.parse().expect("a literal instant")
+}
 mod tls;
 pub mod version;
 pub mod watermark;
@@ -269,7 +276,7 @@ pub use erasure::{
     MIN_ERASURE_SECRET_BYTES, MIN_REFERENCE_TOKEN_CHARS, OrphanedSuppressions, Retention,
     SubjectRef, SubjectRegistration, SubjectRegistry, SuppressionLift, retention_epoch,
 };
-pub use error::{Error, Result};
+pub use error::{Error, Result, Slot};
 pub use evolution::{Compatibility, SchemaChange};
 pub use hot::PostgresHot;
 pub use planner::{

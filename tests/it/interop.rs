@@ -35,12 +35,12 @@
 #![cfg(feature = "testkit")]
 
 use datafusion::prelude::SessionContext;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::testkit::{MeteringWorkload, Oracle, TestHarness};
 use rust_decimal::Decimal;
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// A store with a workload ingested and everything archived into Iceberg.
 ///
@@ -51,7 +51,7 @@ async fn archived(workload: MeteringWorkload) -> (TestHarness, meterstore::Meter
     let (from, to) = workload.range();
 
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -65,7 +65,7 @@ async fn archived(workload: MeteringWorkload) -> (TestHarness, meterstore::Meter
     // One day past the end, so every window closes and the hot tier empties.
     store
         .admin()
-        .archive(to + Duration::days(2), 64)
+        .archive(to + SignedDuration::from_hours(24 * 2), 64)
         .await
         .expect("archive");
     assert!(

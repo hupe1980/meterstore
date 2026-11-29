@@ -20,7 +20,8 @@
 
 use std::sync::Arc;
 
-use time::{Duration, OffsetDateTime};
+use jiff::SignedDuration;
+use jiff::Timestamp;
 
 use crate::cold::{IcebergCold, IcebergSqlCatalog, WarehouseAuth};
 use crate::config::{TableConfig, ValidatedTableConfig};
@@ -76,7 +77,7 @@ impl TestHarness {
     pub async fn start() -> Result<Self> {
         Self::with_config(
             TableConfig::new(Self::TABLE)
-                .settlement_lag(Duration::DAY)
+                .settlement_lag(SignedDuration::from_hours(24))
                 .build()?,
         )
         .await
@@ -212,7 +213,7 @@ impl TestHarness {
     }
 
     /// Make sure the hot tier can hold `[from, to)`.
-    pub async fn ensure_partitions(&self, from: OffsetDateTime, to: OffsetDateTime) -> Result<()> {
+    pub async fn ensure_partitions(&self, from: Timestamp, to: Timestamp) -> Result<()> {
         self.hot
             .ensure_partitions(self.config.name(), from, to, self.config.archival_step())
             .await
@@ -226,7 +227,7 @@ impl TestHarness {
     /// below the first partition in a single commit. What this adds is *exactly
     /// where* the boundary sits, so a test can state "everything before this is
     /// settled" rather than inferring it from where the fixture happens to start.
-    pub async fn seed_watermark(&self, at: OffsetDateTime) -> Result<()> {
+    pub async fn seed_watermark(&self, at: Timestamp) -> Result<()> {
         self.seed_watermark_for(self.config.name(), at, self.config.archival_step())
             .await
     }
@@ -235,8 +236,8 @@ impl TestHarness {
     pub async fn seed_watermark_for(
         &self,
         table: &str,
-        at: OffsetDateTime,
-        step: time::Duration,
+        at: Timestamp,
+        step: jiff::SignedDuration,
     ) -> Result<()> {
         self.cold
             .append_and_commit(

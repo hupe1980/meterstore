@@ -12,17 +12,17 @@
 
 #![cfg(feature = "testkit")]
 
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::testkit::{MeteringWorkload, Oracle, TestHarness};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// A store with the first day archived, so a boundary genuinely exists.
 async fn split_store() -> (TestHarness, meterstore::MeterStore) {
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(START, START + Duration::days(5))
+        .ensure_partitions(START, START + SignedDuration::from_hours(24 * 5))
         .await
         .expect("partitions");
     harness.seed_watermark(START).await.expect("watermark");
@@ -38,7 +38,7 @@ async fn split_store() -> (TestHarness, meterstore::MeterStore) {
         .expect("ingest");
     store
         .admin()
-        .archive(START + Duration::days(2), 1)
+        .archive(START + SignedDuration::from_hours(24 * 2), 1)
         .await
         .expect("archive");
 
@@ -47,7 +47,7 @@ async fn split_store() -> (TestHarness, meterstore::MeterStore) {
 
 /// Current data, starting well above the boundary.
 fn current() -> Vec<meterstore::encode::StoredSeries> {
-    MeteringWorkload::new(START + Duration::days(2))
+    MeteringWorkload::new(START + SignedDuration::from_hours(24 * 2))
         .seed(0xC0FFEE)
         .malo_offset(100)
         .malo_ids(2)
@@ -196,16 +196,15 @@ async fn the_result_matches_what_the_routing_path_would_have_written() {
     let mut oracle = Oracle::new();
     oracle.record(&series).expect("oracle");
 
-    let (from, to) = (START + Duration::days(2), START + Duration::days(4));
+    let (from, to) = (
+        START + SignedDuration::from_hours(24 * 2),
+        START + SignedDuration::from_hours(24 * 4),
+    );
     let result = store
         .query(&format!(
             "SELECT COUNT(*) FROM readings WHERE \"from\" >= '{from}' AND \"from\" < '{to}'",
-            from = from
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap(),
-            to = to
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap(),
+            from = from,
+            to = to,
         ))
         .await
         .expect("query");
@@ -230,7 +229,7 @@ async fn concurrent_writers_can_open_the_same_new_partition() {
     let store = harness.store().await.expect("store");
 
     // A day no partition covers yet, one worker per measuring point.
-    let fresh = START + Duration::days(30);
+    let fresh = START + SignedDuration::from_hours(24 * 30);
     let mut tasks = Vec::new();
     for worker in 0..8u32 {
         let store = store.clone();

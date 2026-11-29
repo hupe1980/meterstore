@@ -7,20 +7,21 @@
 
 #![cfg(feature = "testkit")]
 
+use crate::ts;
 use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::ReadMode;
 use meterstore::testkit::{MeteringWorkload, TestHarness};
 use std::sync::Arc;
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 #[tokio::test]
 async fn every_cold_filter_returns_what_the_engine_alone_returns() {
     let h = TestHarness::start().await.expect("harness");
-    h.ensure_partitions(START, START + Duration::days(3))
+    h.ensure_partitions(START, START + SignedDuration::from_hours(24 * 3))
         .await
         .expect("partitions");
     h.seed_watermark(START).await.expect("watermark");
@@ -38,7 +39,7 @@ async fn every_cold_filter_returns_what_the_engine_alone_returns() {
     .expect("ingest");
     store
         .admin()
-        .archive(START + Duration::days(3), 4)
+        .archive(START + SignedDuration::from_hours(24 * 3), 4)
         .await
         .expect("archive");
 
@@ -128,7 +129,7 @@ async fn a_pinned_snapshot_is_handed_only_filters_its_scan_can_honour() {
     // The pinned-snapshot provider is a second door into the Iceberg scan, and
     // the same allowlist stands in front of it.
     let h = TestHarness::start().await.expect("harness");
-    h.ensure_partitions(START, START + Duration::days(3))
+    h.ensure_partitions(START, START + SignedDuration::from_hours(24 * 3))
         .await
         .expect("partitions");
     h.seed_watermark(START).await.expect("watermark");
@@ -146,12 +147,12 @@ async fn a_pinned_snapshot_is_handed_only_filters_its_scan_can_honour() {
     .expect("ingest");
     store
         .admin()
-        .archive(START + Duration::days(3), 4)
+        .archive(START + SignedDuration::from_hours(24 * 3), 4)
         .await
         .expect("archive");
     let pinned = store
         .as_of(
-            meterstore::planner::SnapshotSelector::Timestamp(datetime!(2100-01-01 00:00 UTC)),
+            meterstore::planner::SnapshotSelector::Timestamp(ts("2100-01-01T00:00Z")),
             None,
         )
         .await
@@ -175,12 +176,12 @@ async fn an_escaped_wildcard_matches_the_literal_character_through_the_cold_scan
     use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::scalar::ScalarValue;
     let config = meterstore::config::TableConfig::new(TestHarness::TABLE)
-        .settlement_lag(Duration::DAY)
+        .settlement_lag(SignedDuration::from_hours(24))
         .attribute_column(Field::new("note", DataType::Utf8, true))
         .build()
         .expect("config");
     let h = TestHarness::with_config(config).await.expect("harness");
-    h.ensure_partitions(START, START + Duration::days(3))
+    h.ensure_partitions(START, START + SignedDuration::from_hours(24 * 3))
         .await
         .expect("partitions");
     h.seed_watermark(START).await.expect("watermark");
@@ -204,7 +205,7 @@ async fn an_escaped_wildcard_matches_the_literal_character_through_the_cold_scan
     h.ingest(&store, &series).await.expect("ingest");
     store
         .admin()
-        .archive(START + Duration::days(3), 4)
+        .archive(START + SignedDuration::from_hours(24 * 3), 4)
         .await
         .expect("archive");
 

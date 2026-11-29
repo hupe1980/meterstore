@@ -114,9 +114,10 @@ quality, span and unit for replay checks, and `assertion_column` for an
 application field such as price. Set `value_scale(7)` for **0.0000001 kWh**.
 
 Use `collect_deliveries()` to read each winning slot with its original metadata
-and version. A one-interval `correct_if_current` publishes the successor only
-while that predecessor is current. An interrupted multi-round append reports
-confirmed effects through `Error::PartialAppend`.
+and version. `correct_if_current` publishes an approved correction — one slot
+or a whole day — only while every predecessor is still current, all or nothing.
+An interrupted multi-round append reports confirmed effects through
+`Error::PartialAppend`.
 [Configure the settlement writer](https://hupe1980.github.io/meterstore/docs/writing/#settlement-ingestion).
 
 ## 📋 Requirements
@@ -125,7 +126,7 @@ confirmed effects through `Error::PartialAppend`.
 |---|---|---|
 | Rust | 1.95 | Minimum supported toolchain |
 | PostgreSQL | **15 or later** | Integration-tested on 15 and 18 |
-| `metering` | **0.27** | The domain layer that supplies MeterStore's public measurement types |
+| `metering` | **0.28** | The domain layer that supplies MeterStore's public measurement types and its date-time stack (`jiff` 1, re-exported as `metering::jiff`) |
 | Apache Iceberg | format v2 | [Deliberately not v3](https://hupe1980.github.io/meterstore/docs/architecture/#format-version) |
 
 The default features support SQL and REST Iceberg catalogs. Enable `s3tables`
@@ -168,7 +169,7 @@ and the **tiering boundary**.
 
 ## 📊 Status
 
-**1087 tests** — unit, property, doc and integration against real PostgreSQL 18 and
+**1097 tests** — unit, property, doc and integration against real PostgreSQL 18 and
 a real Iceberg warehouse, plus an independently implemented correctness oracle
 over generated workloads:
 

@@ -28,11 +28,11 @@
 
 #![cfg(feature = "testkit")]
 
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::testkit::{MeteringWorkload, TestHarness};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// Total bytes of every Parquet file in the warehouse.
 fn cold_bytes(harness: &TestHarness) -> u64 {
@@ -76,7 +76,7 @@ async fn the_cold_tier_compresses_against_postgres_row_storage() {
 
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -107,7 +107,7 @@ async fn the_cold_tier_compresses_against_postgres_row_storage() {
     // Everything to the cold tier, then measure what it cost.
     store
         .admin()
-        .archive(to + Duration::days(2), 64)
+        .archive(to + SignedDuration::from_hours(24 * 2), 64)
         .await
         .expect("archive");
     let iceberg = cold_bytes(&harness);
@@ -161,7 +161,7 @@ async fn archival_throughput_does_not_collapse() {
 
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -173,7 +173,7 @@ async fn archival_throughput_does_not_collapse() {
     let started = std::time::Instant::now();
     let outcomes = store
         .admin()
-        .archive(to + Duration::days(2), 64)
+        .archive(to + SignedDuration::from_hours(24 * 2), 64)
         .await
         .expect("archive");
     let elapsed = started.elapsed();
@@ -230,7 +230,7 @@ async fn archival_memory_does_not_scale_with_the_window() {
 
     let harness = TestHarness::with_config(
         TableConfig::new(TestHarness::TABLE)
-            .settlement_lag(Duration::DAY)
+            .settlement_lag(SignedDuration::from_hours(24))
             // Far below one partition's row count, so a day is paged many times.
             .scan_chunk_rows(64)
             .build()
@@ -240,7 +240,7 @@ async fn archival_memory_does_not_scale_with_the_window() {
     .expect("harness");
 
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -252,7 +252,7 @@ async fn archival_memory_does_not_scale_with_the_window() {
 
     let outcomes = store
         .admin()
-        .archive(to + Duration::days(2), 64)
+        .archive(to + SignedDuration::from_hours(24 * 2), 64)
         .await
         .expect("archive");
     let archived: u64 = outcomes.iter().map(|o| o.rows).sum();

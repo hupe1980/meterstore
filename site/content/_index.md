@@ -12,8 +12,9 @@ MeterStore archives complete PostgreSQL partitions to Iceberg and records the ne
 watermark in the same snapshot as the data.
 
 A settlement writer can reject batches that cross the watermark and require
-replays to match quality, span, unit, or a declared price. A correction can
-name its expected predecessor so two authors cannot both replace the same version.
+replays to match quality, span, unit, or a declared price. An approved
+correction names the version of every slot it replaces and lands whole or not
+at all, so two authors cannot both replace the same version.
 [Configure a settlement writer](@/docs/writing.md#settlement-ingestion).
 
 ## One statement, both tiers

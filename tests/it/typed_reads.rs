@@ -8,15 +8,16 @@
 
 #![cfg(feature = "testkit")]
 
+use crate::ts;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use metering::QualityFlag;
 use metering::series::interval::MeterInterval;
 use meterstore::delivery::{MeasurementSeries, MeasurementSource};
 use meterstore::testkit::TestHarness;
 use rust_decimal::Decimal;
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// One channel carrying several 15-minute intervals, each with its own quality.
 fn reading(intervals: &[(i64, QualityFlag)], version: u128) -> meterstore::encode::StoredSeries {
@@ -33,10 +34,10 @@ fn on_channel(
         .iter()
         .enumerate()
         .map(|(i, (kwh, quality))| {
-            let from = START + Duration::minutes(15 * i as i64);
+            let from = START + SignedDuration::from_mins(15 * i as i64);
             MeterInterval::new(
                 from,
-                from + Duration::minutes(15),
+                from + SignedDuration::from_mins(15),
                 Decimal::new(*kwh, 0),
                 *quality,
             )
@@ -53,7 +54,7 @@ fn on_channel(
             message_ref: None,
             sender_mp_id: "9900000000003".parse().expect("a valid Marktpartner-ID"),
         },
-        datetime!(2026-07-26 06:00 UTC),
+        ts("2026-07-26T06:00Z"),
     );
     meterstore::encode::StoredSeries::new(
         series,
@@ -66,14 +67,14 @@ fn on_channel(
             .unwrap(),
             meterstore::Version::new(version).unwrap(),
         ),
-        datetime!(2026-07-26 06:00 UTC),
+        ts("2026-07-26T06:00Z"),
     )
 }
 
 async fn store() -> (TestHarness, meterstore::MeterStore) {
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(START, START + Duration::days(2))
+        .ensure_partitions(START, START + SignedDuration::from_hours(24 * 2))
         .await
         .expect("partitions");
     harness.seed_watermark(START).await.expect("watermark");
@@ -98,13 +99,13 @@ async fn latest_finds_the_newest_reading_in_either_tier() {
         .expect("append");
 
     // Archive it, leaving the hot tier empty for this channel.
-    h.ensure_partitions(START, START + Duration::days(10))
+    h.ensure_partitions(START, START + SignedDuration::from_hours(24 * 10))
         .await
         .expect("partitions");
     let archived = store
         .admin()
         .archiver()
-        .catch_up(START + Duration::days(9), 8)
+        .catch_up(START + SignedDuration::from_hours(24 * 9), 8)
         .await
         .expect("archive");
     let rows: u64 = archived.iter().map(|o| o.rows).sum();
@@ -119,7 +120,7 @@ async fn latest_finds_the_newest_reading_in_either_tier() {
         .expect("the reading is in the cold tier, not gone");
     assert_eq!(
         found.from(),
-        START + Duration::minutes(15),
+        START + SignedDuration::from_mins(15),
         "the fallback must find the newest archived reading"
     );
 }
@@ -149,7 +150,7 @@ async fn latest_returns_the_newest_interval() {
 
     assert_eq!(
         latest.from(),
-        START + Duration::minutes(30),
+        START + SignedDuration::from_mins(30),
         "the newest start"
     );
     assert_eq!(latest.value(), Decimal::new(30, 0));
@@ -161,7 +162,10 @@ async fn latest_on_an_empty_range_is_absence() {
     let latest = store
         .series("12345678905")
         .unwrap()
-        .range(START + Duration::days(1), START + Duration::days(2))
+        .range(
+            START + SignedDuration::from_hours(24),
+            START + SignedDuration::from_hours(24 * 2),
+        )
         .latest()
         .await
         .expect("latest");
@@ -269,7 +273,7 @@ async fn latest_respects_the_quality_filter() {
         .await
         .expect("latest")
         .expect("a measured reading exists");
-    assert_eq!(last_good.from(), START + Duration::minutes(15));
+    assert_eq!(last_good.from(), START + SignedDuration::from_mins(15));
     assert_eq!(last_good.value(), Decimal::new(20, 0));
 }
 
@@ -311,7 +315,7 @@ async fn a_measuring_point_reads_back_channel_by_channel() {
     let channels = store
         .series("12345678905")
         .unwrap()
-        .range(START, START + Duration::days(1))
+        .range(START, START + SignedDuration::from_hours(24))
         .channels()
         .await
         .expect("channels");
@@ -325,7 +329,7 @@ async fn a_measuring_point_reads_back_channel_by_channel() {
     let (by_channel, provenance) = store
         .series("12345678905")
         .unwrap()
-        .range(START, START + Duration::days(1))
+        .range(START, START + SignedDuration::from_hours(24))
         .collect_by_channel_with_provenance()
         .await
         .expect("collect_by_channel");
@@ -362,7 +366,7 @@ async fn a_measuring_point_reads_back_channel_by_channel() {
     let err = store
         .series("12345678905")
         .unwrap()
-        .range(START, START + Duration::days(1))
+        .range(START, START + SignedDuration::from_hours(24))
         .collect()
         .await
         .expect_err("three channels cannot be one MeasurementSeries");
@@ -394,7 +398,10 @@ async fn the_channel_list_is_narrowed_by_everything_the_read_was() {
     let none = store
         .series("12345678905")
         .unwrap()
-        .range(START + Duration::days(1), START + Duration::days(2))
+        .range(
+            START + SignedDuration::from_hours(24),
+            START + SignedDuration::from_hours(24 * 2),
+        )
         .channels()
         .await
         .expect("channels");
@@ -432,7 +439,7 @@ async fn the_channel_list_is_narrowed_by_everything_the_read_was() {
 /// of the first one.
 fn identified_by_melo() -> meterstore::ValidatedTableConfig {
     meterstore::TableConfig::new(meterstore::testkit::TestHarness::TABLE)
-        .settlement_lag(Duration::DAY)
+        .settlement_lag(SignedDuration::from_hours(24))
         .identify_by_melo(true)
         .build()
         .expect("config")
@@ -460,7 +467,7 @@ async fn a_series_read_narrows_to_one_messlokation() {
         .await
         .expect("harness");
     harness
-        .ensure_partitions(START, START + Duration::days(2))
+        .ensure_partitions(START, START + SignedDuration::from_hours(24 * 2))
         .await
         .expect("partitions");
     harness.seed_watermark(START).await.expect("watermark");
@@ -519,7 +526,7 @@ async fn a_messlokation_is_parsed_rather_than_matched_as_a_string() {
         .await
         .expect("harness");
     harness
-        .ensure_partitions(START, START + Duration::days(2))
+        .ensure_partitions(START, START + SignedDuration::from_hours(24 * 2))
         .await
         .expect("partitions");
     harness.seed_watermark(START).await.expect("watermark");

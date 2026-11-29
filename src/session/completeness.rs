@@ -51,9 +51,10 @@ use datafusion::logical_expr::{
     Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType, col, lit,
 };
 use datafusion::physical_plan::ExecutionPlan;
+use jiff::Timestamp;
+use jiff::civil::Date;
 use metering::Resolution;
 use metering::series::interval::Sparte;
-use time::{Date, OffsetDateTime};
 
 use crate::planner::calendar as balancing;
 
@@ -353,13 +354,13 @@ fn daily_plan(
     resolved: Arc<dyn TableProvider>,
     table: &str,
     discriminators: &[String],
-    from: OffsetDateTime,
-    to: OffsetDateTime,
+    from: Timestamp,
+    to: Timestamp,
     narrowing: &[(String, ScalarValue)],
 ) -> DfResult<datafusion::logical_expr::LogicalPlan> {
     use datafusion::functions_aggregate::expr_fn::count;
 
-    let ts = |t: OffsetDateTime| lit(crate::encode::schema::timestamp_scalar(t));
+    let ts = |t: Timestamp| lit(crate::encode::schema::timestamp_scalar(t));
 
     // `quality` is a **group key**, not an aggregate. Substitution and
     // billability are domain rules — § 60 Abs. 2 MsbG for the latter — so the
@@ -433,11 +434,11 @@ fn roster_plan(
     resolved: Arc<dyn TableProvider>,
     table: &str,
     discriminators: &[String],
-    since: OffsetDateTime,
-    until: OffsetDateTime,
+    since: Timestamp,
+    until: Timestamp,
     narrowing: &[(String, ScalarValue)],
 ) -> DfResult<datafusion::logical_expr::LogicalPlan> {
-    let ts = |t: OffsetDateTime| lit(crate::encode::schema::timestamp_scalar(t));
+    let ts = |t: Timestamp| lit(crate::encode::schema::timestamp_scalar(t));
 
     LogicalPlanBuilder::scan(
         table.to_string(),
@@ -476,11 +477,11 @@ fn roster_plan(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Request<'a> {
     /// Range start, inclusive.
-    pub from: OffsetDateTime,
+    pub from: Timestamp,
     /// Range end, exclusive.
-    pub to: OffsetDateTime,
+    pub to: Timestamp,
     /// The reference window a roster of channels is drawn from, if asked for.
-    pub seen_since: Option<OffsetDateTime>,
+    pub seen_since: Option<Timestamp>,
     /// Equality predicates conjoined onto both scans.
     pub narrowing: &'a [(String, ScalarValue)],
 }
@@ -691,7 +692,7 @@ fn span_plan(
 struct Span {
     key: DayKey,
     day: Date,
-    from: OffsetDateTime,
+    from: Timestamp,
     resolution: Option<String>,
 }
 
@@ -758,8 +759,8 @@ fn decode_spans(batch: &RecordBatch, discriminators: &[String]) -> Result<Vec<Sp
 fn coverage_of(
     spans: Vec<Span>,
     mixed: &std::collections::BTreeSet<(DayKey, Date)>,
-    from: OffsetDateTime,
-    to: OffsetDateTime,
+    from: Timestamp,
+    to: Timestamp,
 ) -> std::collections::BTreeMap<(DayKey, Date), Coverage> {
     use std::collections::BTreeMap;
     let mut by_day: BTreeMap<(DayKey, Date), Vec<Span>> = BTreeMap::new();
@@ -797,7 +798,7 @@ fn coverage_of(
                 finest = Some((seconds, row.resolution.clone().unwrap_or_default()));
             }
             let a = row.from.max(lo);
-            let b = (row.from + time::Duration::seconds(i64::from(seconds))).min(hi);
+            let b = (row.from + jiff::SignedDuration::from_secs(i64::from(seconds))).min(hi);
             if b > a {
                 intervals.push((a, b));
             }
@@ -807,9 +808,9 @@ fn coverage_of(
         };
 
         intervals.sort();
-        let mut union = time::Duration::ZERO;
-        let mut total = time::Duration::ZERO;
-        let mut reach: Option<OffsetDateTime> = None;
+        let mut union = jiff::SignedDuration::ZERO;
+        let mut total = jiff::SignedDuration::ZERO;
+        let mut reach: Option<Timestamp> = None;
         for (a, b) in &intervals {
             total += *b - *a;
             match reach {
@@ -825,8 +826,8 @@ fn coverage_of(
                 }
             }
         }
-        let units = |d: time::Duration| -> u64 {
-            let s = d.whole_seconds().max(0) as u64;
+        let units = |d: jiff::SignedDuration| -> u64 {
+            let s = d.as_secs().max(0) as u64;
             s.div_ceil(u64::from(step))
         };
         rows.sort_by_key(|r| r.from);
@@ -904,8 +905,8 @@ fn decode_roster(batch: &RecordBatch, discriminators: &[String]) -> Result<Vec<C
 fn silent_rows(
     reported: &[Completeness],
     roster: Vec<Channel>,
-    from: OffsetDateTime,
-    to: OffsetDateTime,
+    from: Timestamp,
+    to: Timestamp,
 ) -> Vec<Completeness> {
     use std::collections::BTreeSet;
 
@@ -955,8 +956,8 @@ fn silent_rows(
 /// `expected` is what a channel delivering everything would have reported —
 /// including the 92- and 100-interval DST days, and the Gastag for gas.
 fn expected_over_range(
-    from: OffsetDateTime,
-    to: OffsetDateTime,
+    from: Timestamp,
+    to: Timestamp,
     resolution: Option<&str>,
     sparte: Sparte,
 ) -> (u64, Option<Date>) {
@@ -979,8 +980,8 @@ fn expected_over_range(
 /// is expected to hold only the covered part ([`expected_in_day`]), which is not
 /// the same as being left out.
 fn expectations(
-    from: OffsetDateTime,
-    to: OffsetDateTime,
+    from: Timestamp,
+    to: Timestamp,
     resolution: Option<&str>,
     sparte: Sparte,
 ) -> Vec<(Date, u64)> {
@@ -996,14 +997,14 @@ fn expectations(
 /// and only how many intervals each holds is the grid's. Separating the two is
 /// what lets [`roll_up`] compute the span once for a channel and the
 /// expectations once per grid, rather than either of them once per reported row.
-fn day_span(from: OffsetDateTime, to: OffsetDateTime, sparte: Sparte) -> Vec<Date> {
+fn day_span(from: Timestamp, to: Timestamp, sparte: Sparte) -> Vec<Date> {
     // `to` is exclusive, so the last day is the one holding the final instant
     // inside the range rather than the one `to` itself falls on. A range the
     // calendar cannot place holds no balancing day — and no stored row, since
     // the encoder refuses one there.
     let (Some(mut day), Some(last)) = (
         balancing::balancing_day(from, sparte),
-        balancing::balancing_day(to - time::Duration::nanoseconds(1), sparte),
+        balancing::balancing_day(to - jiff::SignedDuration::from_nanos(1), sparte),
     ) else {
         return Vec::new();
     };
@@ -1011,7 +1012,7 @@ fn day_span(from: OffsetDateTime, to: OffsetDateTime, sparte: Sparte) -> Vec<Dat
     let mut out = Vec::new();
     while day <= last {
         out.push(day);
-        let Some(next) = day.next_day() else { break };
+        let Ok(next) = day.tomorrow() else { break };
         day = next;
     }
     out
@@ -1107,7 +1108,7 @@ fn decode_daily(batch: &RecordBatch, discriminators: &[String]) -> Result<Vec<Da
 /// as two badly incomplete halves. For a single-grid channel this is simply "the
 /// whole range".
 #[cfg(test)]
-fn roll_up(daily: Vec<DailyRow>, from: OffsetDateTime, to: OffsetDateTime) -> Vec<Completeness> {
+fn roll_up(daily: Vec<DailyRow>, from: Timestamp, to: Timestamp) -> Vec<Completeness> {
     roll_up_covered(daily, from, to, &Default::default())
 }
 
@@ -1115,8 +1116,8 @@ fn roll_up(daily: Vec<DailyRow>, from: OffsetDateTime, to: OffsetDateTime) -> Ve
 /// [`coverage`](coverage_of) rather than per grid.
 fn roll_up_covered(
     daily: Vec<DailyRow>,
-    from: OffsetDateTime,
-    to: OffsetDateTime,
+    from: Timestamp,
+    to: Timestamp,
     coverage: &std::collections::BTreeMap<(DayKey, Date), Coverage>,
 ) -> Vec<Completeness> {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1375,8 +1376,8 @@ fn expected_in_day(
     day: Date,
     resolution: Option<&str>,
     sparte: Sparte,
-    from: OffsetDateTime,
-    to: OffsetDateTime,
+    from: Timestamp,
+    to: Timestamp,
 ) -> u64 {
     let Some(parsed) = resolution.and_then(|r| r.parse::<Resolution>().ok()) else {
         return 0;
@@ -1385,7 +1386,7 @@ fn expected_in_day(
         return 0;
     };
     let full = u64::from(full);
-    // Guarded before the division below, not after it: `Duration / 0` panics,
+    // Guarded before the division below, not after it: `SignedDuration / 0` panics,
     // and a query path is the wrong place to find that out. A day with no
     // expected intervals has nothing to compare against either way.
     if full == 0 {
@@ -1412,7 +1413,7 @@ fn expected_in_day(
         return 0;
     }
     let step = length / full as i32;
-    let step_s = step.whole_seconds();
+    let step_s = step.as_secs();
     if step_s <= 0 {
         return 0;
     }
@@ -1422,8 +1423,8 @@ fn expected_in_day(
     // part whenever `hi` is off the grid — over `[00:00, 00:07)` the division
     // expects nothing while the interval at 00:00 is counted in `actual`, and the
     // day reports a surplus that did not happen.
-    let grid_points_before = |t: OffsetDateTime| -> i64 {
-        let d = (t - start).whole_seconds();
+    let grid_points_before = |t: Timestamp| -> i64 {
+        let d = (t - start).as_secs();
         d.div_euclid(step_s) + i64::from(d.rem_euclid(step_s) != 0)
     };
     (grid_points_before(hi) - grid_points_before(lo)).clamp(0, full as i64) as u64
@@ -1448,10 +1449,10 @@ fn expected_in_day(
 ///
 /// ```no_run
 /// # async fn example(store: &meterstore::MeterStore) -> meterstore::Result<()> {
-/// # let (from, to) = (time::OffsetDateTime::UNIX_EPOCH, time::OffsetDateTime::UNIX_EPOCH);
+/// # let (from, to) = (jiff::Timestamp::UNIX_EPOCH, jiff::Timestamp::UNIX_EPOCH);
 /// let report = store
 ///     .completeness(from, to)
-///     .seen_since(from - time::Duration::days(30))
+///     .seen_since(from - jiff::SignedDuration::from_hours(24 * 30))
 ///     .await?;
 ///
 /// for gone in report.iter().filter(|r| r.is_silent()) {
@@ -1473,9 +1474,9 @@ fn expected_in_day(
 /// [`MeterStore::completeness`](crate::MeterStore::completeness).
 pub struct CompletenessQuery<'a> {
     store: &'a crate::session::MeterStore,
-    from: OffsetDateTime,
-    to: OffsetDateTime,
-    seen_since: Option<OffsetDateTime>,
+    from: Timestamp,
+    to: Timestamp,
+    seen_since: Option<Timestamp>,
     /// Equality predicates conjoined onto **both** scans, in declaration order.
     narrowing: Vec<(String, ScalarValue)>,
 }
@@ -1494,8 +1495,8 @@ impl std::fmt::Debug for CompletenessQuery<'_> {
 impl<'a> CompletenessQuery<'a> {
     pub(crate) fn new(
         store: &'a crate::session::MeterStore,
-        from: OffsetDateTime,
-        to: OffsetDateTime,
+        from: Timestamp,
+        to: Timestamp,
     ) -> Self {
         Self {
             store,
@@ -1607,7 +1608,7 @@ impl<'a> CompletenessQuery<'a> {
     /// itself can only hold channels the range already reports, so it would find
     /// nothing. See the type documentation for why the window is the caller's.
     #[must_use]
-    pub fn seen_since(mut self, since: OffsetDateTime) -> Self {
+    pub fn seen_since(mut self, since: Timestamp) -> Self {
         self.seen_since = Some(since);
         self
     }
@@ -1786,48 +1787,41 @@ fn as_string(expr: &Expr) -> DfResult<String> {
 /// start a March report at 01:00 Berlin and lose an hour of the month. A gas
 /// range starts at 06:00 and is written as instants. A typed `TIMESTAMP` is an
 /// instant already and is taken as given.
-fn as_instant(expr: &Expr) -> DfResult<OffsetDateTime> {
-    use time::format_description::well_known::Rfc3339;
-
+fn as_instant(expr: &Expr) -> DfResult<Timestamp> {
     let micros = match expr {
         Expr::Literal(ScalarValue::TimestampMicrosecond(Some(v), _), _) => Some(*v),
         Expr::Literal(ScalarValue::TimestampMillisecond(Some(v), _), _) => Some(v * 1_000),
         Expr::Literal(ScalarValue::TimestampSecond(Some(v), _), _) => Some(v * 1_000_000),
         Expr::Literal(ScalarValue::TimestampNanosecond(Some(v), _), _) => Some(v / 1_000),
         Expr::Literal(ScalarValue::Date32(Some(days)), _) => {
-            let date = time::Date::from_julian_day(
-                time::macros::date!(1970 - 01 - 01).to_julian_day() + days,
-            )
-            .map_err(|e| DataFusionError::Plan(format!("date out of range: {e}")))?;
+            let date = crate::encode::schema::date_of(*days)
+                .map_err(|e| DataFusionError::Plan(format!("date out of range: {e}")))?;
             return berlin_day_start(date);
         }
         _ => None,
     };
 
     if let Some(micros) = micros {
-        return OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1_000)
+        return Timestamp::from_nanosecond(i128::from(micros) * 1_000)
             .map_err(|e| DataFusionError::Plan(format!("timestamp out of range: {e}")));
     }
 
     let text = as_string(expr)?;
-    if let Ok(t) = OffsetDateTime::parse(&text, &Rfc3339) {
+    if let Ok(t) = text.parse::<Timestamp>() {
         return Ok(t);
     }
     // A bare date, which is how a settlement range is normally written.
-    time::Date::parse(
-        &text,
-        &time::macros::format_description!("[year]-[month]-[day]"),
-    )
-    .map_err(|e| {
-        DataFusionError::Plan(format!(
-            "{text:?} is not an RFC 3339 timestamp or a YYYY-MM-DD date: {e}"
-        ))
-    })
-    .and_then(berlin_day_start)
+    jiff::civil::Date::strptime("%Y-%m-%d", &text)
+        .map_err(|e| {
+            DataFusionError::Plan(format!(
+                "{text:?} is not an RFC 3339 timestamp or a YYYY-MM-DD date: {e}"
+            ))
+        })
+        .and_then(berlin_day_start)
 }
 
 /// The instant a calendar day starts in Berlin.
-fn berlin_day_start(date: Date) -> DfResult<OffsetDateTime> {
+fn berlin_day_start(date: Date) -> DfResult<Timestamp> {
     balancing::balancing_day_bounds(date, Sparte::Strom)
         .map(|(start, _)| start)
         .ok_or_else(|| {
@@ -1842,9 +1836,9 @@ struct CompletenessProvider {
     resolved: Arc<dyn TableProvider>,
     table: String,
     discriminators: Vec<String>,
-    from: OffsetDateTime,
-    to: OffsetDateTime,
-    seen_since: Option<OffsetDateTime>,
+    from: Timestamp,
+    to: Timestamp,
+    seen_since: Option<Timestamp>,
 }
 
 impl std::fmt::Debug for CompletenessProvider {
@@ -1979,9 +1973,10 @@ impl ExecutionPlan for CompletenessExec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use time::macros::{date, datetime};
+    use crate::ts;
+    use jiff::civil::date;
 
-    const FROM: OffsetDateTime = datetime!(2026-03-01 00:00 UTC);
+    const FROM: Timestamp = Timestamp::constant(1772323200, 0); // 2026-03-01T00:00Z
 
     #[test]
     fn a_bare_date_is_the_start_of_that_day_in_berlin() {
@@ -1990,24 +1985,24 @@ mod tests {
         let text = |t: &str| Expr::Literal(ScalarValue::Utf8(Some(t.to_string())), None);
         assert_eq!(
             as_instant(&text("2026-03-01")).unwrap(),
-            datetime!(2026-02-28 23:00 UTC)
+            ts("2026-02-28T23:00Z")
         );
         assert_eq!(
             as_instant(&text("2026-07-01")).unwrap(),
-            datetime!(2026-06-30 22:00 UTC)
+            ts("2026-06-30T22:00Z")
         );
-        let days = (date!(2026 - 03 - 01) - date!(1970 - 01 - 01)).whole_days() as i32;
+        let days = crate::encode::schema::date32(date(2026, 3, 1));
         assert_eq!(
             as_instant(&Expr::Literal(ScalarValue::Date32(Some(days)), None)).unwrap(),
-            datetime!(2026-02-28 23:00 UTC)
+            ts("2026-02-28T23:00Z")
         );
         // An instant is taken as given.
         assert_eq!(
             as_instant(&text("2026-03-01T00:00:00Z")).unwrap(),
-            datetime!(2026-03-01 00:00 UTC)
+            ts("2026-03-01T00:00Z")
         );
     }
-    const TO: OffsetDateTime = datetime!(2026-04-01 00:00 UTC);
+    const TO: Timestamp = Timestamp::constant(1775001600, 0); // 2026-04-01T00:00Z
 
     /// The exact balancing-day range covering `[first, last]` inclusive.
     ///
@@ -2015,7 +2010,7 @@ mod tests {
     /// arithmetic has to say that one day is the range — otherwise it is also a
     /// test about the days around it, and asserting `is_complete` there asserts
     /// the opposite of what the report means.
-    fn over(first: Date, last: Date, sparte: Sparte) -> (OffsetDateTime, OffsetDateTime) {
+    fn over(first: Date, last: Date, sparte: Sparte) -> (Timestamp, Timestamp) {
         (
             balancing::balancing_day_bounds(first, sparte).unwrap().0,
             balancing::balancing_day_bounds(last, sparte).unwrap().1,
@@ -2023,7 +2018,7 @@ mod tests {
     }
 
     /// [`over`] for one electricity day.
-    fn day(d: Date) -> (OffsetDateTime, OffsetDateTime) {
+    fn day(d: Date) -> (Timestamp, Timestamp) {
         over(d, d, Sparte::Strom)
     }
 
@@ -2047,8 +2042,8 @@ mod tests {
 
     #[test]
     fn a_full_ordinary_day_is_complete() {
-        let (from, to) = day(date!(2026 - 03 - 02));
-        let out = roll_up(vec![row(date!(2026 - 03 - 02), 96, "MEASURED")], from, to);
+        let (from, to) = day(date(2026, 3, 2));
+        let out = roll_up(vec![row(date(2026, 3, 2), 96, "MEASURED")], from, to);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].expected, 96);
         assert_eq!(out[0].actual, 96);
@@ -2063,11 +2058,11 @@ mod tests {
         // stopped on the 2nd of March is measured against the 2nd of March and
         // reports the month complete — the one answer this report must never
         // give.
-        let (from, to) = over(date!(2026 - 03 - 01), date!(2026 - 03 - 31), Sparte::Strom);
+        let (from, to) = over(date(2026, 3, 1), date(2026, 3, 31), Sparte::Strom);
         let out = roll_up(
             vec![
-                row(date!(2026 - 03 - 01), 96, "MEASURED"),
-                row(date!(2026 - 03 - 02), 96, "MEASURED"),
+                row(date(2026, 3, 1), 96, "MEASURED"),
+                row(date(2026, 3, 2), 96, "MEASURED"),
             ],
             from,
             to,
@@ -2083,18 +2078,18 @@ mod tests {
             out[0].surplus, 0,
             "a day nobody delivered is not a duplicate"
         );
-        assert_eq!(out[0].first_gap, Some(date!(2026 - 03 - 03)));
+        assert_eq!(out[0].first_gap, Some(date(2026, 3, 3)));
     }
 
     #[test]
     fn a_day_missing_from_the_middle_is_missing() {
         // The same bug in its least visible form: a channel that delivers before
         // and after a gap, so nothing about its totals looks unusual.
-        let (from, to) = over(date!(2026 - 03 - 02), date!(2026 - 03 - 04), Sparte::Strom);
+        let (from, to) = over(date(2026, 3, 2), date(2026, 3, 4), Sparte::Strom);
         let out = roll_up(
             vec![
-                row(date!(2026 - 03 - 02), 96, "MEASURED"),
-                row(date!(2026 - 03 - 04), 96, "MEASURED"),
+                row(date(2026, 3, 2), 96, "MEASURED"),
+                row(date(2026, 3, 4), 96, "MEASURED"),
             ],
             from,
             to,
@@ -2102,14 +2097,14 @@ mod tests {
         assert_eq!(out[0].expected, 96 * 3);
         assert_eq!(out[0].actual, 96 * 2);
         assert_eq!(out[0].missing, 96);
-        assert_eq!(out[0].first_gap, Some(date!(2026 - 03 - 03)));
+        assert_eq!(out[0].first_gap, Some(date(2026, 3, 3)));
     }
 
     #[test]
     fn the_spring_forward_day_expects_92_not_96() {
         // The false alarm a hardcoded 96 raises for every meter every spring.
-        let (from, to) = day(date!(2026 - 03 - 29));
-        let out = roll_up(vec![row(date!(2026 - 03 - 29), 92, "MEASURED")], from, to);
+        let (from, to) = day(date(2026, 3, 29));
+        let out = roll_up(vec![row(date(2026, 3, 29), 92, "MEASURED")], from, to);
         assert_eq!(out[0].expected, 92);
         assert!(out[0].is_complete(), "92 intervals is a complete DST day");
     }
@@ -2118,29 +2113,29 @@ mod tests {
     fn the_autumn_day_expects_100_so_a_gap_is_visible() {
         // The dangerous direction: assuming 96 would call a four-interval gap
         // complete, and the shortfall would reach a bill.
-        let (from, to) = day(date!(2026 - 10 - 25));
-        let out = roll_up(vec![row(date!(2026 - 10 - 25), 96, "MEASURED")], from, to);
+        let (from, to) = day(date(2026, 10, 25));
+        let out = roll_up(vec![row(date(2026, 10, 25), 96, "MEASURED")], from, to);
         assert_eq!(out[0].expected, 100);
         assert_eq!(out[0].missing, 4);
         assert!(!out[0].is_complete());
-        assert_eq!(out[0].first_gap, Some(date!(2026 - 10 - 25)));
+        assert_eq!(out[0].first_gap, Some(date(2026, 10, 25)));
     }
 
     #[test]
     fn the_first_gap_is_the_earliest_short_day() {
         // Rows out of order, and the 4th missing entirely — so the walk has to
         // be over the range's days rather than over the input's.
-        let (from, to) = over(date!(2026 - 03 - 02), date!(2026 - 03 - 05), Sparte::Strom);
+        let (from, to) = over(date(2026, 3, 2), date(2026, 3, 5), Sparte::Strom);
         let out = roll_up(
             vec![
-                row(date!(2026 - 03 - 05), 90, "MEASURED"),
-                row(date!(2026 - 03 - 02), 80, "MEASURED"),
-                row(date!(2026 - 03 - 03), 96, "MEASURED"),
+                row(date(2026, 3, 5), 90, "MEASURED"),
+                row(date(2026, 3, 2), 80, "MEASURED"),
+                row(date(2026, 3, 3), 96, "MEASURED"),
             ],
             from,
             to,
         );
-        assert_eq!(out[0].first_gap, Some(date!(2026 - 03 - 02)));
+        assert_eq!(out[0].first_gap, Some(date(2026, 3, 2)));
         assert_eq!(out[0].missing, 96 * 4 - (90 + 80 + 96));
     }
 
@@ -2150,11 +2145,11 @@ mod tests {
         // intervals too many on the 2nd and four short on the 3rd net to zero, so
         // a channel with a real gap reported as complete. They are different
         // conditions — a duplicate and a shortfall — not opposite signs of one.
-        let (from, to) = over(date!(2026 - 03 - 02), date!(2026 - 03 - 03), Sparte::Strom);
+        let (from, to) = over(date(2026, 3, 2), date(2026, 3, 3), Sparte::Strom);
         let out = roll_up(
             vec![
-                row(date!(2026 - 03 - 02), 100, "MEASURED"),
-                row(date!(2026 - 03 - 03), 92, "MEASURED"),
+                row(date(2026, 3, 2), 100, "MEASURED"),
+                row(date(2026, 3, 3), 92, "MEASURED"),
             ],
             from,
             to,
@@ -2165,18 +2160,18 @@ mod tests {
         assert_eq!(out[0].missing, 4, "the 3rd is four intervals short");
         assert_eq!(out[0].surplus, 4, "the 2nd holds four too many");
         assert!(!out[0].is_complete());
-        assert_eq!(out[0].first_gap, Some(date!(2026 - 03 - 03)));
+        assert_eq!(out[0].first_gap, Some(date(2026, 3, 3)));
     }
 
     #[test]
     fn substitutes_and_unbillable_rows_are_counted_separately() {
         // A day can be complete and still not billable, and an operator needs
         // to see both — a full month of substitutes is not the same as a gap.
-        let (from, to) = day(date!(2026 - 03 - 02));
+        let (from, to) = day(date(2026, 3, 2));
         let out = roll_up(
             vec![
-                row(date!(2026 - 03 - 02), 90, "MEASURED"),
-                row(date!(2026 - 03 - 02), 6, "SUBSTITUTED"),
+                row(date(2026, 3, 2), 90, "MEASURED"),
+                row(date(2026, 3, 2), 6, "SUBSTITUTED"),
             ],
             from,
             to,
@@ -2192,11 +2187,11 @@ mod tests {
 
     #[test]
     fn a_faulty_reading_is_present_but_not_billable() {
-        let (from, to) = day(date!(2026 - 03 - 02));
+        let (from, to) = day(date(2026, 3, 2));
         let out = roll_up(
             vec![
-                row(date!(2026 - 03 - 02), 90, "MEASURED"),
-                row(date!(2026 - 03 - 02), 6, "FAULTY"),
+                row(date(2026, 3, 2), 90, "MEASURED"),
+                row(date(2026, 3, 2), 6, "FAULTY"),
             ],
             from,
             to,
@@ -2207,7 +2202,7 @@ mod tests {
 
     #[test]
     fn a_gap_report_keeps_what_it_cannot_judge() {
-        let d = date!(2026 - 03 - 02);
+        let d = date(2026, 3, 2);
         let (from, to) = day(d);
         let judged = |daily: DailyRow| roll_up(vec![daily], from, to).remove(0);
 
@@ -2235,8 +2230,8 @@ mod tests {
     fn a_series_with_no_resolution_is_not_measurable() {
         // Without a declared resolution there is no expectation. Assuming 15
         // minutes would invent a gap or invent completeness.
-        let (from, to) = day(date!(2026 - 03 - 02));
-        let mut r = row(date!(2026 - 03 - 02), 24, "MEASURED");
+        let (from, to) = day(date(2026, 3, 2));
+        let mut r = row(date(2026, 3, 2), 24, "MEASURED");
         r.resolution = None;
         let out = roll_up(vec![r], from, to);
         assert!(!out[0].is_measurable());
@@ -2259,10 +2254,10 @@ mod tests {
         // in no defined order — against a count drawn from both. Split, each row
         // measures its own days against its own grid, and both are complete,
         // which is what they are.
-        let (from, to) = over(date!(2026 - 03 - 02), date!(2026 - 03 - 03), Sparte::Strom);
-        let mut hourly = row(date!(2026 - 03 - 02), 24, "MEASURED");
+        let (from, to) = over(date(2026, 3, 2), date(2026, 3, 3), Sparte::Strom);
+        let mut hourly = row(date(2026, 3, 2), 24, "MEASURED");
         hourly.resolution = Some("PT1H".into());
-        let quarterly = row(date!(2026 - 03 - 03), 96, "MEASURED");
+        let quarterly = row(date(2026, 3, 3), 96, "MEASURED");
 
         let out = roll_up(vec![hourly, quarterly], from, to);
 
@@ -2288,15 +2283,15 @@ mod tests {
         // those two days to *both* grids would report a clean conversion as two
         // badly incomplete halves, and to neither would lose them: they belong
         // to the grid in force, which on the 3rd and 4th is still the hourly one.
-        let (from, to) = over(date!(2026 - 03 - 02), date!(2026 - 03 - 06), Sparte::Strom);
-        let mut hourly = row(date!(2026 - 03 - 02), 24, "MEASURED");
+        let (from, to) = over(date(2026, 3, 2), date(2026, 3, 6), Sparte::Strom);
+        let mut hourly = row(date(2026, 3, 2), 24, "MEASURED");
         hourly.resolution = Some("PT1H".into());
 
         let out = roll_up(
             vec![
                 hourly,
-                row(date!(2026 - 03 - 05), 96, "MEASURED"),
-                row(date!(2026 - 03 - 06), 96, "MEASURED"),
+                row(date(2026, 3, 5), 96, "MEASURED"),
+                row(date(2026, 3, 6), 96, "MEASURED"),
             ],
             from,
             to,
@@ -2314,7 +2309,7 @@ mod tests {
             "the 2nd it delivered, plus the 3rd and 4th"
         );
         assert_eq!(hourly.missing, 24 * 2);
-        assert_eq!(hourly.first_gap, Some(date!(2026 - 03 - 03)));
+        assert_eq!(hourly.first_gap, Some(date(2026, 3, 3)));
 
         let quarterly = by_grid["PT15M"];
         assert_eq!(quarterly.expected, 96 * 2, "only the days it was in force");
@@ -2334,7 +2329,7 @@ mod tests {
         // depending on scan order, which the aggregate does not define. The old
         // grid is still delivering on the 3rd, so it is still in force; the
         // change takes effect on the first day only the new grid reports.
-        let (from, to) = over(date!(2026 - 03 - 02), date!(2026 - 03 - 04), Sparte::Strom);
+        let (from, to) = over(date(2026, 3, 2), date(2026, 3, 4), Sparte::Strom);
         let hourly = |day: Date, actual: u64| {
             let mut r = row(day, actual, "MEASURED");
             r.resolution = Some("PT1H".into());
@@ -2344,18 +2339,18 @@ mod tests {
         // Both orders of the same two rows must produce the same report.
         let forward = roll_up(
             vec![
-                hourly(date!(2026 - 03 - 02), 24),
-                hourly(date!(2026 - 03 - 03), 12),
-                row(date!(2026 - 03 - 03), 48, "MEASURED"),
+                hourly(date(2026, 3, 2), 24),
+                hourly(date(2026, 3, 3), 12),
+                row(date(2026, 3, 3), 48, "MEASURED"),
             ],
             from,
             to,
         );
         let reversed = roll_up(
             vec![
-                row(date!(2026 - 03 - 03), 48, "MEASURED"),
-                hourly(date!(2026 - 03 - 03), 12),
-                hourly(date!(2026 - 03 - 02), 24),
+                row(date(2026, 3, 3), 48, "MEASURED"),
+                hourly(date(2026, 3, 3), 12),
+                hourly(date(2026, 3, 2), 24),
             ],
             from,
             to,
@@ -2372,13 +2367,13 @@ mod tests {
         // The 4th is the hourly grid's: it was in force through the 3rd, on
         // which both delivered.
         assert_eq!(by_grid["PT1H"].expected, 24 * 3);
-        assert_eq!(by_grid["PT1H"].first_gap, Some(date!(2026 - 03 - 03)));
+        assert_eq!(by_grid["PT1H"].first_gap, Some(date(2026, 3, 3)));
         // The quarter-hourly row judges only the day it delivered on.
         assert_eq!(by_grid["PT15M"].expected, 96);
     }
 
     /// Rows on one grid, every `step` from `first`, `count` of them.
-    fn spans(first: OffsetDateTime, count: i64, grid: &str, minutes: i64) -> Vec<Span> {
+    fn spans(first: Timestamp, count: i64, grid: &str, minutes: i64) -> Vec<Span> {
         (0..count)
             .map(|i| Span {
                 key: (
@@ -2387,8 +2382,8 @@ mod tests {
                     Vec::new(),
                     Sparte::Strom.as_str(),
                 ),
-                day: date!(2026 - 03 - 03),
-                from: first + time::Duration::minutes(minutes * i),
+                day: date(2026, 3, 3),
+                from: first + jiff::SignedDuration::from_mins(minutes * i),
                 resolution: Some(grid.into()),
             })
             .collect()
@@ -2396,7 +2391,7 @@ mod tests {
 
     #[test]
     fn a_day_two_grids_share_is_judged_by_the_time_it_covers() {
-        let d = date!(2026 - 03 - 03);
+        let d = date(2026, 3, 3);
         let (from, to) = day(d);
         let start = from;
         let quarter = |n| row(d, n, "MEASURED");
@@ -2415,7 +2410,7 @@ mod tests {
         // and charged to the grid in force at its end.
         let clean = [
             spans(start, 48, "PT15M", 15),
-            spans(start + time::Duration::hours(12), 12, "PT1H", 60),
+            spans(start + jiff::SignedDuration::from_hours(12), 12, "PT1H", 60),
         ]
         .concat();
         let out = judge(clean, vec![quarter(48), hourly(12)]);
@@ -2431,7 +2426,7 @@ mod tests {
         // net them to complete; covered time reports both.
         let overlapped = [
             spans(start, 48, "PT15M", 15),
-            spans(start + time::Duration::hours(11), 12, "PT1H", 60),
+            spans(start + jiff::SignedDuration::from_hours(11), 12, "PT1H", 60),
         ]
         .concat();
         let out = judge(overlapped, vec![quarter(48), hourly(12)]);
@@ -2451,13 +2446,13 @@ mod tests {
         // the channel opened on is the only reading that names a grid at all,
         // and leaving them out would be the same silent under-count in a
         // different place.
-        let (from, to) = over(date!(2026 - 03 - 02), date!(2026 - 03 - 04), Sparte::Strom);
-        let out = roll_up(vec![row(date!(2026 - 03 - 04), 96, "MEASURED")], from, to);
+        let (from, to) = over(date(2026, 3, 2), date(2026, 3, 4), Sparte::Strom);
+        let out = roll_up(vec![row(date(2026, 3, 4), 96, "MEASURED")], from, to);
 
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].expected, 96 * 3);
         assert_eq!(out[0].missing, 96 * 2);
-        assert_eq!(out[0].first_gap, Some(date!(2026 - 03 - 02)));
+        assert_eq!(out[0].first_gap, Some(date(2026, 3, 2)));
     }
 
     #[test]
@@ -2466,14 +2461,9 @@ mod tests {
         // a gas channel that stopped is short by 06:00-to-06:00 days rather than
         // by calendar ones — and the count includes the long autumn Gastag,
         // which is the **Saturday**.
-        let (from, to) = over(date!(2026 - 10 - 23), date!(2026 - 10 - 25), Sparte::Gas);
+        let (from, to) = over(date(2026, 10, 23), date(2026, 10, 25), Sparte::Gas);
         let out = roll_up(
-            vec![sparte_row(
-                Sparte::Gas,
-                date!(2026 - 10 - 23),
-                96,
-                "MEASURED",
-            )],
+            vec![sparte_row(Sparte::Gas, date(2026, 10, 23), 96, "MEASURED")],
             from,
             to,
         );
@@ -2481,13 +2471,13 @@ mod tests {
         // 23 Oct: 96. 24 Oct: 100, the long Gastag. 25 Oct: 96.
         assert_eq!(out[0].expected, 96 + 100 + 96);
         assert_eq!(out[0].missing, 100 + 96);
-        assert_eq!(out[0].first_gap, Some(date!(2026 - 10 - 24)));
+        assert_eq!(out[0].first_gap, Some(date(2026, 10, 24)));
     }
 
     #[test]
     fn a_calendar_resolution_has_no_daily_expectation() {
-        let (from, to) = day(date!(2026 - 03 - 02));
-        let mut r = row(date!(2026 - 03 - 02), 1, "MEASURED");
+        let (from, to) = day(date(2026, 3, 2));
+        let mut r = row(date(2026, 3, 2), 1, "MEASURED");
         r.resolution = Some("P1M".into());
         let out = roll_up(vec![r], from, to);
         assert_eq!(out[0].expected, 0, "a month is not n intervals in a day");
@@ -2500,17 +2490,17 @@ mod tests {
         // More rows than the calendar allows is a real condition — a duplicate,
         // or a mis-declared resolution — and it must not cancel out a gap
         // elsewhere in the range.
-        let (from, to) = over(date!(2026 - 03 - 02), date!(2026 - 03 - 03), Sparte::Strom);
+        let (from, to) = over(date(2026, 3, 2), date(2026, 3, 3), Sparte::Strom);
         let out = roll_up(
             vec![
-                row(date!(2026 - 03 - 02), 120, "MEASURED"),
-                row(date!(2026 - 03 - 03), 90, "MEASURED"),
+                row(date(2026, 3, 2), 120, "MEASURED"),
+                row(date(2026, 3, 3), 90, "MEASURED"),
             ],
             from,
             to,
         );
         assert_eq!(out[0].surplus, 24);
-        assert_eq!(out[0].first_gap, Some(date!(2026 - 03 - 03)));
+        assert_eq!(out[0].first_gap, Some(date(2026, 3, 3)));
         assert!(!out[0].is_complete());
     }
 
@@ -2519,9 +2509,9 @@ mod tests {
         // A billing period starting at noon must not report the morning as
         // missing.
         let out = roll_up(
-            vec![row(date!(2026 - 03 - 02), 48, "MEASURED")],
-            datetime!(2026-03-02 11:00 UTC), // 12:00 Berlin
-            datetime!(2026-03-02 23:00 UTC), // 00:00 Berlin, the 3rd
+            vec![row(date(2026, 3, 2), 48, "MEASURED")],
+            ts("2026-03-02T11:00Z"), // 12:00 Berlin
+            ts("2026-03-02T23:00Z"), // 00:00 Berlin, the 3rd
         );
         assert_eq!(out[0].expected, 48);
         assert!(out[0].is_complete());
@@ -2529,11 +2519,11 @@ mod tests {
 
     #[test]
     fn channels_are_reported_separately() {
-        let mut second = row(date!(2026 - 03 - 02), 96, "MEASURED");
+        let mut second = row(date(2026, 3, 2), 96, "MEASURED");
         second.obis_code = "1-0:2.8.0".into();
-        let (from, to) = day(date!(2026 - 03 - 02));
+        let (from, to) = day(date(2026, 3, 2));
         let out = roll_up(
-            vec![row(date!(2026 - 03 - 02), 96, "MEASURED"), second],
+            vec![row(date(2026, 3, 2), 96, "MEASURED"), second],
             from,
             to,
         );
@@ -2542,8 +2532,8 @@ mod tests {
 
     #[test]
     fn a_batch_matches_the_published_schema() {
-        let (from, to) = day(date!(2026 - 03 - 02));
-        let rows = roll_up(vec![row(date!(2026 - 03 - 02), 90, "MEASURED")], from, to);
+        let (from, to) = day(date(2026, 3, 2));
+        let rows = roll_up(vec![row(date(2026, 3, 2), 90, "MEASURED")], from, to);
         let batch = completeness_batch(&rows, &[]).unwrap();
         assert_eq!(batch.schema(), completeness_schema(&[]));
         assert_eq!(batch.num_rows(), 1);
@@ -2559,9 +2549,9 @@ mod tests {
         // the two surfaces disagree about what was checked.
         use crate::arrow::array::AsArray;
 
-        let (from, to) = day(date!(2026 - 03 - 02));
-        let judged = row(date!(2026 - 03 - 02), 96, "MEASURED");
-        let mut unjudgeable = row(date!(2026 - 03 - 02), 1, "MEASURED");
+        let (from, to) = day(date(2026, 3, 2));
+        let judged = row(date(2026, 3, 2), 96, "MEASURED");
+        let mut unjudgeable = row(date(2026, 3, 2), 1, "MEASURED");
         unjudgeable.obis_code = "1-0:2.8.0".into();
         unjudgeable.resolution = Some("P1M".into());
 
@@ -2598,12 +2588,12 @@ mod tests {
         // Worse in the other direction: one of them missing a day nets against
         // the other's full one and the channel reads as complete.
         let of = |tenant: &str, actual: u64| {
-            let mut r = row(date!(2026 - 03 - 02), actual, "MEASURED");
+            let mut r = row(date(2026, 3, 2), actual, "MEASURED");
             r.identity = vec![("tenant".to_string(), tenant.to_string())];
             r
         };
 
-        let (from, to) = day(date!(2026 - 03 - 02));
+        let (from, to) = day(date(2026, 3, 2));
         let out = roll_up(vec![of("a", 96), of("b", 92)], from, to);
         assert_eq!(out.len(), 2, "two readings, two rows");
 
@@ -2616,9 +2606,9 @@ mod tests {
 
     #[test]
     fn the_reported_columns_follow_the_merge_key() {
-        let mut r = row(date!(2026 - 03 - 02), 96, "MEASURED");
+        let mut r = row(date(2026, 3, 2), 96, "MEASURED");
         r.identity = vec![("melo_id".to_string(), "DE00012345".to_string())];
-        let (from, to) = day(date!(2026 - 03 - 02));
+        let (from, to) = day(date(2026, 3, 2));
         let rows = roll_up(vec![r], from, to);
 
         let key = ["melo_id".to_string()];
@@ -2633,22 +2623,16 @@ mod tests {
     #[test]
     fn expected_in_day_knows_the_dst_days() {
         assert_eq!(
-            expected_in_day(
-                date!(2026 - 03 - 29),
-                Some("PT15M"),
-                Sparte::Strom,
-                FROM,
-                TO
-            ),
+            expected_in_day(date(2026, 3, 29), Some("PT15M"), Sparte::Strom, FROM, TO),
             92
         );
         assert_eq!(
             expected_in_day(
-                date!(2026 - 10 - 25),
+                date(2026, 10, 25),
                 Some("PT15M"),
                 Sparte::Strom,
-                datetime!(2026-10-01 00:00 UTC),
-                datetime!(2026-11-01 00:00 UTC)
+                ts("2026-10-01T00:00Z"),
+                ts("2026-11-01T00:00Z")
             ),
             100
         );
@@ -2662,9 +2646,9 @@ mod tests {
         // `lo` whenever `hi` is off the grid — and `actual` still counts it, so
         // the day comes back with a **surplus** that never happened. Any report
         // whose range ends at `now()` rather than on an interval boundary hits it.
-        let day = date!(2026 - 03 - 02);
-        let start = datetime!(2026-03-01 23:00 UTC); // Berlin midnight on that day
-        let minutes = |n| start + time::Duration::minutes(n);
+        let day = date(2026, 3, 2);
+        let start = ts("2026-03-01T23:00Z"); // Berlin midnight on that day
+        let minutes = |n| start + jiff::SignedDuration::from_mins(n);
 
         for (end_minutes, want) in [(0i64, 0u64), (1, 1), (7, 1), (15, 1), (16, 2), (30, 2)] {
             assert_eq!(
@@ -2688,7 +2672,7 @@ mod tests {
                 Some("PT15M"),
                 Sparte::Strom,
                 minutes(7),
-                start + time::Duration::DAY
+                start + jiff::SignedDuration::from_hours(24)
             ),
             95
         );
@@ -2704,8 +2688,8 @@ mod tests {
                 day,
                 Some("PT15M"),
                 Sparte::Strom,
-                start - time::Duration::DAY,
-                start + time::Duration::days(2),
+                start - jiff::SignedDuration::from_hours(24),
+                start + jiff::SignedDuration::from_hours(24 * 2),
             ),
             96,
             "a range overhanging both ends still expects exactly the day"
@@ -2720,14 +2704,8 @@ mod tests {
         // inside the Gastag that began Saturday 06:00. So the 100-interval gas
         // day is the 24th — the mirror image of the calendar day, which is what
         // makes using the wrong one produce two findings instead of none.
-        let october = (
-            datetime!(2026-10-01 00:00 UTC),
-            datetime!(2026-11-01 00:00 UTC),
-        );
-        for (day, gas, strom) in [
-            (date!(2026 - 10 - 24), 100, 96),
-            (date!(2026 - 10 - 25), 96, 100),
-        ] {
+        let october = (ts("2026-10-01T00:00Z"), ts("2026-11-01T00:00Z"));
+        for (day, gas, strom) in [(date(2026, 10, 24), 100, 96), (date(2026, 10, 25), 96, 100)] {
             assert_eq!(
                 expected_in_day(day, Some("PT15M"), Sparte::Gas, october.0, october.1),
                 gas,
@@ -2746,14 +2724,9 @@ mod tests {
         // 100 intervals on the long Gastag is exactly right. Measured against
         // the calendar day it would read as four in surplus — a duplicate
         // finding, on a channel with no duplicates.
-        let (from, to) = over(date!(2026 - 10 - 24), date!(2026 - 10 - 24), Sparte::Gas);
+        let (from, to) = over(date(2026, 10, 24), date(2026, 10, 24), Sparte::Gas);
         let out = roll_up(
-            vec![sparte_row(
-                Sparte::Gas,
-                date!(2026 - 10 - 24),
-                100,
-                "MEASURED",
-            )],
+            vec![sparte_row(Sparte::Gas, date(2026, 10, 24), 100, "MEASURED")],
             from,
             to,
         );
@@ -2771,11 +2744,11 @@ mod tests {
         for sparte in [Sparte::Waerme, Sparte::Wasser] {
             assert_eq!(
                 expected_in_day(
-                    date!(2026 - 10 - 25),
+                    date(2026, 10, 25),
                     Some("PT15M"),
                     sparte,
-                    datetime!(2026-10-01 00:00 UTC),
-                    datetime!(2026-11-01 00:00 UTC),
+                    ts("2026-10-01T00:00Z"),
+                    ts("2026-11-01T00:00Z"),
                 ),
                 100,
                 "{sparte}"
@@ -2790,15 +2763,15 @@ mod tests {
         // 00:00 to 06:00 local. Expecting a whole day there would report 72
         // intervals missing on the leading day of every gas query, which is the
         // false alarm the clipping exists to prevent.
-        let from = datetime!(2026-07-14 22:00 UTC); // 00:00 local, 15 July
-        let to = datetime!(2026-07-21 22:00 UTC);
+        let from = ts("2026-07-14T22:00Z"); // 00:00 local, 15 July
+        let to = ts("2026-07-21T22:00Z");
         assert_eq!(
-            expected_in_day(date!(2026 - 07 - 14), Some("PT15M"), Sparte::Gas, from, to),
+            expected_in_day(date(2026, 7, 14), Some("PT15M"), Sparte::Gas, from, to),
             24,
             "the 00:00–06:00 tail of the Gastag that began on the 14th"
         );
         assert_eq!(
-            expected_in_day(date!(2026 - 07 - 15), Some("PT15M"), Sparte::Gas, from, to),
+            expected_in_day(date(2026, 7, 15), Some("PT15M"), Sparte::Gas, from, to),
             96,
             "wholly inside the range"
         );
@@ -2814,12 +2787,12 @@ mod tests {
         // holds 96 electricity intervals on one day and 24 + 72 gas intervals
         // across two, and a channel delivering both continuously is complete on
         // both counts. Folded into one row it would be neither.
-        let (from, to) = over(date!(2026 - 03 - 02), date!(2026 - 03 - 02), Sparte::Strom);
+        let (from, to) = over(date(2026, 3, 2), date(2026, 3, 2), Sparte::Strom);
         let out = roll_up(
             vec![
-                sparte_row(Sparte::Strom, date!(2026 - 03 - 02), 96, "MEASURED"),
-                sparte_row(Sparte::Gas, date!(2026 - 03 - 01), 24, "MEASURED"),
-                sparte_row(Sparte::Gas, date!(2026 - 03 - 02), 72, "MEASURED"),
+                sparte_row(Sparte::Strom, date(2026, 3, 2), 96, "MEASURED"),
+                sparte_row(Sparte::Gas, date(2026, 3, 1), 24, "MEASURED"),
+                sparte_row(Sparte::Gas, date(2026, 3, 2), 72, "MEASURED"),
             ],
             from,
             to,
@@ -2871,7 +2844,7 @@ mod tests {
         assert_eq!(row.expected, 31 * 96);
         assert_eq!(row.missing, row.expected, "the whole range is missing");
         assert_eq!(row.surplus, 0);
-        assert_eq!(row.first_gap, Some(date!(2026 - 03 - 01)));
+        assert_eq!(row.first_gap, Some(date(2026, 3, 1)));
     }
 
     #[test]
@@ -2880,7 +2853,7 @@ mod tests {
         // profile to a quarter-hourly one reports under a different resolution
         // than the roster saw, and calling that a silent channel would be a
         // finding about the roster rather than about the data.
-        let reported = roll_up(vec![row(date!(2026 - 03 - 02), 96, "MEASURED")], FROM, TO);
+        let reported = roll_up(vec![row(date(2026, 3, 2), 96, "MEASURED")], FROM, TO);
         let silent = silent_rows(
             &reported,
             vec![channel(Sparte::Strom, Some("PT1H"))],
@@ -2901,7 +2874,7 @@ mod tests {
         // days — five hours of the first Gastag, twenty of the last.
         assert_eq!(silent[0].expected, 31 * 96);
         // And the first short day is a Gastag, which begins on 28 February.
-        assert_eq!(silent[0].first_gap, Some(date!(2026 - 02 - 28)));
+        assert_eq!(silent[0].first_gap, Some(date(2026, 2, 28)));
     }
 
     #[test]
@@ -2943,7 +2916,7 @@ mod tests {
         let reported = roll_up(
             vec![DailyRow {
                 identity: vec![("tenant".into(), "a".into())],
-                ..row(date!(2026 - 03 - 02), 96, "MEASURED")
+                ..row(date(2026, 3, 2), 96, "MEASURED")
             }],
             FROM,
             TO,

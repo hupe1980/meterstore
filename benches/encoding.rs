@@ -27,6 +27,8 @@
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use metering::series::interval::Sparte;
 use metering::series::interval::{MeterInterval, QualityFlag};
 use meterstore::delivery::{MeasurementSeries, MeasurementSource};
@@ -35,11 +37,9 @@ use meterstore::planner::{TimeRange, split};
 use meterstore::watermark::TieringWatermark;
 use meterstore::{ScopedVersion, Version, VersionScope};
 use rust_decimal::Decimal;
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
 /// The start of the benchmark day.
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// Intervals in a German quarter-hour day. Not a DST day, deliberately: the
 /// irregular ones belong in correctness tests, not in a throughput baseline.
@@ -49,13 +49,13 @@ const INTERVALS_PER_DAY: usize = 96;
 fn delivery(meter: usize) -> StoredSeries {
     let intervals: Vec<MeterInterval> = (0..INTERVALS_PER_DAY)
         .map(|i| {
-            let from = START + Duration::minutes(15 * i as i64);
+            let from = START + SignedDuration::from_mins(15 * i as i64);
             // Values that vary, so delta encoding and decimal handling do
             // realistic work rather than compressing a constant away.
             let value = Decimal::new(100 + (i as i64 * 7) % 500, 2);
             MeterInterval::new(
                 from,
-                from + Duration::minutes(15),
+                from + SignedDuration::from_mins(15),
                 value,
                 QualityFlag::Measured,
             )
@@ -144,7 +144,10 @@ fn bench_round_trip(c: &mut Criterion) {
 /// The tier split. Runs once per scan, so it must not be where time goes.
 fn bench_split(c: &mut Criterion) {
     let watermark = TieringWatermark::new(START);
-    let spanning = TimeRange::between(START - Duration::days(7), START + Duration::days(7));
+    let spanning = TimeRange::between(
+        START - SignedDuration::from_hours(24 * 7),
+        START + SignedDuration::from_hours(24 * 7),
+    );
 
     c.bench_function("planner/split_spanning", |b| {
         b.iter(|| split(black_box(spanning), black_box(watermark)));
@@ -160,15 +163,15 @@ fn bench_predicate(c: &mut Criterion) {
     use datafusion::logical_expr::{col, lit};
     use datafusion::scalar::ScalarValue;
 
-    let ts = |t: OffsetDateTime| {
+    let ts = |t: Timestamp| {
         lit(ScalarValue::TimestampMicrosecond(
-            Some((t.unix_timestamp_nanos() / 1_000) as i64),
+            Some((t.as_nanosecond() / 1_000) as i64),
             Some("UTC".into()),
         ))
     };
     let filters = vec![
         col("from").gt_eq(ts(START)),
-        col("from").lt(ts(START + Duration::days(30))),
+        col("from").lt(ts(START + SignedDuration::from_hours(24 * 30))),
         col("malo_id").eq(lit("12345678905")),
     ];
 
@@ -191,10 +194,11 @@ fn bench_elision(c: &mut Criterion) {
         // has to sort and sweep the whole list before it can prove anything.
         let stats: Vec<FileStats> = (0..files)
             .map(|day| {
-                let start = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(day as i64);
+                let start =
+                    jiff::Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_hours(24 * day as i64);
                 FileStats::single(
                     20_260_701_000_001 + day as i128,
-                    (start, start + time::Duration::hours(23)),
+                    (start, start + jiff::SignedDuration::from_hours(23)),
                 )
             })
             .collect();

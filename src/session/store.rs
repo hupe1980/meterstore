@@ -11,7 +11,7 @@ use std::sync::Arc;
 use datafusion::catalog::TableProvider;
 use datafusion::dataframe::DataFrame;
 use datafusion::prelude::SessionContext;
-use time::OffsetDateTime;
+use jiff::Timestamp;
 use tracing::{debug, info, warn};
 
 use crate::config::ValidatedTableConfig;
@@ -505,7 +505,7 @@ impl MeterStore {
     ///
     /// ```no_run
     /// # async fn example(store: &meterstore::MeterStore) -> meterstore::Result<()> {
-    /// # let (from, to) = (time::OffsetDateTime::UNIX_EPOCH, time::OffsetDateTime::UNIX_EPOCH);
+    /// # let (from, to) = (jiff::Timestamp::UNIX_EPOCH, jiff::Timestamp::UNIX_EPOCH);
     /// for row in store.completeness(from, to).await? {
     ///     if !row.is_complete() { /* … */ }
     /// }
@@ -535,8 +535,8 @@ impl MeterStore {
     /// instead would make one query answer differently over time.
     pub fn completeness(
         &self,
-        from: time::OffsetDateTime,
-        to: time::OffsetDateTime,
+        from: jiff::Timestamp,
+        to: jiff::Timestamp,
     ) -> super::CompletenessQuery<'_> {
         super::CompletenessQuery::new(self, from, to)
     }
@@ -647,7 +647,7 @@ impl MeterStore {
     /// `recorded_at`) between tiers, never rewrites the axis. The returned store
     /// reads at the current watermark; the ceiling, not the watermark, is what
     /// makes the read historical.
-    pub async fn as_known_at(&self, at: time::OffsetDateTime) -> Result<Self> {
+    pub async fn as_known_at(&self, at: jiff::Timestamp) -> Result<Self> {
         self.derive(ReadMode::AsKnownAt(at)).await
     }
 
@@ -1038,81 +1038,122 @@ impl MeterStore {
         Ok(())
     }
 
-    /// Correct one interval if its current scoped version matches `correction.version`.
+    /// Publish an approved correction if every slot it names is still at the
+    /// version the approval was made against — all of it, or none.
     ///
-    /// The full reading identity (including any tenant or meter discriminator)
-    /// and version identify the predecessor. Supply the replacement payload and
-    /// its transaction time. The writer appends the successor in the same scope
-    /// and returns the displacement that committed. Obtain the predecessor from
-    /// the slot's resolved delivery or a previous displacement.
+    /// Each series' `version` is the observed predecessor of every interval it
+    /// carries; the writer appends each slot's successor in the same scope. A
+    /// day's or a month's correction is one call, and several deliveries' slots
+    /// may be mixed by passing one series per observed version. The full
+    /// reading identity (including any tenant or meter discriminator) and
+    /// version identify each predecessor: take them from the slots' resolved
+    /// deliveries ([`collect_deliveries`](super::SeriesQuery::collect_deliveries))
+    /// or from earlier displacements.
     ///
-    /// An absent or changed predecessor returns [`Error::PredecessorMismatch`].
-    /// An exact repeat after success also finds a changed predecessor. Read the
-    /// current value to decide whether a further correction is necessary.
+    /// Every predecessor is checked inside the tier's one atomic unit — the hot
+    /// writer's transaction, or the conditional snapshot commit below the
+    /// watermark — so a slot that moved since the approval refuses the whole
+    /// correction with [`Error::PredecessorMismatch`] naming that slot, and no
+    /// slot gains a successor. The returned displacements are in input order.
     ///
-    /// Publish an approved replacement and distinguish a stale approval from a
-    /// storage failure. The approval binds the full slot identity and the version
-    /// observed with [`collect_deliveries`](super::SeriesQuery::collect_deliveries).
+    /// A correction lies on one side of the watermark: PostgreSQL and Iceberg
+    /// share no transaction, so slots on both sides are refused with
+    /// [`Error::MixedTierBatch`] before anything is written. An empty
+    /// correction, or one naming a slot twice, is an [`Error::Encode`].
+    ///
+    /// An exact repeat after success finds every predecessor changed. Read the
+    /// current values to decide whether a further correction is necessary.
     ///
     /// ```no_run
-    /// use meterstore::{Error, Result, ScopedVersion};
+    /// use meterstore::{Error, Result};
     /// use meterstore::prelude::{MeterStore, StoredSeries};
     ///
-    /// async fn publish(
-    ///     store: &MeterStore,
-    ///     mut replacement: StoredSeries,
-    ///     approved_predecessor: ScopedVersion,
-    /// ) -> Result<Option<ScopedVersion>> {
-    ///     replacement.version = approved_predecessor;
-    ///     match store.correct_if_current(&replacement).await {
-    ///         Ok(change) => Ok(Some(change.written.version)),
-    ///         Err(Error::PredecessorMismatch { .. }) => Ok(None),
+    /// /// `approved` carries the replacement values, each series stamped with the
+    /// /// version its slots were reviewed at.
+    /// async fn publish(store: &MeterStore, approved: &[StoredSeries]) -> Result<bool> {
+    ///     match store.correct_if_current(approved).await {
+    ///         Ok(_) => Ok(true),
+    ///         // Someone changed a slot after the review: nothing was written.
+    ///         Err(Error::PredecessorMismatch { .. }) => Ok(false),
     ///         Err(error) => Err(error),
     ///     }
     /// }
     /// ```
     pub async fn correct_if_current(
         &self,
-        correction: &crate::encode::StoredSeries,
-    ) -> Result<super::Displacement> {
+        corrections: &[crate::encode::StoredSeries],
+    ) -> Result<Vec<super::Displacement>> {
         self.require_current_knowledge("correct_if_current")?;
         self.require_time_model(crate::config::TimeModel::Interval, "correct_if_current")?;
-        let [interval] = correction.series.intervals.as_slice() else {
+        let slots: usize = corrections.iter().map(|c| c.series.intervals.len()).sum();
+        if slots == 0 {
             return Err(Error::encode(
                 "intervals",
-                "a conditional correction requires one interval",
+                "a conditional correction names at least one interval",
             ));
-        };
-        self.require_melo([(
-            &correction.series.malo_id,
-            correction.series.melo_id.is_some(),
-        )])?;
-        self.require_in_scope([(correction.series.melo_id.as_ref(), &correction.extra)])?;
-        self.check_subject_refs(std::slice::from_ref(correction))
-            .await?;
+        }
+        self.require_melo(
+            corrections
+                .iter()
+                .map(|c| (&c.series.malo_id, c.series.melo_id.is_some())),
+        )?;
+        self.require_in_scope(
+            corrections
+                .iter()
+                .map(|c| (c.series.melo_id.as_ref(), &c.extra)),
+        )?;
+        self.check_subject_refs(corrections).await?;
 
-        let expected = &correction.version;
-        let mut successor = correction.clone();
-        successor.version = expected.next()?;
-        let batch = crate::encode::to_record_batch_for(&[successor], &self.config)?;
-        if interval.from() >= self.watermark().await?.get() {
-            let reported = self
+        // One predecessor per encoded row: the batch is laid out series by
+        // series, interval by interval.
+        let mut expected = Vec::with_capacity(slots);
+        let mut successors = Vec::with_capacity(corrections.len());
+        for correction in corrections {
+            expected.extend(std::iter::repeat_n(
+                correction.version.clone(),
+                correction.series.intervals.len(),
+            ));
+            let mut successor = correction.clone();
+            successor.version = correction.version.next()?;
+            successors.push(successor);
+        }
+        let batch = crate::encode::to_record_batch_for(&successors, &self.config)?;
+
+        // Two successors for one slot would both claim the same version.
+        let identity = self.config.discriminator_columns();
+        let keys = decode_cold_rows(&batch, &identity, &[])?;
+        let mut seen = std::collections::HashSet::with_capacity(keys.len());
+        if let Some(twice) = keys.iter().find(|row| !seen.insert(&row.key)) {
+            return Err(Error::encode(
+                "intervals",
+                format!(
+                    "a conditional correction names reading {} {} at {} twice",
+                    twice.key.malo_id, twice.key.obis_code, twice.key.from
+                ),
+            ));
+        }
+
+        let watermark = self.watermark().await?;
+        let hot = keys
+            .iter()
+            .filter(|row| row.key.from >= watermark.get())
+            .count();
+        if hot != 0 && hot != keys.len() {
+            return Err(Error::MixedTierBatch {
+                table: self.table().to_owned(),
+                watermark,
+            });
+        }
+        if hot != 0 {
+            return self
                 .hot
-                .append_single_tier(&self.config, &batch, self.cold.as_ref(), Some(expected))
-                .await?;
-            let [displacement]: [super::Displacement; 1] =
-                reported.try_into().map_err(|_| Error::InvariantViolated {
-                    table: self.table().to_owned(),
-                    detail:
-                        "the hot writer must report one displacement for one conditional correction"
-                            .into(),
-                })?;
-            return Ok(displacement);
+                .append_single_tier(&self.config, &batch, self.cold.as_ref(), Some(&expected))
+                .await;
         }
 
         let lease = self.hot.cold_append_lease(self.table()).await?;
         let result = if lease.enforced() {
-            self.correct_cold_if_current(batch, expected).await
+            self.correct_cold_if_current(batch, &expected).await
         } else {
             Err(Error::config(format!(
                 "{} requires an enforced cold-append lease for conditional corrections",
@@ -1128,37 +1169,51 @@ impl MeterStore {
     async fn correct_cold_if_current(
         &self,
         batch: crate::arrow::array::RecordBatch,
-        expected: &crate::ScopedVersion,
-    ) -> Result<super::Displacement> {
+        expected: &[crate::ScopedVersion],
+    ) -> Result<Vec<super::Displacement>> {
         let table = self.table();
-        let head = self.cold.current_snapshot_id(table).await?.ok_or_else(|| {
-            Error::PredecessorMismatch {
-                expected: expected.clone(),
-                actual: None,
-            }
-        })?;
-        let pinned = self.as_of(crate::SnapshotSelector::Id(head), None).await?;
         let identity = self.config.discriminator_columns();
         let assertions: Vec<_> = self.config.assertion_column_names().collect();
         let incoming = decode_cold_rows(&batch, &identity, &assertions)?;
-        let mut decisions = pinned
+        let Some(head) = self.cold.current_snapshot_id(table).await? else {
+            // An empty table holds no predecessor for any slot.
+            let first = &incoming[0].key;
+            return Err(Error::PredecessorMismatch {
+                slot: Box::new(crate::error::Slot {
+                    malo_id: first.malo_id.clone(),
+                    obis_code: first.obis_code.clone(),
+                    from: first.from,
+                }),
+                expected: expected[0].clone(),
+                actual: None,
+            });
+        };
+        let pinned = self.as_of(crate::SnapshotSelector::Id(head), None).await?;
+        let decisions = pinned
             .reconcile_cold(incoming, &identity, &assertions, Some(expected))
             .await?;
-        let decision = decisions.pop().expect("one decision per encoded interval");
+        // Conditional on `head`: a commit since the check fails this one, so
+        // every predecessor checked above is still the current version.
         self.cold
             .append_if_snapshot(
                 table,
                 head,
                 crate::tiering::store::stream_of(vec![batch]),
                 crate::tiering::store::WriteHints {
-                    distinct_malo_ids: Some(1),
+                    distinct_malo_ids: Some(
+                        decisions
+                            .iter()
+                            .map(|d| &d.displacement.malo_id)
+                            .collect::<std::collections::HashSet<_>>()
+                            .len() as u64,
+                    ),
                 },
             )
             .await?;
         crate::observe::metrics()
             .late_corrections
-            .add(1, &crate::observe::table(table));
-        Ok(decision.displacement)
+            .add(decisions.len() as u64, &crate::observe::table(table));
+        Ok(decisions.into_iter().map(|d| d.displacement).collect())
     }
 
     /// Append a **Zählerstandsgang** — register readings at instants.
@@ -1303,8 +1358,8 @@ impl MeterStore {
     async fn append_hot(
         &self,
         batch: crate::arrow::array::RecordBatch,
-        first: OffsetDateTime,
-        last: OffsetDateTime,
+        first: Timestamp,
+        last: Timestamp,
     ) -> Result<Vec<super::Displacement>> {
         if self.config.requires_single_tier() {
             return self
@@ -1342,7 +1397,7 @@ impl MeterStore {
     async fn boundary_moved_under(
         &self,
         routed_against: TieringWatermark,
-        earliest_hot: Option<time::OffsetDateTime>,
+        earliest_hot: Option<jiff::Timestamp>,
     ) -> Result<bool> {
         // Nothing went to the hot tier, so nothing can be below the boundary.
         let Some(earliest) = earliest_hot else {
@@ -1830,17 +1885,17 @@ impl MeterStore {
         incoming: Vec<IncomingRow>,
         identity: &[String],
         assertions: &[&str],
-        expected: Option<&crate::ScopedVersion>,
+        expected: Option<&[crate::ScopedVersion]>,
     ) -> Result<Vec<ColdOutcome>> {
         use crate::session::{Displacement, Effect, StoredValue};
         use datafusion::scalar::ScalarValue;
 
         let mut malo_ids: std::collections::BTreeSet<String> = Default::default();
-        let (mut lo, mut hi) = (None::<OffsetDateTime>, None::<OffsetDateTime>);
+        let (mut lo, mut hi) = (None::<Timestamp>, None::<Timestamp>);
         for row in &incoming {
             malo_ids.insert(row.key.malo_id.clone());
-            lo = Some(lo.map_or(row.key.from, |v: OffsetDateTime| v.min(row.key.from)));
-            hi = Some(hi.map_or(row.key.from, |v: OffsetDateTime| v.max(row.key.from)));
+            lo = Some(lo.map_or(row.key.from, |v: Timestamp| v.min(row.key.from)));
+            hi = Some(hi.map_or(row.key.from, |v: Timestamp| v.max(row.key.from)));
         }
 
         let (Some(lo), Some(hi)) = (lo, hi) else {
@@ -1939,10 +1994,19 @@ impl MeterStore {
             }
         }
 
+        if expected.is_some_and(|e| e.len() != incoming.len()) {
+            return Err(Error::encode(
+                "intervals",
+                "a conditional correction names one predecessor per row",
+            ));
+        }
         let mut out = Vec::with_capacity(incoming.len());
-        for row in incoming {
-            if let Some(expected) = expected {
-                expected.require_current(current.get(&row.key).map(|held| &held.version))?;
+        for (position, row) in incoming.into_iter().enumerate() {
+            if let Some(expected) = expected.and_then(|e| e.get(position)) {
+                expected.require_current(
+                    current.get(&row.key).map(|held| &held.version),
+                    (&row.key.malo_id, &row.key.obis_code, row.key.from),
+                )?;
             }
             let version = row.written.version.version().get();
 
@@ -2251,7 +2315,7 @@ fn require_read_only(plan: &datafusion::logical_expr::LogicalPlan) -> Result<()>
 pub(crate) struct ColdKey {
     malo_id: String,
     obis_code: String,
-    from: OffsetDateTime,
+    from: Timestamp,
     /// Identity column values, in configuration order.
     identity: Vec<(String, String)>,
 }
@@ -2375,8 +2439,8 @@ fn decode_cold_rows(
     let value = decimals(col::VALUE)?;
     let version = decimals(col::VERSION)?;
 
-    let instant = |micros: i64, what: &'static str| -> Result<OffsetDateTime> {
-        OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1_000)
+    let instant = |micros: i64, what: &'static str| -> Result<Timestamp> {
+        Timestamp::from_nanosecond(i128::from(micros) * 1_000)
             .map_err(|e| Error::decode(what, e.to_string()))
     };
 
@@ -2465,7 +2529,7 @@ fn decode_cold_rows(
 /// [`MeterCatalog::register_subject`]: super::MeterCatalog::register_subject
 fn check_subject_epoch(
     subject: &crate::erasure::SubjectRef,
-    at: time::OffsetDateTime,
+    at: jiff::Timestamp,
     sparte: metering::series::interval::Sparte,
 ) -> Result<()> {
     let epoch = subject.epoch()?;
@@ -2592,7 +2656,7 @@ fn reauthored(
 }
 
 /// The earliest and latest interval starts, including empty deliveries.
-fn hot_bounds(hot: &[crate::encode::StoredSeries]) -> Option<(OffsetDateTime, OffsetDateTime)> {
+fn hot_bounds(hot: &[crate::encode::StoredSeries]) -> Option<(Timestamp, Timestamp)> {
     let mut starts = hot
         .iter()
         .flat_map(|s| &s.series.intervals)
@@ -2701,7 +2765,7 @@ pub struct HotWriter<'a> {
     /// boundary past it — archival detaches the window just above the old
     /// boundary, which this writer may still be writing into — and the
     /// [`Error::BoundaryMoved`] that surfaces then clears the cache.
-    ensured: std::sync::Mutex<std::collections::BTreeSet<OffsetDateTime>>,
+    ensured: std::sync::Mutex<std::collections::BTreeSet<Timestamp>>,
 }
 
 impl HotWriter<'_> {
@@ -2774,8 +2838,8 @@ impl HotWriter<'_> {
     async fn write(
         &self,
         series: &[crate::encode::StoredSeries],
-        first: OffsetDateTime,
-        last: OffsetDateTime,
+        first: Timestamp,
+        last: Timestamp,
     ) -> Result<u64> {
         let store = self.store;
         let table = store.config.name();
@@ -2911,7 +2975,7 @@ impl<'a> StoreAdmin<'a> {
     /// Archive every window that is due, up to `max_windows`.
     pub async fn archive(
         &self,
-        now: time::OffsetDateTime,
+        now: jiff::Timestamp,
         max_windows: usize,
     ) -> Result<Vec<ArchivalOutcome>> {
         self.archiver().catch_up(now, max_windows).await
@@ -2922,7 +2986,7 @@ impl<'a> StoreAdmin<'a> {
     /// Returns how many were removed. Not called automatically: the retention
     /// window is a compliance decision, and a store that quietly expired
     /// snapshots would be deciding how far back a settlement can be reproduced.
-    pub async fn expire_snapshots(&self, now: time::OffsetDateTime) -> Result<usize> {
+    pub async fn expire_snapshots(&self, now: jiff::Timestamp) -> Result<usize> {
         self.store
             .cold
             .expire_snapshots(
@@ -3008,14 +3072,14 @@ impl<'a> StoreAdmin<'a> {
     ///
     /// Explicit rather than automatic: gathering the status reads the watermark
     /// and counts stranded rows, and a query should never silently pay for that.
-    pub async fn refresh_system_tables(&self, now: time::OffsetDateTime) -> Result<()> {
+    pub async fn refresh_system_tables(&self, now: jiff::Timestamp) -> Result<()> {
         super::system::SystemTables::new(&self.store.hot, &self.store.cold, &self.store.config)
             .register(&self.store.ctx, now)
             .await
     }
 
     /// Current operational status, without going through SQL.
-    pub async fn status(&self, now: time::OffsetDateTime) -> Result<super::system::TableStatus> {
+    pub async fn status(&self, now: jiff::Timestamp) -> Result<super::system::TableStatus> {
         super::system::SystemTables::new(&self.store.hot, &self.store.cold, &self.store.config)
             .status(now)
             .await

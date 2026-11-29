@@ -19,8 +19,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use jiff::Timestamp;
 use metering::series::interval::Sparte;
-use time::OffsetDateTime;
 
 use crate::error::{Error, Result};
 use crate::session::system::TableStatus;
@@ -588,7 +588,7 @@ async fn create(cli: &Cli) -> Result<()> {
 
 async fn status(cli: &Cli) -> Result<()> {
     let catalog = open(cli).await?;
-    let now = OffsetDateTime::now_utc();
+    let now = Timestamp::now();
 
     let mut rows = Vec::with_capacity(catalog.len());
     for store in catalog.tables() {
@@ -635,7 +635,7 @@ fn names(rows: &[&TableStatus]) -> String {
 
 async fn archive(cli: &Cli, only: Option<&str>, max_windows: usize) -> Result<()> {
     let catalog = load(cli).await?;
-    let now = OffsetDateTime::now_utc();
+    let now = Timestamp::now();
 
     let mut lines = Vec::new();
     for store in selected(&catalog, only)? {
@@ -733,7 +733,7 @@ async fn query(cli: &Cli, sql: &str, historical: bool, operational: bool) -> Res
 ///
 /// `--month` and `--from`/`--to` are the two spellings, and clap has already
 /// refused both at once — so this is a parse rather than a precedence rule.
-fn completeness_range(period: Period<'_>) -> Result<(OffsetDateTime, OffsetDateTime)> {
+fn completeness_range(period: Period<'_>) -> Result<(Timestamp, Timestamp)> {
     let Period {
         from,
         to,
@@ -750,8 +750,7 @@ fn completeness_range(period: Period<'_>) -> Result<(OffsetDateTime, OffsetDateT
         let (year, month) = parse_year_month(month)?;
         return crate::planner::bilanzierungsmonat(year, month, sparte).ok_or_else(|| {
             Error::config(format!(
-                "{year}-{:02} is outside the years the calendar covers",
-                u8::from(month)
+                "{year}-{month:02} is outside the years the calendar covers"
             ))
         });
     }
@@ -772,7 +771,7 @@ fn completeness_range(period: Period<'_>) -> Result<(OffsetDateTime, OffsetDateT
 }
 
 /// `YYYY-MM`, the way a settlement period is named.
-fn parse_year_month(text: &str) -> Result<(i32, time::Month)> {
+fn parse_year_month(text: &str) -> Result<(i16, i8)> {
     let bad = || {
         Error::config(format!(
             "--month {text:?} is not a settlement month; write it as YYYY-MM, for \
@@ -780,14 +779,17 @@ fn parse_year_month(text: &str) -> Result<(i32, time::Month)> {
         ))
     };
     let (year, month) = text.split_once('-').ok_or_else(bad)?;
-    let year: i32 = year.parse().map_err(|_| bad())?;
-    let month: u8 = month.parse().map_err(|_| bad())?;
-    Ok((year, time::Month::try_from(month).map_err(|_| bad())?))
+    let year: i16 = year.parse().map_err(|_| bad())?;
+    let month: i8 = month.parse().map_err(|_| bad())?;
+    if !(1..=12).contains(&month) {
+        return Err(bad());
+    }
+    Ok((year, month))
 }
 
 /// An RFC 3339 instant, naming the flag it came from.
-fn parse_instant(flag: &str, text: &str) -> Result<OffsetDateTime> {
-    OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).map_err(|e| {
+fn parse_instant(flag: &str, text: &str) -> Result<Timestamp> {
+    text.parse::<Timestamp>().map_err(|e| {
         Error::config(format!(
             "{flag} {text:?} is not an instant: {e}. Write it as RFC 3339, for \
              example 2026-06-01T00:00:00Z"
@@ -838,7 +840,7 @@ async fn completeness(
             // A roster drawn from the range itself can only hold channels the
             // range already reports, so it finds nothing — and "no silent
             // channels" is exactly what a zero window would appear to say.
-            if window <= time::Duration::ZERO {
+            if window <= jiff::SignedDuration::ZERO {
                 return Err(Error::config(format!(
                     "--seen-since {text:?} is not a window before the range. A roster \
                      drawn from the range itself can only hold channels the range \
@@ -1111,12 +1113,13 @@ fn read_sql(sql: &str) -> Result<String> {
 }
 
 /// A duration the way the configuration file spells it.
-fn fmt_duration(d: time::Duration) -> String {
+fn fmt_duration(d: jiff::SignedDuration) -> String {
     crate::settings::format_human_duration(d)
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::ts;
     #[test]
     fn the_exit_code_says_whether_a_retry_helps() {
         use datafusion::common::DataFusionError as Df;
@@ -1300,18 +1303,19 @@ mod tests {
         // ends move, so a gas month is a whole number of Gastage rather than a
         // calendar month shifted at one end.
         let (from, to) = completeness_range(month_of("2026-06", "STROM")).unwrap();
-        assert_eq!(from, time::macros::datetime!(2026-05-31 22:00 UTC));
-        assert_eq!(to, time::macros::datetime!(2026-06-30 22:00 UTC));
+        assert_eq!(from, ts("2026-05-31T22:00Z"));
+        assert_eq!(to, ts("2026-06-30T22:00Z"));
 
         let (gas_from, gas_to) = completeness_range(month_of("2026-06", "GAS")).unwrap();
-        assert_eq!(gas_from, time::macros::datetime!(2026-06-01 4:00 UTC));
-        assert_eq!(gas_to, time::macros::datetime!(2026-07-01 4:00 UTC));
-        assert_eq!(gas_from - from, time::Duration::hours(6));
+        assert_eq!(gas_from, ts("2026-06-01T04:00Z"));
+        assert_eq!(gas_to, ts("2026-07-01T04:00Z"));
+        assert_eq!(gas_from - from, jiff::SignedDuration::from_hours(6));
     }
 
     #[test]
     fn a_month_needs_a_month_number_that_exists() {
-        // `time::Month::try_from` is the only thing that knows 13 is not one.
+        // A month number is 1 through 12; a parser that only checked digits
+        // would hand 13 on to the calendar.
         assert!(parse_year_month("2026-06").is_ok());
         for bad in [
             "2026-00",
@@ -1356,7 +1360,7 @@ mod tests {
 
         let ok =
             completeness_range(between("2026-06-01T00:00:00Z", "2026-07-01T00:00:00Z")).unwrap();
-        assert_eq!(ok.0, time::macros::datetime!(2026-06-01 0:00 UTC));
+        assert_eq!(ok.0, ts("2026-06-01T00:00Z"));
 
         let err = completeness_range(between("yesterday", "today"))
             .expect_err("not an instant")

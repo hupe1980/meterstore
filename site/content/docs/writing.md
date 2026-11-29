@@ -164,7 +164,7 @@ Choose the write method by the promise you make to the caller.
 | Method | Use it when | If another version is current |
 |---|---|---|
 | `append` | A market partner supplied the version. | A lower version is recorded as a backfill. |
-| `correct_if_current` | The author approved a correction against a specific interval version. | A stale predecessor returns `PredecessorMismatch`. |
+| `correct_if_current` | The author approved a correction against specific slot versions. | One stale slot refuses the whole correction with `PredecessorMismatch`. |
 | `append_authoritative` | The operator requires the supplied assertion to become current. | The writer can author a successor above the current version. |
 
 Use `append_authoritative` for an operator-authored replacement such as an
@@ -185,25 +185,31 @@ A duplicate whose assertion already holds needs no further write. On sustained
 contention, reconcile the confirmed work and the `one_author_per_reading`
 conflict with the other author.
 
-### Correcting a specific predecessor
+### Correcting specific predecessors
 
-Read the slot through a tenant-scoped handle and narrow the query by channel,
+Read the slots through a tenant-scoped handle and narrow the query by channel,
 identity and time. `collect_deliveries()` returns the winners with their scoped
-versions and delivery attributes. Check the original terms supplied by the
-producer against that result. Build a one-interval correction carrying the
-observed `version`, the replacement value and quality, the correction's source
-and the time it was recorded.
+versions and delivery attributes. Build the correction as series carrying the
+observed `version` — one series per observed version — with the replacement
+values and quality, the correction's source and the time it was recorded.
 
 ```rust
-let change = store.correct_if_current(&correction).await?;
-let published_version = change.written.version;
+let changes = store.correct_if_current(&approved_day).await?;
+// One displacement per slot, in input order.
+let published = changes.iter().map(|c| &c.written.version);
 ```
 
-The writer checks the predecessor and publishes its successor in one storage
-operation. `Error::PredecessorMismatch { expected, actual }` means another
-version is current, or the slot is absent (`actual == None`). Read the slot
-again and reconcile the producer's intent before submitting a new correction.
-A replay after a successful conditional write also sees the successor.
+Every predecessor is checked in the same storage operation that publishes the
+successors: a PostgreSQL transaction, or one conditional Iceberg commit. One
+stale slot refuses the whole correction and nothing is written.
+`Error::PredecessorMismatch { slot, expected, actual }` names that slot; `actual`
+is `None` for an absent one. Read it again and re-review before resubmitting. A
+replay after a successful correction sees the successors.
+
+A correction lies on one side of the watermark — the tiers share no
+transaction — so one spanning it returns `MixedTierBatch`. Submitted per side,
+each half is atomic on its own but not with the other. A slot named twice is an
+`Encode` error.
 
 If archival moves the slot during a hot write (`BoundaryMoved`) or another
 Iceberg commit advances the snapshot (`ConcurrentWrite`), retry with the same

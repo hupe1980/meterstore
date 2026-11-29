@@ -21,11 +21,11 @@ use std::collections::BTreeMap;
 
 use crate::delivery::{MeasurementSeries, MeasurementSource, ProvenanceEntry};
 use datafusion::common::ScalarValue;
+use jiff::Timestamp;
 use metering::ids::obis::ObisCode;
 use metering::ids::{MaloId, MeloId};
 use metering::series::interval::QualityFlag;
 use metering::series::interval::Sparte;
-use time::OffsetDateTime;
 
 use crate::encode::schema::col;
 use crate::error::{Error, Result};
@@ -80,10 +80,10 @@ pub struct ResolvedSeries {
 /// [`ReadMode::Unified`]: crate::planner::ReadMode::Unified
 pub(crate) fn latest_probe_bound(
     latest_only: bool,
-    caller_bound: Option<time::OffsetDateTime>,
+    caller_bound: Option<jiff::Timestamp>,
     mode: crate::planner::ReadMode,
     watermark: crate::watermark::TieringWatermark,
-) -> Option<time::OffsetDateTime> {
+) -> Option<jiff::Timestamp> {
     if !latest_only
         || caller_bound.is_some()
         || mode != crate::planner::ReadMode::Unified
@@ -102,8 +102,8 @@ pub struct SeriesQuery<'a> {
     store: &'a crate::session::MeterStore,
     malo_id: MaloId,
     obis_code: Option<String>,
-    from: Option<OffsetDateTime>,
-    to: Option<OffsetDateTime>,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
     filters: Vec<(String, ScalarValue)>,
     quality: Vec<QualityFlag>,
     latest_only: bool,
@@ -242,20 +242,20 @@ impl<'a> SeriesQuery<'a> {
     ///
     /// **Strongly recommended.** Without it both tiers are scanned in full, which
     /// over a multi-billion-row history is almost always an accident.
-    pub fn range(mut self, from: OffsetDateTime, to: OffsetDateTime) -> Self {
+    pub fn range(mut self, from: Timestamp, to: Timestamp) -> Self {
         self.from = Some(from);
         self.to = Some(to);
         self
     }
 
     /// Read from `from` onwards.
-    pub fn since(mut self, from: OffsetDateTime) -> Self {
+    pub fn since(mut self, from: Timestamp) -> Self {
         self.from = Some(from);
         self
     }
 
     /// Read up to, but excluding, `to`.
-    pub fn until(mut self, to: OffsetDateTime) -> Self {
+    pub fn until(mut self, to: Timestamp) -> Self {
         self.to = Some(to);
         self
     }
@@ -459,7 +459,7 @@ impl<'a> SeriesQuery<'a> {
     ///
     /// ```no_run
     /// # async fn f(store: &meterstore::MeterStore, malo: &str,
-    /// #            from: time::OffsetDateTime, to: time::OffsetDateTime)
+    /// #            from: jiff::Timestamp, to: jiff::Timestamp)
     /// #     -> meterstore::Result<()> {
     /// let point = store.series(malo)?.range(from, to).collect_by_channel().await?;
     /// for (channel, resolved) in &point {
@@ -713,7 +713,7 @@ fn merge(
     let mut provenance: Vec<ProvenanceEntry> = Vec::new();
     let mut melo_id: Option<MeloId> = None;
     let mut resolution = None;
-    let mut recorded_at: Option<OffsetDateTime> = None;
+    let mut recorded_at: Option<Timestamp> = None;
     // A measuring point has one commodity, so every delivery agrees on it; taking
     // the newest keeps it consistent with the other fields above if they ever do
     // not.
@@ -970,7 +970,7 @@ mod tests {
     use crate::planner::ReadMode;
     use crate::watermark::TieringWatermark;
 
-    const W: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+    const W: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
     #[test]
     fn a_rangeless_latest_read_is_probed_against_the_watermark() {
@@ -1008,13 +1008,13 @@ mod tests {
 
     use super::*;
     use crate::encode::StoredSeries;
+    use crate::ts;
     use crate::version::{ScopedVersion, Version, VersionScope};
     use metering::series::interval::{MeterInterval, QualityFlag};
     use rust_decimal::Decimal;
-    use time::macros::datetime;
 
     /// `iv` moved by `by`, everything else kept.
-    fn shifted(iv: &MeterInterval, by: time::Duration) -> MeterInterval {
+    fn shifted(iv: &MeterInterval, by: jiff::SignedDuration) -> MeterInterval {
         let moved = MeterInterval::new(iv.from() + by, iv.to() + by, iv.value(), iv.quality())
             .expect("a shifted interval keeps its length");
         match iv.obis() {
@@ -1023,10 +1023,10 @@ mod tests {
         }
     }
 
-    fn interval(from: OffsetDateTime, kwh: i64) -> MeterInterval {
+    fn interval(from: Timestamp, kwh: i64) -> MeterInterval {
         MeterInterval::new(
             from,
-            from + time::Duration::minutes(15),
+            from + jiff::SignedDuration::from_mins(15),
             Decimal::new(kwh, 0),
             QualityFlag::Measured,
         )
@@ -1048,7 +1048,7 @@ mod tests {
         }
     }
 
-    fn stored(intervals: Vec<MeterInterval>, recorded_at: OffsetDateTime) -> StoredSeries {
+    fn stored(intervals: Vec<MeterInterval>, recorded_at: Timestamp) -> StoredSeries {
         let scope = VersionScope::for_interval("9900000000003", intervals[0].from(), Sparte::Strom)
             .unwrap();
         StoredSeries::new(
@@ -1069,12 +1069,12 @@ mod tests {
     /// The instant is shared on purpose: two rows at one instant is exactly what
     /// makes a fold a double-count.
     fn one_interval(obis: &str) -> StoredSeries {
-        let from = datetime!(2026-07-20 00:00 UTC);
+        let from = ts("2026-07-20T00:00Z");
         let mut s = stored(
             vec![
                 MeterInterval::new(
                     from,
-                    from + time::Duration::minutes(15),
+                    from + jiff::SignedDuration::from_mins(15),
                     rust_decimal::Decimal::new(15, 1),
                     metering::QualityFlag::Measured,
                 )
@@ -1222,7 +1222,7 @@ mod tests {
         // is a value the type cannot describe — and `metering::aggregate` sums
         // both, returning import plus export under the heading of consumption.
         let mut export = one_interval("1-0:2.8.0");
-        export.recorded_at += time::Duration::hours(1);
+        export.recorded_at += jiff::SignedDuration::from_hours(1);
 
         let err = merge(malo(), None, &[], vec![one_interval("1-0:1.8.0"), export])
             .unwrap_err()
@@ -1251,7 +1251,7 @@ mod tests {
         second.series.intervals[0] = second.series.intervals[0]
             .clone()
             .with_value(rust_decimal::Decimal::new(99, 1), quality);
-        second.recorded_at += time::Duration::hours(1);
+        second.recorded_at += jiff::SignedDuration::from_hours(1);
 
         let err = merge(malo(), None, &[], vec![one_interval("1-0:1.8.0"), second]).unwrap_err();
 
@@ -1273,9 +1273,11 @@ mod tests {
         // deliveries covering *different* instants of one channel.
         let first = one_interval("1-0:1.8.0");
         let mut later = one_interval("1-0:1.8.0");
-        later.series.intervals[0] =
-            shifted(&later.series.intervals[0], time::Duration::minutes(15));
-        later.recorded_at += time::Duration::hours(1);
+        later.series.intervals[0] = shifted(
+            &later.series.intervals[0],
+            jiff::SignedDuration::from_mins(15),
+        );
+        later.recorded_at += jiff::SignedDuration::from_hours(1);
 
         let folded = merge(malo(), None, &[], vec![first, later])
             .unwrap()
@@ -1330,13 +1332,13 @@ mod tests {
         // must not.
         let of = |bk: &str, quarters: i64| {
             let mut s = one_interval("1-0:1.8.0");
-            let shift = time::Duration::minutes(15 * quarters);
+            let shift = jiff::SignedDuration::from_mins(15 * quarters);
             s.series.intervals[0] = shifted(&s.series.intervals[0], shift);
             s.extra.insert(
                 "bilanzkreis".to_string(),
                 ScalarValue::Utf8(Some(bk.into())),
             );
-            s.recorded_at += time::Duration::hours(quarters);
+            s.recorded_at += jiff::SignedDuration::from_hours(quarters);
             s
         };
 
@@ -1356,12 +1358,12 @@ mod tests {
         // Decoding splits a channel wherever the delivery changed. A caller
         // asked for a series, so the groups have to come back together.
         let a = stored(
-            vec![interval(datetime!(2026-07-20 00:00 UTC), 1)],
-            datetime!(2026-07-21 00:00 UTC),
+            vec![interval(ts("2026-07-20T00:00Z"), 1)],
+            ts("2026-07-21T00:00Z"),
         );
         let b = stored(
-            vec![interval(datetime!(2026-07-20 00:15 UTC), 2)],
-            datetime!(2026-07-22 00:00 UTC),
+            vec![interval(ts("2026-07-20T00:15Z"), 2)],
+            ts("2026-07-22T00:00Z"),
         );
 
         let ResolvedSeries { series, .. } = merge(malo(), Some("1-0:1.8.0"), &[], vec![b, a])
@@ -1376,20 +1378,20 @@ mod tests {
         // Whatever order the tiers produced them in, the domain layer expects a
         // series to run forwards.
         let later = stored(
-            vec![interval(datetime!(2026-07-20 12:00 UTC), 1)],
-            datetime!(2026-07-21 00:00 UTC),
+            vec![interval(ts("2026-07-20T12:00Z"), 1)],
+            ts("2026-07-21T00:00Z"),
         );
         let earlier = stored(
-            vec![interval(datetime!(2026-07-20 00:00 UTC), 2)],
-            datetime!(2026-07-21 00:00 UTC),
+            vec![interval(ts("2026-07-20T00:00Z"), 2)],
+            ts("2026-07-21T00:00Z"),
         );
 
         let ResolvedSeries { series, .. } =
             merge(malo(), Some("1-0:1.8.0"), &[], vec![later, earlier])
                 .unwrap()
                 .expect("rows were supplied");
-        assert_eq!(series.intervals[0].from(), datetime!(2026-07-20 00:00 UTC));
-        assert_eq!(series.intervals[1].from(), datetime!(2026-07-20 12:00 UTC));
+        assert_eq!(series.intervals[0].from(), ts("2026-07-20T00:00Z"));
+        assert_eq!(series.intervals[1].from(), ts("2026-07-20T12:00Z"));
     }
 
     #[test]
@@ -1409,13 +1411,13 @@ mod tests {
         // Those fields describe the values that survived resolution, which came
         // from the most recent delivery.
         let mut old = stored(
-            vec![interval(datetime!(2026-07-20 00:00 UTC), 1)],
-            datetime!(2026-07-21 00:00 UTC),
+            vec![interval(ts("2026-07-20T00:00Z"), 1)],
+            ts("2026-07-21T00:00Z"),
         );
         old.series.resolution = None;
         let mut new = stored(
-            vec![interval(datetime!(2026-07-20 00:15 UTC), 2)],
-            datetime!(2026-07-25 00:00 UTC),
+            vec![interval(ts("2026-07-20T00:15Z"), 2)],
+            ts("2026-07-25T00:00Z"),
         );
         new.series.resolution = Some(metering::Resolution::QUARTER_HOUR);
 
@@ -1428,11 +1430,11 @@ mod tests {
     #[test]
     fn a_mixed_channel_read_carries_no_series_level_obis() {
         // Claiming one channel for a series holding two would misdescribe it.
-        let mut other = interval(datetime!(2026-07-20 00:15 UTC), 2);
+        let mut other = interval(ts("2026-07-20T00:15Z"), 2);
         other = other.with_obis("1-0:2.8.0".parse().unwrap());
         let mixed = stored(
-            vec![interval(datetime!(2026-07-20 00:00 UTC), 1), other],
-            datetime!(2026-07-21 00:00 UTC),
+            vec![interval(ts("2026-07-20T00:00Z"), 1), other],
+            ts("2026-07-21T00:00Z"),
         );
 
         let ResolvedSeries { series, .. } = merge(malo(), None, &[], vec![mixed])
@@ -1444,8 +1446,8 @@ mod tests {
     #[test]
     fn a_single_channel_read_recovers_its_obis_without_being_told() {
         let one = stored(
-            vec![interval(datetime!(2026-07-20 00:00 UTC), 1)],
-            datetime!(2026-07-21 00:00 UTC),
+            vec![interval(ts("2026-07-20T00:00Z"), 1)],
+            ts("2026-07-21T00:00Z"),
         );
         let ResolvedSeries { series, .. } = merge(malo(), None, &[], vec![one])
             .unwrap()
@@ -1458,8 +1460,8 @@ mod tests {
         // Provenance is not derivable, so losing it here would be silent data
         // loss in a store that claims audit value.
         let mut s = stored(
-            vec![interval(datetime!(2026-07-20 00:00 UTC), 1)],
-            datetime!(2026-07-21 00:00 UTC),
+            vec![interval(ts("2026-07-20T00:00Z"), 1)],
+            ts("2026-07-21T00:00Z"),
         );
         let trail = s.series.provenance.clone();
         assert!(!trail.is_empty(), "the fixture must carry a trail");
@@ -1477,23 +1479,20 @@ mod tests {
         // reads has only what `merge` hands back. Losing it here would relabel
         // every gas and water series as electricity — silently, since the numbers
         // look the same.
-        let scope = VersionScope::for_interval(
-            "9900000000003",
-            datetime!(2026-07-20 00:00 UTC),
-            Sparte::Strom,
-        )
-        .unwrap();
+        let scope =
+            VersionScope::for_interval("9900000000003", ts("2026-07-20T00:00Z"), Sparte::Strom)
+                .unwrap();
         let gas = StoredSeries::of(
             Sparte::Gas,
             MeasurementSeries::new(
                 malo(),
                 Some("7-1:3.0.0".parse().unwrap()),
-                vec![interval(datetime!(2026-07-20 00:00 UTC), 1)],
+                vec![interval(ts("2026-07-20T00:00Z"), 1)],
                 source(),
-                datetime!(2026-07-21 00:00 UTC),
+                ts("2026-07-21T00:00Z"),
             ),
             ScopedVersion::new(scope, Version::new(20_260_701_000_001).unwrap()),
-            datetime!(2026-07-21 00:00 UTC),
+            ts("2026-07-21T00:00Z"),
         );
 
         let ResolvedSeries { sparte, .. } = merge(malo(), None, &[], vec![gas])

@@ -9,27 +9,28 @@
 
 #![cfg(feature = "testkit")]
 
+use crate::ts;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use metering::QualityFlag;
 use metering::series::interval::MeterInterval;
 use meterstore::delivery::{MeasurementSeries, MeasurementSource};
 use meterstore::testkit::TestHarness;
 use rust_decimal::Decimal;
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 // Transaction-time instants: T1 stores the original, T2 the correction.
-const T1: OffsetDateTime = datetime!(2026-07-26 06:00 UTC);
-const T_MID: OffsetDateTime = datetime!(2026-07-26 12:00 UTC);
-const T2: OffsetDateTime = datetime!(2026-07-27 06:00 UTC);
+const T1: Timestamp = Timestamp::constant(1785045600, 0); // 2026-07-26T06:00Z
+const T_MID: Timestamp = Timestamp::constant(1785067200, 0); // 2026-07-26T12:00Z
+const T2: Timestamp = Timestamp::constant(1785132000, 0); // 2026-07-27T06:00Z
 
 /// One interval at `from`, at a value, version and transaction time.
 fn stored(
-    from: OffsetDateTime,
+    from: Timestamp,
     kwh: impl Into<Decimal>,
     version: u128,
-    recorded_at: OffsetDateTime,
+    recorded_at: Timestamp,
 ) -> meterstore::encode::StoredSeries {
     let series = MeasurementSeries::new(
         "12345678905".parse().unwrap(),
@@ -37,7 +38,7 @@ fn stored(
         vec![
             MeterInterval::new(
                 from,
-                from + Duration::minutes(15),
+                from + SignedDuration::from_mins(15),
                 kwh.into(),
                 QualityFlag::Measured,
             )
@@ -69,7 +70,7 @@ fn stored(
 async fn store() -> (TestHarness, meterstore::MeterStore) {
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(START, START + Duration::days(2))
+        .ensure_partitions(START, START + SignedDuration::from_hours(24 * 2))
         .await
         .expect("partitions");
     harness.seed_watermark(START).await.expect("watermark");
@@ -78,11 +79,11 @@ async fn store() -> (TestHarness, meterstore::MeterStore) {
 }
 
 /// Read the single interval's value from the resolved series.
-async fn value_at(store: &meterstore::MeterStore, from: OffsetDateTime) -> Option<Decimal> {
+async fn value_at(store: &meterstore::MeterStore, from: Timestamp) -> Option<Decimal> {
     let series = store
         .series("12345678905")
         .unwrap()
-        .range(from, from + Duration::minutes(15))
+        .range(from, from + SignedDuration::from_mins(15))
         .collect()
         .await
         .expect("collect");
@@ -130,7 +131,7 @@ async fn as_known_at_excludes_an_interval_first_stored_later() {
         .await
         .expect("append first interval");
     // A second interval, first stored at T2.
-    let later = START + Duration::minutes(15);
+    let later = START + SignedDuration::from_mins(15);
     store
         .append(&[stored(later, 20, 20_260_727_060_000, T2)])
         .await
@@ -170,7 +171,7 @@ async fn as_known_at_reads_the_same_after_archival_to_cold() {
     // Archive START's day into the cold tier.
     store
         .admin()
-        .archive(START + Duration::days(2), 8)
+        .archive(START + SignedDuration::from_hours(24 * 2), 8)
         .await
         .expect("archive");
     assert!(
@@ -232,7 +233,7 @@ async fn a_ceiling_before_any_delivery_is_empty() {
         .expect("append");
 
     let before = store
-        .as_known_at(datetime!(2026-07-01 00:00 UTC))
+        .as_known_at(ts("2026-07-01T00:00Z"))
         .await
         .expect("as_known_at");
     assert_eq!(
@@ -247,7 +248,7 @@ async fn configured_value_scale_is_exact_across_archival_correction_and_as_of_re
     use meterstore::{ColdStore, Error, HotStore, TableConfig};
     let config = TableConfig::new(TestHarness::TABLE)
         .value_scale(7)
-        .settlement_lag(Duration::DAY)
+        .settlement_lag(SignedDuration::from_hours(24))
         .build()
         .unwrap();
     let harness = TestHarness::with_config(config).await.unwrap();
@@ -272,7 +273,7 @@ async fn configured_value_scale_is_exact_across_archival_correction_and_as_of_re
 
     store
         .admin()
-        .archive(START + Duration::days(2), 8)
+        .archive(START + SignedDuration::from_hours(24 * 2), 8)
         .await
         .unwrap();
     assert!(store.watermark().await.unwrap().get() > START);
@@ -303,12 +304,20 @@ async fn configured_value_scale_is_exact_across_archival_correction_and_as_of_re
         .build()
         .unwrap();
     let incompatible = meterstore::encode::to_record_batch_for(
-        &[stored(START + Duration::DAY, too_precise, 1, T2)],
+        &[stored(
+            START + SignedDuration::from_hours(24),
+            too_precise,
+            1,
+            T2,
+        )],
         &other,
     )
     .unwrap();
     harness
-        .ensure_partitions(START + Duration::DAY, START + Duration::days(2))
+        .ensure_partitions(
+            START + SignedDuration::from_hours(24),
+            START + SignedDuration::from_hours(24 * 2),
+        )
         .await
         .unwrap();
     assert!(
@@ -319,7 +328,11 @@ async fn configured_value_scale_is_exact_across_archival_correction_and_as_of_re
         meterstore::tiering::store::stream_of(vec![incompatible]),
         meterstore::tiering::store::WriteHints::default()).await,
         Err(Error::Encode {what, ..}) if what == "value"));
-    assert!(value_at(&store, START + Duration::DAY).await.is_none());
+    assert!(
+        value_at(&store, START + SignedDuration::from_hours(24))
+            .await
+            .is_none()
+    );
 
     assert!(matches!(
         harness.hot().create_tables(&other).await,

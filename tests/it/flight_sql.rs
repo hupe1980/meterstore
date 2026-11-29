@@ -19,13 +19,13 @@
 #![cfg(all(feature = "testkit", feature = "flight"))]
 
 use arrow_flight::sql::client::FlightSqlServiceClient;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::serve::FlightSqlServer;
 use meterstore::testkit::{MeteringWorkload, Oracle, TestHarness};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 use tonic::transport::Channel;
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// A running Flight SQL server over a store, plus a connected client.
 ///
@@ -108,7 +108,7 @@ async fn split_store() -> (TestHarness, meterstore::MeterStore, Oracle) {
 
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -122,12 +122,12 @@ async fn split_store() -> (TestHarness, meterstore::MeterStore, Oracle) {
     // Two days cold, one still hot — so a query has to span the boundary.
     store
         .admin()
-        .archive(from + Duration::days(3), 2)
+        .archive(from + SignedDuration::from_hours(24 * 3), 2)
         .await
         .expect("archive");
     assert_eq!(
         store.watermark().await.unwrap().get(),
-        from + Duration::days(2),
+        from + SignedDuration::from_hours(24 * 2),
         "the fixture must actually straddle the watermark"
     );
 
@@ -160,7 +160,7 @@ async fn a_flight_client_gets_the_unified_view() {
     // storage and the Iceberg catalog can reach the cold tier; it cannot reach
     // the hot window, and so cannot produce this number for itself.
     let (_h, store, oracle) = split_store().await;
-    let (from, to) = (START, START + Duration::days(3));
+    let (from, to) = (START, START + SignedDuration::from_hours(24 * 3));
 
     let mut served = serve(store).await;
     let batches = query(&mut served, "SELECT COUNT(*) FROM readings").await;
@@ -218,7 +218,7 @@ async fn a_corrected_interval_is_counted_once_over_flight() {
 
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -354,7 +354,7 @@ async fn a_query_shaped_statement_cannot_reach_the_filesystem() {
 async fn a_prepared_statement_round_trips() {
     // What a JDBC driver actually does: prepare once, execute, close.
     let (_h, store, oracle) = split_store().await;
-    let (from, to) = (START, START + Duration::days(3));
+    let (from, to) = (START, START + SignedDuration::from_hours(24 * 3));
     let mut served = serve(store).await;
 
     let mut prepared = served
@@ -476,7 +476,7 @@ async fn two_table_catalog() -> (TestHarness, meterstore::MeterCatalog) {
     const SECOND: &str = "esa_typ2_versions";
     let config = |name: &str| {
         TableConfig::new(name)
-            .settlement_lag(Duration::days(1))
+            .settlement_lag(SignedDuration::from_hours(24))
             .build()
             .expect("config")
     };
@@ -507,13 +507,13 @@ async fn two_table_catalog() -> (TestHarness, meterstore::MeterCatalog) {
             .ensure_partitions(
                 store.config().name(),
                 START,
-                START + Duration::days(4),
-                Duration::DAY,
+                START + SignedDuration::from_hours(24 * 4),
+                SignedDuration::from_hours(24),
             )
             .await
             .expect("partitions");
         harness
-            .seed_watermark_for(store.config().name(), START, Duration::DAY)
+            .seed_watermark_for(store.config().name(), START, SignedDuration::from_hours(24))
             .await
             .expect("watermark");
     }
@@ -544,7 +544,7 @@ async fn two_table_catalog() -> (TestHarness, meterstore::MeterCatalog) {
         .table(TestHarness::TABLE)
         .expect("primary")
         .admin()
-        .archive(START + Duration::days(3), 2)
+        .archive(START + SignedDuration::from_hours(24 * 3), 2)
         .await
         .expect("archive");
 

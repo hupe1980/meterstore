@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
-use time::OffsetDateTime;
+use jiff::Timestamp;
 
 use crate::arrow::array::{
     BooleanArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
@@ -32,7 +32,7 @@ pub struct TableStatus {
     /// The physical table.
     pub table: String,
     /// Where cold ends and hot begins.
-    pub watermark: OffsetDateTime,
+    pub watermark: Timestamp,
     /// How far behind wall clock the watermark sits.
     pub watermark_lag_seconds: i64,
     /// Hot partitions that exist, attached or detached.
@@ -118,7 +118,7 @@ impl<'a> SystemTables<'a> {
     }
 
     /// Current status of the managed table.
-    pub async fn status(&self, now: OffsetDateTime) -> Result<TableStatus> {
+    pub async fn status(&self, now: Timestamp) -> Result<TableStatus> {
         let table = self.config.name();
         let watermark = self.cold.watermark(table).await?;
         let violations = self.hot.invariant_violations(table, watermark).await? as i64;
@@ -144,7 +144,7 @@ impl<'a> SystemTables<'a> {
         Ok(TableStatus {
             table: table.to_string(),
             watermark: watermark.get(),
-            watermark_lag_seconds: (now - watermark.get()).whole_seconds(),
+            watermark_lag_seconds: (now - watermark.get()).as_secs(),
             hot_partitions,
             partitions_ahead,
             invariant_violations: violations,
@@ -163,32 +163,23 @@ impl<'a> SystemTables<'a> {
         vec![
             entry("table", c.name().to_string()),
             entry("merge_key", c.merge_key().join(", ")),
-            entry(
-                "archival_step",
-                format!("{}s", c.archival_step().whole_seconds()),
-            ),
+            entry("archival_step", format!("{}s", c.archival_step().as_secs())),
             entry(
                 "settlement_lag",
-                format!("{}s", c.settlement_lag().whole_seconds()),
+                format!("{}s", c.settlement_lag().as_secs()),
             ),
             entry(
                 "partition_headroom",
-                format!("{}s", c.partition_headroom().whole_seconds()),
+                format!("{}s", c.partition_headroom().as_secs()),
             ),
             // Belongs beside the two above for the same reason they belong
             // beside each other: it is valid alone and wrong next to a query
             // that outlives it, and nothing can check that from here.
-            entry(
-                "reader_grace",
-                format!("{}s", c.reader_grace().whole_seconds()),
-            ),
+            entry("reader_grace", format!("{}s", c.reader_grace().as_secs())),
             // And beside `reader_grace` for the same reason again: the grace is
             // the hysteresis, this is the cap on the quiescence, and a value
             // below the longest query turns a held window into a refused one.
-            entry(
-                "max_pin_age",
-                format!("{}s", c.max_pin_age().whole_seconds()),
-            ),
+            entry("max_pin_age", format!("{}s", c.max_pin_age().as_secs())),
             entry(
                 "expected_hot_partitions",
                 c.expected_hot_partitions().to_string(),
@@ -303,7 +294,7 @@ impl<'a> SystemTables<'a> {
     ///
     /// Snapshots taken now. Re-register to refresh — deliberately explicit, so a
     /// query never silently pays for a round trip to both tiers.
-    pub async fn register(&self, ctx: &SessionContext, now: OffsetDateTime) -> Result<()> {
+    pub async fn register(&self, ctx: &SessionContext, now: Timestamp) -> Result<()> {
         register_all(ctx, std::slice::from_ref(self), now).await
     }
 }
@@ -320,7 +311,7 @@ impl<'a> SystemTables<'a> {
 pub async fn register_all(
     ctx: &SessionContext,
     tables: &[SystemTables<'_>],
-    now: OffsetDateTime,
+    now: Timestamp,
 ) -> Result<()> {
     use datafusion::catalog::MemorySchemaProvider;
     use datafusion::catalog::SchemaProvider;
@@ -551,12 +542,12 @@ pub fn config_batch(rows: &[ConfigEntry]) -> Result<RecordBatch> {
 mod tests {
     use super::*;
     use crate::config::TableConfig;
-    use time::macros::datetime;
+    use crate::ts;
 
     fn status(violations: i64) -> TableStatus {
         TableStatus {
             table: "readings_versions".to_string(),
-            watermark: datetime!(2026-07-20 00:00 UTC),
+            watermark: ts("2026-07-20T00:00Z"),
             watermark_lag_seconds: 86_400,
             hot_partitions: 21,
             partitions_ahead: 14,
@@ -599,28 +590,36 @@ mod tests {
     #[test]
     fn the_write_runway_is_counted_from_partitions_that_exist() {
         use crate::tiering::store::partitions_ahead;
-        use time::Duration;
+        use jiff::SignedDuration;
 
         let starts = [
-            datetime!(2026-07-18 00:00 UTC),
-            datetime!(2026-07-19 00:00 UTC),
-            datetime!(2026-07-20 00:00 UTC),
-            datetime!(2026-07-21 00:00 UTC),
+            ts("2026-07-18T00:00Z"),
+            ts("2026-07-19T00:00Z"),
+            ts("2026-07-20T00:00Z"),
+            ts("2026-07-21T00:00Z"),
         ];
         // Mid-day: the partition holding `now` counts, and so does every later
         // one — those are where the next writes land.
         assert_eq!(
-            partitions_ahead(&starts, datetime!(2026-07-20 13:47 UTC), Duration::DAY),
+            partitions_ahead(
+                &starts,
+                ts("2026-07-20T13:47Z"),
+                SignedDuration::from_hours(24)
+            ),
             2
         );
         // Past the last one: the very next insert has nowhere to go. This is the
         // value a configuration-derived gauge could never produce.
         assert_eq!(
-            partitions_ahead(&starts, datetime!(2026-07-22 00:00 UTC), Duration::DAY),
+            partitions_ahead(
+                &starts,
+                ts("2026-07-22T00:00Z"),
+                SignedDuration::from_hours(24)
+            ),
             0
         );
         assert_eq!(
-            partitions_ahead(&[], datetime!(2026-07-20 00:00 UTC), Duration::DAY),
+            partitions_ahead(&[], ts("2026-07-20T00:00Z"), SignedDuration::from_hours(24)),
             0
         );
     }
@@ -730,9 +729,9 @@ mod tests {
         async fn ensure_partitions(
             &self,
             _: &str,
-            _: OffsetDateTime,
-            _: OffsetDateTime,
-            _: time::Duration,
+            _: Timestamp,
+            _: Timestamp,
+            _: jiff::SignedDuration,
         ) -> Result<Vec<crate::tiering::store::PartitionId>> {
             unreachable!()
         }
@@ -752,7 +751,7 @@ mod tests {
         async fn drop_partition(
             &self,
             _: &crate::tiering::store::PartitionId,
-            _: time::OffsetDateTime,
+            _: jiff::Timestamp,
         ) -> Result<crate::tiering::store::Reclamation> {
             unreachable!()
         }
@@ -789,8 +788,8 @@ mod tests {
             _: crate::tiering::store::BatchStream,
             _: crate::tiering::store::WriteHints,
             _: crate::watermark::ArchivalWindow,
-            _: time::Duration,
-            _: time::OffsetDateTime,
+            _: jiff::SignedDuration,
+            _: jiff::Timestamp,
         ) -> Result<crate::tiering::store::CommitInfo> {
             unreachable!()
         }
@@ -805,9 +804,9 @@ mod tests {
         async fn expire_snapshots(
             &self,
             _: &str,
-            _: time::Duration,
+            _: jiff::SignedDuration,
             _: usize,
-            _: OffsetDateTime,
+            _: Timestamp,
         ) -> Result<usize> {
             unreachable!()
         }

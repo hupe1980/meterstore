@@ -37,7 +37,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use time::OffsetDateTime;
+use jiff::Timestamp;
 use tracing::{debug, info, warn};
 
 use crate::config::ValidatedTableConfig;
@@ -175,7 +175,7 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
     /// loop until [`ArchivalOutcome::archived_anything`] is false — one window
     /// per commit keeps each cold-tier transaction bounded and independently
     /// recoverable.
-    pub async fn run_once(&self, now: OffsetDateTime) -> Result<ArchivalOutcome> {
+    pub async fn run_once(&self, now: Timestamp) -> Result<ArchivalOutcome> {
         let started = std::time::Instant::now();
         let metrics = crate::observe::metrics();
         let attrs = crate::observe::table(self.config.name());
@@ -290,15 +290,14 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
     /// healthy value for exactly as long as the outage it is meant to show.
     /// Best effort: a tier that cannot answer leaves the gauge as it is, and
     /// the run's own error reports why.
-    async fn record_gauges(&self, now: OffsetDateTime) {
+    async fn record_gauges(&self, now: Timestamp) {
         let table = self.config.name();
         let attrs = crate::observe::table(table);
         let metrics = crate::observe::metrics();
         if let Ok(watermark) = self.cold.watermark(table).await {
-            metrics.watermark_lag.record(
-                (now - watermark.get()).whole_seconds().max(0) as u64,
-                &attrs,
-            );
+            metrics
+                .watermark_lag
+                .record((now - watermark.get()).as_secs().max(0) as u64, &attrs);
         }
         // Counted from the partitions that exist, never from configuration: a
         // configured expectation is a constant, unaffected by an archiver that
@@ -314,7 +313,7 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
     }
 
     /// The archival cycle itself, wrapped by `run_once` for instrumentation.
-    async fn run_once_inner(&self, now: OffsetDateTime) -> Result<ArchivalOutcome> {
+    async fn run_once_inner(&self, now: Timestamp) -> Result<ArchivalOutcome> {
         let table = self.config.name();
 
         // 0. Refuse to archive into a layout nobody agreed on. Checked
@@ -427,7 +426,7 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
         &self,
         table: &str,
         window: ArchivalWindow,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<ArchivalWindow> {
         if self
             .hot
@@ -451,11 +450,12 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
             .min(horizon);
 
         let from = window.from();
-        let step = self.config.archival_step().whole_seconds().max(1);
+        let step = self.config.archival_step().as_secs().max(1);
         // `next_window` already established that one whole step fits below the
         // horizon, so this is at least 1 and the window never shrinks.
-        let steps = ((target - from).whole_seconds() / step).max(1);
-        let widened = ArchivalWindow::new(from, from + time::Duration::seconds(steps * step))?;
+        let steps = ((target - from).as_secs() / step).max(1);
+        let widened =
+            ArchivalWindow::new(from, from + jiff::SignedDuration::from_secs(steps * step))?;
 
         if widened != window {
             info!(
@@ -475,7 +475,7 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
         table: &str,
         window: ArchivalWindow,
         spec: &crate::tiering::store::ScanSpec,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<(u64, Option<crate::tiering::store::AddedFiles>)> {
         let partition = PartitionId::for_window(table, window);
 
@@ -592,7 +592,7 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
         // than `reader_grace`.
         debug!(
             table,
-            partition = %partition.relation_name()?,
+            partition = %partition.relation_name(),
             "window committed; partition retained for the reader grace"
         );
 
@@ -656,8 +656,8 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
              configured for {} seconds. A window must correspond to exactly one hot \
              partition, so changing the step in place strands rows below the watermark \
              in a relation no query will scan: create a new table at the new step",
-            committed.whole_seconds(),
-            configured.whole_seconds(),
+            committed.as_secs(),
+            configured.as_secs(),
         )))
     }
 
@@ -678,7 +678,7 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
     /// deployment gets no grace rather than an unbounded partition leak.
     ///
     /// [`reader_grace`]: crate::config::TableConfig::reader_grace
-    async fn reclaim_orphans(&self, table: &str, now: OffsetDateTime) -> Result<usize> {
+    async fn reclaim_orphans(&self, table: &str, now: Timestamp) -> Result<usize> {
         let orphans = self.hot.orphaned_partitions(table).await?;
         if orphans.is_empty() {
             return Ok(0);
@@ -715,7 +715,7 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
                 {
                     debug!(
                         table,
-                        partition = %partition.relation_name()?,
+                        partition = %partition.relation_name(),
                         committed_at = %at,
                         "archived partition still within the reader grace; keeping it"
                     );
@@ -724,7 +724,7 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
 
                 debug!(
                     table,
-                    partition = %partition.relation_name()?,
+                    partition = %partition.relation_name(),
                     "reclaiming an archived partition past the reader grace"
                 );
                 // A lock this drop declines to wait for must not stop the cycle.
@@ -748,13 +748,13 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
                             .add(1, &crate::observe::table(table));
                         debug!(
                             table,
-                            partition = %partition.relation_name()?,
+                            partition = %partition.relation_name(),
                             "a live reader is pinned below this window; keeping it"
                         )
                     }
                     Err(Error::LockTimeout { .. }) => warn!(
                         table,
-                        partition = %partition.relation_name()?,
+                        partition = %partition.relation_name(),
                         "could not reclaim an archived partition; retrying next cycle"
                     ),
                     Err(other) => return Err(other),
@@ -777,7 +777,7 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
                 // without bound.
                 debug!(
                     table,
-                    partition = %partition.relation_name()?,
+                    partition = %partition.relation_name(),
                     "an interrupted run left this window detached; archiving it again"
                 );
             } else {
@@ -793,7 +793,7 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
                         "partition {} is detached, not covered by watermark {watermark}, \
                          and is not the window now due; it must be re-attached before \
                          archival can continue",
-                        partition.relation_name()?
+                        partition.relation_name()
                     ),
                 });
             }
@@ -805,7 +805,7 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
     /// Archive until nothing further is due, up to `max_windows`.
     pub async fn catch_up(
         &self,
-        now: OffsetDateTime,
+        now: Timestamp,
         max_windows: usize,
     ) -> Result<Vec<ArchivalOutcome>> {
         let mut outcomes = Vec::new();
@@ -847,11 +847,11 @@ mod tests {
     use crate::tiering::store::ScanSpec;
     use crate::tiering::store::SnapshotInfo;
 
+    use crate::ts;
     use async_trait::async_trait;
+    use jiff::SignedDuration;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
-    use time::Duration;
-    use time::macros::datetime;
 
     /// Where a fake store should fail, to exercise each crash window.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -887,14 +887,14 @@ mod tests {
     #[derive(Default)]
     struct FakeHotInner {
         /// start -> row count, for live partitions
-        live: BTreeMap<OffsetDateTime, u64>,
-        detached: BTreeMap<OffsetDateTime, u64>,
-        dropped: Vec<OffsetDateTime>,
-        created: Vec<OffsetDateTime>,
+        live: BTreeMap<Timestamp, u64>,
+        detached: BTreeMap<Timestamp, u64>,
+        dropped: Vec<Timestamp>,
+        created: Vec<Timestamp>,
         /// The high-water mark `drop_partition` maintains, as the real store does.
-        reclaimed_below: Option<OffsetDateTime>,
+        reclaimed_below: Option<Timestamp>,
         /// Live reader pins: id -> the boundary that plan was cut at.
-        pins: BTreeMap<i64, OffsetDateTime>,
+        pins: BTreeMap<i64, Timestamp>,
     }
 
     struct FakeHot {
@@ -909,7 +909,7 @@ mod tests {
     }
 
     impl FakeHot {
-        fn with_rows(rows: &[(OffsetDateTime, u64)]) -> Self {
+        fn with_rows(rows: &[(Timestamp, u64)]) -> Self {
             let mut inner = FakeHotInner::default();
             for (start, n) in rows {
                 inner.live.insert(*start, *n);
@@ -945,11 +945,11 @@ mod tests {
             self
         }
 
-        fn dropped(&self) -> Vec<OffsetDateTime> {
+        fn dropped(&self) -> Vec<Timestamp> {
             self.inner.lock().unwrap().dropped.clone()
         }
 
-        fn detached_starts(&self) -> Vec<OffsetDateTime> {
+        fn detached_starts(&self) -> Vec<Timestamp> {
             self.inner
                 .lock()
                 .unwrap()
@@ -997,9 +997,9 @@ mod tests {
         async fn ensure_partitions(
             &self,
             table: &str,
-            from: OffsetDateTime,
-            until: OffsetDateTime,
-            step: Duration,
+            from: Timestamp,
+            until: Timestamp,
+            step: SignedDuration,
         ) -> Result<Vec<PartitionId>> {
             let mut inner = self.inner.lock().unwrap();
             let mut made = Vec::new();
@@ -1047,12 +1047,12 @@ mod tests {
                 || inner.detached.contains_key(&partition.start()))
         }
 
-        async fn partition_starts(&self, _table: &str) -> Result<Option<Vec<OffsetDateTime>>> {
+        async fn partition_starts(&self, _table: &str) -> Result<Option<Vec<Timestamp>>> {
             if !self.enumerates_partitions {
                 return Ok(None);
             }
             let inner = self.inner.lock().unwrap();
-            let mut starts: Vec<OffsetDateTime> = inner
+            let mut starts: Vec<Timestamp> = inner
                 .live
                 .keys()
                 .chain(inner.detached.keys())
@@ -1103,10 +1103,10 @@ mod tests {
         async fn drop_partition(
             &self,
             partition: &PartitionId,
-            reclaimed_below: OffsetDateTime,
+            reclaimed_below: Timestamp,
         ) -> Result<Reclamation> {
             if self.lock_at == LockAt::Drop {
-                return Err(lock_timeout(&partition.relation_name()?, "drop partition"));
+                return Err(lock_timeout(&partition.relation_name(), "drop partition"));
             }
             let mut inner = self.inner.lock().unwrap();
             // The real store asks this inside the drop's own transaction; here
@@ -1128,8 +1128,8 @@ mod tests {
         async fn pin_reader(
             &self,
             _table: &str,
-            watermark: OffsetDateTime,
-            _expires_at: OffsetDateTime,
+            watermark: Timestamp,
+            _expires_at: Timestamp,
         ) -> Result<Option<crate::tiering::store::ReaderPin>> {
             let mut inner = self.inner.lock().unwrap();
             let id = inner.pins.len() as i64 + 1;
@@ -1142,7 +1142,7 @@ mod tests {
             Ok(())
         }
 
-        async fn reclaimed_below(&self, _table: &str) -> Result<Option<OffsetDateTime>> {
+        async fn reclaimed_below(&self, _table: &str) -> Result<Option<Timestamp>> {
             Ok(self.inner.lock().unwrap().reclaimed_below)
         }
 
@@ -1174,7 +1174,7 @@ mod tests {
         /// The step the last commit was told, as the real store records it in
         /// the snapshot summary — **not** derived from the window, which a
         /// widened commit makes wider than the step.
-        step: Mutex<Option<time::Duration>>,
+        step: Mutex<Option<jiff::SignedDuration>>,
         committed: Mutex<Vec<(ArchivalWindow, u64)>>,
         /// What each commit published, with the instant it landed — the same
         /// pair a real snapshot summary carries, and what dates an orphan.
@@ -1183,7 +1183,7 @@ mod tests {
     }
 
     impl FakeCold {
-        fn new(watermark: OffsetDateTime) -> Self {
+        fn new(watermark: Timestamp) -> Self {
             Self {
                 watermark: Mutex::new(TieringWatermark::new(watermark)),
                 step: Mutex::new(None),
@@ -1235,7 +1235,7 @@ mod tests {
         /// Derived from the committed windows, as the real store derives it from
         /// the snapshot summary: a fake that always answered `None` would make
         /// every test of the step check pass without running it.
-        async fn archival_step(&self, _table: &str) -> Result<Option<time::Duration>> {
+        async fn archival_step(&self, _table: &str) -> Result<Option<jiff::SignedDuration>> {
             Ok(*self.step.lock().unwrap())
         }
 
@@ -1245,8 +1245,8 @@ mod tests {
             batches: crate::tiering::store::BatchStream,
             _hints: WriteHints,
             window: ArchivalWindow,
-            step: time::Duration,
-            now: OffsetDateTime,
+            step: jiff::SignedDuration,
+            now: Timestamp,
         ) -> Result<CommitInfo> {
             let rows = drain(batches).await?;
             *self.step.lock().unwrap() = Some(step);
@@ -1280,9 +1280,9 @@ mod tests {
         async fn expire_snapshots(
             &self,
             _t: &str,
-            _retain_for: time::Duration,
+            _retain_for: jiff::SignedDuration,
             _retain_last: usize,
-            _now: OffsetDateTime,
+            _now: Timestamp,
         ) -> Result<usize> {
             Ok(0)
         }
@@ -1356,15 +1356,15 @@ mod tests {
 
     fn config() -> ValidatedTableConfig {
         TableConfig::new("readings")
-            .settlement_lag(Duration::days(7))
+            .settlement_lag(SignedDuration::from_hours(24 * 7))
             .build()
             .unwrap()
     }
 
-    const D20: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
-    const D19: OffsetDateTime = datetime!(2026-07-19 00:00 UTC);
-    const D21: OffsetDateTime = datetime!(2026-07-21 00:00 UTC);
-    const D22: OffsetDateTime = datetime!(2026-07-22 00:00 UTC);
+    const D20: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
+    const D19: Timestamp = Timestamp::constant(1784419200, 0); // 2026-07-19T00:00Z
+    const D21: Timestamp = Timestamp::constant(1784592000, 0); // 2026-07-21T00:00Z
+    const D22: Timestamp = Timestamp::constant(1784678400, 0); // 2026-07-22T00:00Z
 
     #[tokio::test]
     async fn archives_one_closed_window() {
@@ -1372,10 +1372,7 @@ mod tests {
         let cold = FakeCold::new(D20);
         let archiver = Archiver::new(hot, cold, config());
 
-        let out = archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC))
-            .await
-            .unwrap();
+        let out = archiver.run_once(ts("2026-07-30T00:00Z")).await.unwrap();
 
         assert!(out.archived_anything());
         assert_eq!(out.rows, 96);
@@ -1397,7 +1394,7 @@ mod tests {
         // PostgreSQL, so the rows must still be there when it runs.
         let hot = FakeHot::with_rows(&[(D20, 96)]);
         let cold = FakeCold::new(D20);
-        let commit_at = datetime!(2026-07-30 00:00 UTC);
+        let commit_at = ts("2026-07-30T00:00Z");
         let archiver = Archiver::new(hot, cold, config());
 
         archiver.run_once(commit_at).await.unwrap();
@@ -1406,7 +1403,7 @@ mod tests {
         // One second short of the grace: still readable.
         let grace = config().reader_grace();
         let out = archiver
-            .run_once(commit_at + grace - Duration::seconds(1))
+            .run_once(commit_at + grace - SignedDuration::from_secs(1))
             .await
             .unwrap();
         assert_eq!(out.partitions_reclaimed, 0);
@@ -1427,7 +1424,7 @@ mod tests {
         // conjunction: past the grace *and* unpinned.
         let hot = FakeHot::with_rows(&[(D20, 96)]);
         let cold = FakeCold::new(D20);
-        let commit_at = datetime!(2026-07-30 00:00 UTC);
+        let commit_at = ts("2026-07-30T00:00Z");
         let archiver = Archiver::new(hot, cold, config());
         archiver.run_once(commit_at).await.unwrap();
 
@@ -1435,12 +1432,12 @@ mod tests {
         // to `[D20, …)`, which is exactly what reclaiming `[D20, D21)` takes.
         let pin = archiver
             .hot
-            .pin_reader("readings", D20, commit_at + Duration::days(1))
+            .pin_reader("readings", D20, commit_at + SignedDuration::from_hours(24))
             .await
             .unwrap()
             .expect("the fake store pins");
 
-        let past_grace = commit_at + config().reader_grace() + Duration::hours(1);
+        let past_grace = commit_at + config().reader_grace() + SignedDuration::from_hours(1);
         let out = archiver.run_once(past_grace).await.unwrap();
         assert_eq!(out.partitions_reclaimed, 0);
         assert!(archiver.hot.dropped().is_empty());
@@ -1461,7 +1458,7 @@ mod tests {
         // stopping reclamation for every deployment that ever runs a query.
         let hot = FakeHot::with_rows(&[(D20, 96)]);
         let cold = FakeCold::new(D20);
-        let commit_at = datetime!(2026-07-30 00:00 UTC);
+        let commit_at = ts("2026-07-30T00:00Z");
         let archiver = Archiver::new(hot, cold, config());
         archiver.run_once(commit_at).await.unwrap();
 
@@ -1469,7 +1466,7 @@ mod tests {
         // never asks for a row `[D20, D21)` holds.
         archiver
             .hot
-            .pin_reader("readings", D21, commit_at + Duration::days(1))
+            .pin_reader("readings", D21, commit_at + SignedDuration::from_hours(24))
             .await
             .unwrap()
             .expect("the fake store pins");
@@ -1507,17 +1504,17 @@ mod tests {
                 b: crate::tiering::store::BatchStream,
                 h: WriteHints,
                 w: ArchivalWindow,
-                step: time::Duration,
-                now: OffsetDateTime,
+                step: jiff::SignedDuration,
+                now: Timestamp,
             ) -> Result<CommitInfo> {
                 self.0.append_and_commit(t, b, h, w, step, now).await
             }
             async fn expire_snapshots(
                 &self,
                 t: &str,
-                r: time::Duration,
+                r: jiff::SignedDuration,
                 k: usize,
-                n: OffsetDateTime,
+                n: Timestamp,
             ) -> Result<usize> {
                 self.0.expire_snapshots(t, r, k, n).await
             }
@@ -1534,10 +1531,13 @@ mod tests {
         let hot = FakeHot::with_rows(&[(D20, 96)]);
         let archiver = Archiver::new(hot, UndatedCold(FakeCold::new(D20)), config());
 
-        let at = datetime!(2026-07-30 00:00 UTC);
+        let at = ts("2026-07-30T00:00Z");
         archiver.run_once(at).await.unwrap();
         // Reclaimed on the very next cycle, however soon it runs.
-        let out = archiver.run_once(at + Duration::seconds(1)).await.unwrap();
+        let out = archiver
+            .run_once(at + SignedDuration::from_secs(1))
+            .await
+            .unwrap();
         assert_eq!(out.partitions_reclaimed, 1);
         assert_eq!(archiver.hot.dropped(), vec![D20]);
     }
@@ -1549,10 +1549,7 @@ mod tests {
         let cold = FakeCold::new(D20);
         let archiver = Archiver::new(hot, cold, config());
 
-        let out = archiver
-            .run_once(datetime!(2026-07-22 00:00 UTC))
-            .await
-            .unwrap();
+        let out = archiver.run_once(ts("2026-07-22T00:00Z")).await.unwrap();
 
         assert!(!out.archived_anything());
         assert_eq!(out.rows, 0);
@@ -1571,12 +1568,7 @@ mod tests {
         let cold = FakeCold::new(D20).failing(FailAt::AfterColdCommit);
         let archiver = Archiver::new(hot, cold, config());
 
-        assert!(
-            archiver
-                .run_once(datetime!(2026-07-30 00:00 UTC))
-                .await
-                .is_err()
-        );
+        assert!(archiver.run_once(ts("2026-07-30T00:00Z")).await.is_err());
 
         assert!(
             archiver.hot.dropped().is_empty(),
@@ -1595,7 +1587,7 @@ mod tests {
         let hot = FakeHot::with_rows(&[(D20, 96)]);
         let cold = FakeCold::new(D20).failing(FailAt::AfterColdCommit);
         let archiver = Archiver::new(hot, cold, config());
-        let _ = archiver.run_once(datetime!(2026-07-30 00:00 UTC)).await;
+        let _ = archiver.run_once(ts("2026-07-30T00:00Z")).await;
 
         // The cold commit did land, so the watermark advanced past the orphan.
         let hot = FakeHot {
@@ -1617,7 +1609,7 @@ mod tests {
         // Past the reader grace, so no plan made before the crashed run's commit
         // can still be reading the partition it left behind.
         let out = archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC) + config().reader_grace())
+            .run_once(ts("2026-07-30T00:00Z") + config().reader_grace())
             .await
             .unwrap();
 
@@ -1641,7 +1633,7 @@ mod tests {
         // step can object.
         let hot = FakeHot::with_rows(&[(D19, 96), (D20, 96), (D21, 96)]);
         let archiver = Archiver::new(hot, FakeCold::new(D19), config());
-        let now = datetime!(2026-07-30 00:00 UTC);
+        let now = ts("2026-07-30T00:00Z");
         archiver
             .run_once(now)
             .await
@@ -1654,8 +1646,8 @@ mod tests {
 
         // Same table, same history, a step twice as wide.
         let widened = TableConfig::new("readings")
-            .settlement_lag(Duration::days(7))
-            .archival_step(Duration::days(2))
+            .settlement_lag(SignedDuration::from_hours(24 * 7))
+            .archival_step(SignedDuration::from_hours(24 * 2))
             .build()
             .unwrap();
         let cold = FakeCold::new_with_commits(archiver.cold.commits());
@@ -1678,7 +1670,7 @@ mod tests {
         let hot = FakeHot::with_rows(&[(D20, 96)]);
         let archiver = Archiver::new(hot, FakeCold::new(D20), config());
         archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC))
+            .run_once(ts("2026-07-30T00:00Z"))
             .await
             .expect("a table with nothing committed establishes the step");
     }
@@ -1695,7 +1687,7 @@ mod tests {
         // for the table for good.
         let hot = FakeHot::with_rows(&[(D20, 96)]).failing(FailAt::AfterDetach);
         let archiver = Archiver::new(hot, FakeCold::new(D20), config());
-        let now = datetime!(2026-07-30 00:00 UTC);
+        let now = ts("2026-07-30T00:00Z");
         let _ = archiver.run_once(now).await;
 
         let hot = FakeHot {
@@ -1738,7 +1730,7 @@ mod tests {
         let archiver = Archiver::new(hot, FakeCold::new(D20), config());
 
         let err = archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC))
+            .run_once(ts("2026-07-30T00:00Z"))
             .await
             .unwrap_err();
         assert!(matches!(err, Error::InvariantViolated { .. }), "{err:?}");
@@ -1753,7 +1745,7 @@ mod tests {
         let hot = FakeHot::with_rows(&[(D20, 96), (D21, 96)]);
         let cold = FakeCold::new(D20);
         let archiver = Archiver::new(hot, cold, config());
-        let now = datetime!(2026-07-30 00:00 UTC);
+        let now = ts("2026-07-30T00:00Z");
 
         let first = archiver.catch_up(now, 10).await.unwrap();
         let archived: u64 = first.iter().map(|o| o.rows).sum();
@@ -1784,15 +1776,12 @@ mod tests {
         let cold = FakeCold::new(D20);
         let archiver = Archiver::new(hot, cold, config());
 
-        let out = archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC))
-            .await
-            .unwrap();
+        let out = archiver.run_once(ts("2026-07-30T00:00Z")).await.unwrap();
 
         assert!(out.archived_anything());
         assert_eq!(out.rows, 0);
         // now - settlement_lag, not one step past the old boundary.
-        assert_eq!(out.watermark.get(), datetime!(2026-07-23 00:00 UTC));
+        assert_eq!(out.watermark.get(), ts("2026-07-23T00:00Z"));
         assert_eq!(archiver.cold.commits().len(), 1);
     }
 
@@ -1803,13 +1792,10 @@ mod tests {
         // at a time would mean ~20 600 empty Iceberg commits — days of catch-up
         // and a snapshot list that never recovers — before a single real row.
         let hot = FakeHot::with_rows(&[(D20, 96)]);
-        let cold = FakeCold::new(OffsetDateTime::UNIX_EPOCH);
+        let cold = FakeCold::new(Timestamp::UNIX_EPOCH);
         let archiver = Archiver::new(hot, cold, config());
 
-        let out = archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC))
-            .await
-            .unwrap();
+        let out = archiver.run_once(ts("2026-07-30T00:00Z")).await.unwrap();
 
         assert_eq!(archiver.cold.commits().len(), 1, "one commit, not 20 600");
         assert_eq!(out.rows, 0, "the skipped stretch holds nothing");
@@ -1817,10 +1803,7 @@ mod tests {
         // run archives it normally rather than skipping over it.
         assert_eq!(out.watermark.get(), D20);
 
-        let next = archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC))
-            .await
-            .unwrap();
+        let next = archiver.run_once(ts("2026-07-30T00:00Z")).await.unwrap();
         assert_eq!(next.rows, 96);
         assert_eq!(next.watermark.get(), D21);
     }
@@ -1831,18 +1814,19 @@ mod tests {
         // receiving corrections, so the boundary must not pass it however empty
         // the range looks.
         let hot = FakeHot::with_rows(&[]);
-        let cold = FakeCold::new(OffsetDateTime::UNIX_EPOCH);
+        let cold = FakeCold::new(Timestamp::UNIX_EPOCH);
         let archiver = Archiver::new(hot, cold, config());
 
-        let now = datetime!(2026-07-30 12:00 UTC);
+        let now = ts("2026-07-30T12:00Z");
         let out = archiver.run_once(now).await.unwrap();
 
-        assert!(out.watermark.get() <= now - Duration::days(7));
+        assert!(out.watermark.get() <= now - SignedDuration::from_hours(24 * 7));
         // Still a whole multiple of the step, measured from the epoch, so a
         // window keeps mapping to exactly one partition.
         assert_eq!(
             out.watermark.get(),
-            crate::watermark::align_to_step(out.watermark.get(), Duration::DAY).unwrap()
+            crate::watermark::align_to_step(out.watermark.get(), SignedDuration::from_hours(24))
+                .unwrap()
         );
     }
 
@@ -1855,10 +1839,7 @@ mod tests {
         let cold = FakeCold::new(D20);
         let archiver = Archiver::new(hot, cold, config());
 
-        let out = archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC))
-            .await
-            .unwrap();
+        let out = archiver.run_once(ts("2026-07-30T00:00Z")).await.unwrap();
 
         assert_eq!(out.watermark.get(), D21, "one step, as before");
     }
@@ -1870,7 +1851,7 @@ mod tests {
         let archiver = Archiver::new(hot, cold, config());
 
         archiver
-            .catch_up(datetime!(2026-07-30 00:00 UTC), 10)
+            .catch_up(ts("2026-07-30T00:00Z"), 10)
             .await
             .unwrap();
 
@@ -1885,13 +1866,10 @@ mod tests {
         // Running out of partitions makes inserts fail, so this must not be
         // conditional on there being work to archive.
         let hot = FakeHot::with_rows(&[]);
-        let cold = FakeCold::new(datetime!(2026-07-29 00:00 UTC));
+        let cold = FakeCold::new(ts("2026-07-29T00:00Z"));
         let archiver = Archiver::new(hot, cold, config());
 
-        let out = archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC))
-            .await
-            .unwrap();
+        let out = archiver.run_once(ts("2026-07-30T00:00Z")).await.unwrap();
 
         assert!(!out.archived_anything());
         assert!(out.partitions_created > 0, "headroom must be maintained");
@@ -1916,10 +1894,7 @@ mod tests {
         let cold = FakeCold::new(D20);
         let archiver = Archiver::new(hot, cold, config());
 
-        let out = archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC))
-            .await
-            .unwrap();
+        let out = archiver.run_once(ts("2026-07-30T00:00Z")).await.unwrap();
 
         assert!(out.lease_contended);
         assert!(!out.archived_anything());
@@ -1941,7 +1916,7 @@ mod tests {
         let archiver = Archiver::new(hot, cold, config());
 
         let out = archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC))
+            .run_once(ts("2026-07-30T00:00Z"))
             .await
             .expect("a deferred run is not a failure");
 
@@ -1964,7 +1939,7 @@ mod tests {
         let archiver = Archiver::new(hot, cold, config());
 
         let out = archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC))
+            .run_once(ts("2026-07-30T00:00Z"))
             .await
             .expect("the window is committed, so the run succeeded");
 
@@ -1985,10 +1960,7 @@ mod tests {
             inner.detached.insert(D20, 96);
         }
         let archiver = Archiver::new(hot, FakeCold::new(D21), config());
-        let out = archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC))
-            .await
-            .unwrap();
+        let out = archiver.run_once(ts("2026-07-30T00:00Z")).await.unwrap();
         assert_eq!(out.partitions_reclaimed, 1);
         assert!(archiver.hot.detached_starts().is_empty());
     }
@@ -1999,10 +1971,7 @@ mod tests {
         let cold = FakeCold::new(D20);
         let archiver = Archiver::new(hot, cold, config());
 
-        let out = archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC))
-            .await
-            .unwrap();
+        let out = archiver.run_once(ts("2026-07-30T00:00Z")).await.unwrap();
         assert!(!out.lease_contended);
     }
 
@@ -2012,10 +1981,7 @@ mod tests {
         let cold = FakeCold::new(D20);
         let archiver = Archiver::new(hot, cold, config());
 
-        archiver
-            .run_once(datetime!(2026-07-30 00:00 UTC))
-            .await
-            .unwrap();
+        archiver.run_once(ts("2026-07-30T00:00Z")).await.unwrap();
         archiver.verify_invariant().await.unwrap();
     }
 }

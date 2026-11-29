@@ -40,7 +40,7 @@
 //! could carry a field on an attribute column, and the inference would then be
 //! silently wrong in the direction that returns a superseded row.
 
-use time::OffsetDateTime;
+use jiff::Timestamp;
 
 use crate::encode::schema::col;
 
@@ -98,7 +98,7 @@ pub struct FileStats {
     /// Inclusive because that is what Iceberg records: the lowest and highest
     /// value actually present. Two files overlap when each one's lower bound is
     /// at or below the other's upper bound.
-    pub interval: Option<(OffsetDateTime, OffsetDateTime)>,
+    pub interval: Option<(Timestamp, Timestamp)>,
 }
 
 impl FileStats {
@@ -111,7 +111,7 @@ impl FileStats {
     }
 
     /// A file holding one version over one interval span.
-    pub const fn single(version: i128, from: (OffsetDateTime, OffsetDateTime)) -> Self {
+    pub const fn single(version: i128, from: (Timestamp, Timestamp)) -> Self {
         Self {
             version: Some(VersionStats::single(version)),
             interval: Some(from),
@@ -159,8 +159,7 @@ pub fn plan(files: &[FileStats]) -> Resolution {
     // of them before anything else: a file that spans versions holds a correction
     // on its own, whatever the others do, and stopping at the first file that
     // merely lacks a *span* would skip that check for the ones after it.
-    let mut single: Vec<(i128, Option<(OffsetDateTime, OffsetDateTime)>)> =
-        Vec::with_capacity(files.len());
+    let mut single: Vec<(i128, Option<(Timestamp, Timestamp)>)> = Vec::with_capacity(files.len());
     for file in files {
         let Some(stats) = file.version else {
             return Resolution::Required;
@@ -185,7 +184,7 @@ pub fn plan(files: &[FileStats]) -> Resolution {
     // Sweep into maximal runs of overlapping spans. A run break means every
     // remaining file starts strictly after everything seen so far ends, so no key
     // can cross it.
-    let mut known: Vec<(OffsetDateTime, OffsetDateTime, i128)> = single
+    let mut known: Vec<(Timestamp, Timestamp, i128)> = single
         .into_iter()
         .map(|(version, span)| {
             let (lo, hi) = span.expect("checked above");
@@ -246,9 +245,9 @@ pub fn resolution_sql(table: &str) -> String {
 /// The bound is emitted as an `arrow_cast` of the microsecond epoch to the
 /// column's exact type (`Timestamp(Microsecond, Some("UTC"))`), so it compares
 /// like-for-like with no timezone coercion and no textual timestamp parsing. The
-/// value is `meterstore`'s own (an `OffsetDateTime`), never caller string input,
+/// value is `meterstore`'s own (an `Timestamp`), never caller string input,
 /// so there is nothing to inject.
-fn recorded_at_ceiling_clause(ceiling: Option<OffsetDateTime>) -> String {
+fn recorded_at_ceiling_clause(ceiling: Option<Timestamp>) -> String {
     match ceiling {
         None => String::new(),
         Some(at) => {
@@ -285,7 +284,7 @@ pub fn resolution_sql_with_key(
     table: &str,
     merge_key: &[String],
     extra: &[crate::arrow::datatypes::Field],
-    recorded_at_ceiling: Option<OffsetDateTime>,
+    recorded_at_ceiling: Option<Timestamp>,
 ) -> String {
     // Columns are listed explicitly rather than `SELECT *` so the ranking column
     // does not leak into the result schema.
@@ -325,16 +324,17 @@ pub fn resolution_sql_with_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ts;
 
     const V1: i128 = 20_260_701_000_001;
     const V2: i128 = 20_260_715_000_002;
 
     /// Day `n` of July 2026, as an archival window's inclusive `from` bounds.
-    fn day(n: i64) -> (OffsetDateTime, OffsetDateTime) {
-        let start = time::macros::datetime!(2026-07-01 00:00 UTC) + time::Duration::days(n);
+    fn day(n: i64) -> (Timestamp, Timestamp) {
+        let start = ts("2026-07-01T00:00Z") + jiff::SignedDuration::from_hours(24 * n);
         // The last interval of the day starts a quarter-hour before it ends,
         // which is what Iceberg records as the file's upper bound.
-        (start, start + time::Duration::minutes(60 * 24 - 15))
+        (start, start + jiff::SignedDuration::from_mins(60 * 24 - 15))
     }
 
     #[test]
@@ -381,7 +381,7 @@ mod tests {
         assert_eq!(plan(&files), Resolution::Required);
 
         // Partial overlap counts too: a correction spanning two days.
-        let straddling = (day(0).0 + time::Duration::hours(12), day(1).1);
+        let straddling = (day(0).0 + jiff::SignedDuration::from_hours(12), day(1).1);
         assert_eq!(
             plan(&[
                 FileStats::single(V1, day(0)),
@@ -519,7 +519,7 @@ mod tests {
 
     #[test]
     fn a_recorded_at_ceiling_filters_the_inner_scan_before_ranking() {
-        let at = time::macros::datetime!(2026-07-27 06:00 UTC);
+        let at = ts("2026-07-27T06:00Z");
         let sql = resolution_sql_with_key("readings_versions", &default_merge_key(), &[], Some(at));
         // The ceiling must sit inside the windowed subquery, so only rows recorded
         // by the instant are ranked — not above it, which would filter on the
@@ -550,8 +550,8 @@ mod properties {
     use super::*;
     use proptest::prelude::*;
 
-    fn at(hours: i64) -> OffsetDateTime {
-        OffsetDateTime::UNIX_EPOCH + time::Duration::hours(hours)
+    fn at(hours: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_hours(hours)
     }
 
     fn file() -> impl Strategy<Value = FileStats> {

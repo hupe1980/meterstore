@@ -19,7 +19,7 @@ use datafusion::datasource::memory::MemTable;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::union::UnionExec;
-use time::OffsetDateTime;
+use jiff::Timestamp;
 use tracing::debug;
 
 use crate::arrow::array::RecordBatch;
@@ -45,7 +45,7 @@ pub enum SnapshotSelector {
     ///
     /// The convenient form, and the one an auditor asks for. Resolves to the
     /// newest snapshot committed at or before the instant.
-    Timestamp(OffsetDateTime),
+    Timestamp(Timestamp),
 }
 
 impl fmt::Display for SnapshotSelector {
@@ -105,7 +105,7 @@ pub enum ReadMode {
     /// Reproducible without pinning a snapshot: archival only ever *moves* a row
     /// (with its `recorded_at`) from hot to cold, so a row recorded by T is
     /// readable from one tier or the other regardless of when the query runs.
-    AsKnownAt(OffsetDateTime),
+    AsKnownAt(Timestamp),
 }
 
 impl ReadMode {
@@ -135,7 +135,7 @@ impl ReadMode {
     }
 
     /// The transaction-time ceiling, when this is an [`AsKnownAt`](Self::AsKnownAt) read.
-    pub const fn recorded_at_ceiling(self) -> Option<OffsetDateTime> {
+    pub const fn recorded_at_ceiling(self) -> Option<Timestamp> {
         match self {
             Self::AsKnownAt(at) => Some(at),
             _ => None,
@@ -215,7 +215,7 @@ pub struct TieredTableProvider {
     row_scope: Vec<(String, datafusion::scalar::ScalarValue)>,
     /// How long a cross-tier plan holds the reclamation floor, or `None` to
     /// leave reclamation to the wall-clock grace alone.
-    max_pin_age: Option<time::Duration>,
+    max_pin_age: Option<jiff::SignedDuration>,
 }
 
 impl fmt::Debug for TieredTableProvider {
@@ -297,7 +297,7 @@ impl TieredTableProvider {
     /// [`reader_grace`](crate::config::TableConfig::reader_grace) alone, which
     /// is also what a store with no pin registry gets.
     #[must_use]
-    pub fn with_max_pin_age(mut self, age: time::Duration) -> Self {
+    pub fn with_max_pin_age(mut self, age: jiff::SignedDuration) -> Self {
         self.max_pin_age = Some(age);
         self
     }
@@ -566,7 +566,7 @@ impl TieredTableProvider {
         // dropped unexecuted releases it.
         let pin = match (self.max_pin_age, split.hot.is_some()) {
             (Some(age), true) => {
-                let now = OffsetDateTime::now_utc();
+                let now = Timestamp::now();
                 let held = self
                     .hot
                     .pin_reader(&self.table, watermark.get(), now + age)
@@ -1054,13 +1054,14 @@ mod tests {
     use crate::tiering::store::{CommitInfo, PartitionId};
     use crate::watermark::ArchivalWindow;
 
+    use crate::ts;
     use datafusion::logical_expr::{col as df_col, lit};
     use datafusion::prelude::SessionContext;
+    use jiff::SignedDuration;
+    use jiff::Timestamp;
     use std::sync::Mutex;
-    use time::macros::datetime;
-    use time::{Duration, OffsetDateTime};
 
-    const BOUNDARY: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+    const BOUNDARY: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
     /// Records which ranges each tier was asked for.
     #[derive(Default)]
@@ -1114,9 +1115,9 @@ mod tests {
         async fn ensure_partitions(
             &self,
             _t: &str,
-            _f: OffsetDateTime,
-            _u: OffsetDateTime,
-            _s: Duration,
+            _f: Timestamp,
+            _u: Timestamp,
+            _s: SignedDuration,
         ) -> crate::Result<Vec<PartitionId>> {
             Ok(vec![])
         }
@@ -1136,7 +1137,7 @@ mod tests {
         async fn drop_partition(
             &self,
             _p: &PartitionId,
-            _below: time::OffsetDateTime,
+            _below: jiff::Timestamp,
         ) -> crate::Result<crate::tiering::store::Reclamation> {
             Ok(crate::tiering::store::Reclamation::Dropped)
         }
@@ -1171,8 +1172,8 @@ mod tests {
             _b: crate::tiering::store::BatchStream,
             _h: crate::tiering::store::WriteHints,
             w: ArchivalWindow,
-            _step: time::Duration,
-            _now: OffsetDateTime,
+            _step: jiff::SignedDuration,
+            _now: Timestamp,
         ) -> crate::Result<CommitInfo> {
             Ok(CommitInfo {
                 snapshot_id: 1,
@@ -1184,9 +1185,9 @@ mod tests {
         async fn expire_snapshots(
             &self,
             _t: &str,
-            _retain_for: time::Duration,
+            _retain_for: jiff::SignedDuration,
             _retain_last: usize,
-            _now: OffsetDateTime,
+            _now: Timestamp,
         ) -> crate::Result<usize> {
             Ok(0)
         }
@@ -1259,7 +1260,7 @@ mod tests {
         )
     }
 
-    fn ts(t: OffsetDateTime) -> Expr {
+    fn at(t: Timestamp) -> Expr {
         lit(crate::encode::schema::timestamp_scalar(t))
     }
 
@@ -1280,7 +1281,7 @@ mod tests {
     #[tokio::test]
     async fn a_historical_query_reads_only_the_cold_tier() {
         let p = provider(7, 3);
-        let filters = vec![df_col(schema::col::FROM).lt(ts(datetime!(2026-07-10 00:00 UTC)))];
+        let filters = vec![df_col(schema::col::FROM).lt(at(ts("2026-07-10T00:00Z")))];
 
         let (_, split) = p.plan_split(&filters).await.unwrap();
         assert!(split.is_cold_only());
@@ -1290,7 +1291,7 @@ mod tests {
     #[tokio::test]
     async fn a_recent_query_reads_only_the_hot_tier() {
         let p = provider(7, 3);
-        let filters = vec![df_col(schema::col::FROM).gt_eq(ts(datetime!(2026-07-25 00:00 UTC)))];
+        let filters = vec![df_col(schema::col::FROM).gt_eq(at(ts("2026-07-25T00:00Z")))];
 
         let (_, split) = p.plan_split(&filters).await.unwrap();
         assert!(split.hot.is_some() && split.cold.is_none());
@@ -1302,8 +1303,8 @@ mod tests {
         // The halves are disjoint, so the row count is the plain sum.
         let p = provider(7, 3);
         let filters = vec![
-            df_col(schema::col::FROM).gt_eq(ts(datetime!(2026-07-10 00:00 UTC))),
-            df_col(schema::col::FROM).lt(ts(datetime!(2026-07-30 00:00 UTC))),
+            df_col(schema::col::FROM).gt_eq(at(ts("2026-07-10T00:00Z"))),
+            df_col(schema::col::FROM).lt(at(ts("2026-07-30T00:00Z"))),
         ];
 
         let (_, split) = p.plan_split(&filters).await.unwrap();
@@ -1335,15 +1336,15 @@ mod tests {
         );
 
         let filters = vec![
-            df_col(schema::col::FROM).gt_eq(ts(datetime!(2026-07-10 00:00 UTC))),
-            df_col(schema::col::FROM).lt(ts(datetime!(2026-07-30 00:00 UTC))),
+            df_col(schema::col::FROM).gt_eq(at(ts("2026-07-10T00:00Z"))),
+            df_col(schema::col::FROM).lt(at(ts("2026-07-30T00:00Z"))),
         ];
         let _ = row_count(p, filters).await;
 
         let calls = hot.calls.lock().unwrap();
         assert_eq!(calls.hot.len(), 1);
         assert_eq!(calls.hot[0].start(), Some(BOUNDARY));
-        assert_eq!(calls.hot[0].end(), Some(datetime!(2026-07-30 00:00 UTC)));
+        assert_eq!(calls.hot[0].end(), Some(ts("2026-07-30T00:00Z")));
     }
 
     #[tokio::test]
@@ -1351,8 +1352,8 @@ mod tests {
         // Contradictory bounds are legal SQL. They must not become a full scan.
         let p = provider(7, 3);
         let filters = vec![
-            df_col(schema::col::FROM).gt_eq(ts(datetime!(2026-08-01 00:00 UTC))),
-            df_col(schema::col::FROM).lt(ts(datetime!(2026-07-01 00:00 UTC))),
+            df_col(schema::col::FROM).gt_eq(at(ts("2026-08-01T00:00Z"))),
+            df_col(schema::col::FROM).lt(at(ts("2026-07-01T00:00Z"))),
         ];
 
         let (_, split) = p.plan_split(&filters).await.unwrap();
@@ -1416,7 +1417,7 @@ mod tests {
         // silently drops what it cannot translate, so the promise cannot be
         // made — see `supports_filters_pushdown`.
         let p = provider(1, 1);
-        let time = df_col(schema::col::FROM).gt_eq(ts(BOUNDARY));
+        let time = df_col(schema::col::FROM).gt_eq(at(BOUNDARY));
         let other = df_col(schema::col::MALO_ID).eq(lit("12345678905"));
 
         let got = p.supports_filters_pushdown(&[&time, &other]).unwrap();

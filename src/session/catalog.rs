@@ -42,13 +42,13 @@
 //! catalog.table("readings").unwrap().admin().archive(now(), 8).await?;
 //! # Ok(())
 //! # }
-//! # fn now() -> time::OffsetDateTime { time::OffsetDateTime::UNIX_EPOCH }
+//! # fn now() -> jiff::Timestamp { jiff::Timestamp::UNIX_EPOCH }
 //! ```
 
 use std::collections::BTreeMap;
 
 use datafusion::prelude::SessionContext;
-use time::OffsetDateTime;
+use jiff::Timestamp;
 
 use crate::error::{Error, Result};
 
@@ -233,7 +233,7 @@ impl MeterCatalog {
     ///
     /// [`MeterStore::as_known_at`]: crate::MeterStore::as_known_at
     /// [`MeterStore::as_of`]: crate::MeterStore::as_of
-    pub async fn as_known_at(&self, at: OffsetDateTime) -> Result<Self> {
+    pub async fn as_known_at(&self, at: Timestamp) -> Result<Self> {
         self.in_read_mode(crate::planner::ReadMode::AsKnownAt(at))
             .await
     }
@@ -489,7 +489,7 @@ impl MeterCatalog {
     /// The reason the catalog exists rather than being a `Vec<MeterStore>`: each
     /// store would otherwise overwrite the others' rows, and the last one to
     /// refresh would appear to be the only table in the deployment.
-    pub async fn refresh_system_tables(&self, now: OffsetDateTime) -> Result<()> {
+    pub async fn refresh_system_tables(&self, now: Timestamp) -> Result<()> {
         let views: Vec<super::system::SystemTables<'_>> = self
             .stores
             .values()
@@ -505,7 +505,7 @@ impl MeterCatalog {
     }
 
     /// Every table's status, in name order.
-    pub async fn status(&self, now: OffsetDateTime) -> Result<Vec<super::system::TableStatus>> {
+    pub async fn status(&self, now: Timestamp) -> Result<Vec<super::system::TableStatus>> {
         let mut out = Vec::with_capacity(self.stores.len());
         for store in self.stores.values() {
             out.push(store.admin().status(now).await?);
@@ -520,7 +520,7 @@ impl MeterCatalog {
     /// partial run could corrupt. The error names the table that failed.
     pub async fn archive_all(
         &self,
-        now: OffsetDateTime,
+        now: Timestamp,
         max_windows: usize,
     ) -> Result<Vec<(String, Vec<crate::tiering::archive::ArchivalOutcome>)>> {
         let mut out = Vec::with_capacity(self.stores.len());
@@ -608,10 +608,10 @@ impl MeterCatalog {
     /// [`SubjectRef`]: crate::erasure::SubjectRef
     pub async fn anonymise_before(
         &self,
-        cutoff: OffsetDateTime,
+        cutoff: Timestamp,
         reason: &str,
         actor: &str,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<crate::erasure::SweepOutcome> {
         anonymise_across(self.registry.as_ref(), cutoff, reason, actor, now).await
     }
@@ -647,7 +647,7 @@ impl MeterCatalog {
     pub async fn register_subject(
         &self,
         natural_id: &str,
-        at: OffsetDateTime,
+        at: Timestamp,
         sparte: metering::series::interval::Sparte,
     ) -> Result<crate::erasure::SubjectRef> {
         self.require_registry()?
@@ -669,7 +669,7 @@ impl MeterCatalog {
         subject: &crate::erasure::SubjectRef,
         reason: &str,
         actor: &str,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<Vec<crate::erasure::ErasureRecord>> {
         self.require_registry()?
             .erase(subject, reason, actor, now)
@@ -702,7 +702,7 @@ impl MeterCatalog {
         natural_id: &str,
         reason: &str,
         actor: &str,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<Vec<crate::erasure::ErasureRecord>> {
         self.require_registry()?
             .erase_all(natural_id, reason, actor, now)
@@ -746,7 +746,7 @@ impl MeterCatalog {
         natural_id: &str,
         reason: &str,
         actor: &str,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<bool> {
         self.require_registry()?
             .lift_suppression(natural_id, reason, actor, now)
@@ -792,10 +792,10 @@ impl MeterCatalog {
 /// or not any table still declares the column that wrote them.
 pub(crate) async fn anonymise_across(
     registry: Option<&crate::erasure::SubjectRegistry>,
-    cutoff: OffsetDateTime,
+    cutoff: Timestamp,
     reason: &str,
     actor: &str,
-    now: OffsetDateTime,
+    now: Timestamp,
 ) -> Result<crate::erasure::SweepOutcome> {
     // Not gated on a subject column. A deployment that has stopped declaring
     // one still holds every mapping row it wrote before — rows still due under

@@ -13,16 +13,17 @@
 
 #![cfg(feature = "testkit")]
 
+use crate::ts;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use metering::QualityFlag;
 use metering::series::interval::MeterInterval;
 use meterstore::delivery::{MeasurementSeries, MeasurementSource};
 use meterstore::session::Effect;
 use meterstore::testkit::TestHarness;
 use rust_decimal::Decimal;
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// One reading, at a chosen value, version and quality.
 fn reading(kwh: i64, version: u128, quality: QualityFlag) -> meterstore::encode::StoredSeries {
@@ -30,7 +31,7 @@ fn reading(kwh: i64, version: u128, quality: QualityFlag) -> meterstore::encode:
 }
 
 fn reading_at(
-    at: OffsetDateTime,
+    at: Timestamp,
     kwh: i64,
     version: u128,
     quality: QualityFlag,
@@ -41,7 +42,7 @@ fn reading_at(
         vec![
             MeterInterval::new(
                 at,
-                at + Duration::minutes(15),
+                at + SignedDuration::from_mins(15),
                 Decimal::new(kwh, 0),
                 quality,
             )
@@ -53,7 +54,7 @@ fn reading_at(
             message_ref: None,
             sender_mp_id: "9900000000003".parse().expect("a valid Marktpartner-ID"),
         },
-        datetime!(2026-07-26 06:00 UTC),
+        ts("2026-07-26T06:00Z"),
     );
     series.resolution = Some(metering::Resolution::QUARTER_HOUR);
 
@@ -68,14 +69,14 @@ fn reading_at(
             .unwrap(),
             meterstore::Version::new(version).unwrap(),
         ),
-        datetime!(2026-07-26 06:00 UTC),
+        ts("2026-07-26T06:00Z"),
     )
 }
 
 async fn store() -> (TestHarness, meterstore::MeterStore) {
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(START, START + Duration::days(2))
+        .ensure_partitions(START, START + SignedDuration::from_hours(24 * 2))
         .await
         .expect("partitions");
     harness.seed_watermark(START).await.expect("watermark");
@@ -103,7 +104,7 @@ async fn a_first_value_reports_an_insert_and_supersedes_nothing() {
     assert_eq!(d.from, START);
     assert_eq!(
         d.to,
-        Some(START + Duration::minutes(15)),
+        Some(START + SignedDuration::from_mins(15)),
         "the displacement carries the interval end, not a collapse to its start"
     );
 }
@@ -373,7 +374,7 @@ async fn an_authored_value_beats_a_chain_of_higher_versions() {
 
     let outcome = store
         .append_authoritative(&[reading_at(
-            START + Duration::nanoseconds(321),
+            START + SignedDuration::from_nanos(321),
             42,
             1,
             QualityFlag::Corrected,
@@ -396,7 +397,7 @@ async fn a_pinned_session_cannot_author_a_value() {
     // answered from a state that is deliberately not current.
     let (_h, store) = store().await;
     let known_at = store
-        .as_known_at(datetime!(2026-07-26 06:00 UTC))
+        .as_known_at(ts("2026-07-26T06:00Z"))
         .await
         .expect("session");
     let err = known_at
@@ -421,7 +422,7 @@ async fn interrupted_authored_round_reports_the_whole_confirmed_batch() {
         .execute(&pool)
         .await
         .unwrap();
-    let adjacent = START + Duration::minutes(15);
+    let adjacent = START + SignedDuration::from_mins(15);
     let batch = [
         reading(42, 1, QualityFlag::Corrected),
         reading_at(adjacent, 30, 1, QualityFlag::Measured),
@@ -479,7 +480,12 @@ async fn interrupted_authored_delivery_omits_the_unpublished_cold_portion() {
     .await
     .unwrap();
     let hot = reading(30, 1, QualityFlag::Measured);
-    let cold = reading_at(START - Duration::minutes(15), 42, 1, QualityFlag::Corrected);
+    let cold = reading_at(
+        START - SignedDuration::from_mins(15),
+        42,
+        1,
+        QualityFlag::Corrected,
+    );
     let err = store
         .append_authoritative(&[cold.clone(), hot.clone()])
         .await
@@ -517,13 +523,13 @@ async fn interrupted_authored_delivery_omits_the_unpublished_cold_portion() {
 #[tokio::test]
 async fn duplicate_receipts_identify_the_exact_stored_version_on_either_tier() {
     let (_h, store) = store().await;
-    for at in [START, START - Duration::minutes(15)] {
+    for at in [START, START - SignedDuration::from_mins(15)] {
         let original = reading_at(at, 30, 1, QualityFlag::Estimated);
         let mut retried = reading_at(at, 30, 1, QualityFlag::Measured);
-        retried.recorded_at += Duration::HOUR;
+        retried.recorded_at += SignedDuration::from_hours(1);
         retried.series.intervals[0] = MeterInterval::new(
             at,
-            at + Duration::minutes(5),
+            at + SignedDuration::from_mins(5),
             30.into(),
             QualityFlag::Measured,
         )
@@ -550,7 +556,7 @@ async fn duplicate_receipts_identify_the_exact_stored_version_on_either_tier() {
             assert_eq!(receipt.written.version, original.version);
             assert_eq!(receipt.written.recorded_at, original.recorded_at);
             assert_eq!(receipt.written.quality, QualityFlag::Estimated);
-            assert_eq!(receipt.written.to, Some(at + Duration::minutes(15)));
+            assert_eq!(receipt.written.to, Some(at + SignedDuration::from_mins(15)));
             assert_eq!(receipt.to, receipt.written.to);
         }
     }
@@ -603,7 +609,7 @@ async fn single_tier_hot_writes_share_the_archival_guard_with_the_insert_transac
         .await
         .unwrap()
         .admin()
-        .archive(START + Duration::weeks(2), 1)
+        .archive(START + SignedDuration::from_hours(24 * 7 * 2), 1)
         .await
         .unwrap();
     // A caller routed against START. Revalidation under the insert lock sees the new owner.

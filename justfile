@@ -7,7 +7,7 @@ set shell := ["bash", "-uc"]
 # Single-sourced crates: two versions of any of these in one graph means
 # mutually incompatible types (a second `arrow` breaks `RecordBatch`, a second
 # `datafusion` breaks `TableProvider`). Checked by `just deps`.
-SINGLE_SOURCED := "datafusion|arrow|iceberg|parquet|metering|time|rust_decimal|sqlx|sqlx-postgres"
+SINGLE_SOURCED := "datafusion|arrow|iceberg|parquet|metering|jiff|rust_decimal|sqlx|sqlx-postgres"
 
 _default:
     @just --list --unsorted
@@ -167,6 +167,23 @@ deps:
     versions=$(echo "$tree" | grep -oE "^({{SINGLE_SOURCED}}|arrow-[a-z-]+) v[0-9][0-9a-z.+-]*" | sort -u || true)
     duplicated=$(echo "$versions" | awk 'NF { seen[$1]++ } END { for (n in seen) if (seen[n] > 1) print n }' | sort)
     allowed() {
+      # OpenDAL's private clock: `jiff` 0.2, reached only through `opendal-*`
+      # and its request signer `reqsign-*`, and never in a signature this crate
+      # or `metering` publishes.
+      if [ "$1" = jiff ]; then
+        [ "$(echo "$versions" | grep -c "^jiff v")" -eq 2 ] || return 1
+        local old
+        old=$(echo "$versions" | grep "^jiff v0\.2\." | head -1 | cut -d' ' -f2)
+        [ -n "$old" ] || return 1
+        cargo tree -i "jiff@${old#v}" --all-features --edges normal --depth 1 --prefix none \
+          | tail -n +2 | awk '{ print $1 }' | sort -u | while read -r parent; do
+            case "$parent" in
+              opendal*|reqsign*) ;;
+              *) echo "error: jiff $old is reached through $parent, not only OpenDAL" >&2; exit 1 ;;
+            esac
+          done || return 1
+        return 0
+      fi
       # The catalogue's private `sqlx`: exactly two versions, the older 0.8, and
       # every direct dependent of the older one in the catalogue's own path.
       local name=$1 older

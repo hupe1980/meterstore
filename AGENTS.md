@@ -88,17 +88,24 @@ just features     # every feature set a published crate's users can select
 ## The dependency graph is load-bearing
 
 `datafusion`, `arrow` (and every `arrow-*`), `iceberg`, `parquet`, `metering`,
-`time`, `rust_decimal`, `sqlx` and `sqlx-postgres` must each appear **exactly
+`jiff`, `rust_decimal`, `sqlx` and `sqlx-postgres` must each appear **exactly
 once** in the `--all-features` graph. `just deps` fails the build otherwise, and
 fails when `cargo tree` cannot resolve, because the failure is otherwise
 invisible: two `arrow` majors are two incompatible `RecordBatch` types and two
 `TableProvider` traits. The error is a trait-bound mismatch on a type whose name
 reads identically in both halves. CI runs the same recipe.
 
-**One duplicate is admitted, by name:** the `sqlx` 0.8 `iceberg-catalog-sql`
-requires for its own pool. `Cargo.toml` declares it as `sqlx-catalog`, because
+**Two duplicates are admitted, by name.** The `sqlx` 0.8 `iceberg-catalog-sql`
+requires for its own pool: `Cargo.toml` declares it as `sqlx-catalog`, because
 its driver, runtime and TLS backend come from nowhere else; a unit test fails if
-one is missing.
+one is missing. And `jiff` 0.2, OpenDAL's private clock, reached only through
+`opendal-*` and its signer `reqsign-*`, never in a signature anyone here publishes.
+
+**`sqlx` has no `jiff` support.** `timestamptz` and `date` cross the wire
+through the private `pgtime` codec — microseconds and days since 2000-01-01 —
+so the driver carries no date-time feature and no conversion happens per cell.
+A test issuing its own SQL binds `tests/it`'s `Pg`, written independently from
+PostgreSQL's binary format so the two derivations check each other.
 
 **The store owns its pool; `sqlx` is private.** `Database` is the only way a
 connection is opened — TLS by the crate's rule, advisory locks cleared at

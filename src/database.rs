@@ -16,7 +16,7 @@
 
 use std::str::FromStr;
 
-use time::Duration;
+use jiff::SignedDuration;
 
 use crate::error::{Error, Result};
 
@@ -51,9 +51,9 @@ impl std::fmt::Debug for Database {
 pub struct DatabaseOptions {
     max_connections: u32,
     min_connections: u32,
-    acquire_timeout: Duration,
-    idle_timeout: Option<Duration>,
-    max_lifetime: Option<Duration>,
+    acquire_timeout: SignedDuration,
+    idle_timeout: Option<SignedDuration>,
+    max_lifetime: Option<SignedDuration>,
     application_name: Option<String>,
 }
 
@@ -62,9 +62,9 @@ impl Default for DatabaseOptions {
         Self {
             max_connections: 10,
             min_connections: 0,
-            acquire_timeout: Duration::seconds(30),
-            idle_timeout: Some(Duration::minutes(10)),
-            max_lifetime: Some(Duration::minutes(30)),
+            acquire_timeout: SignedDuration::from_secs(30),
+            idle_timeout: Some(SignedDuration::from_mins(10)),
+            max_lifetime: Some(SignedDuration::from_mins(30)),
             application_name: Some("meterstore".to_string()),
         }
     }
@@ -95,21 +95,21 @@ impl DatabaseOptions {
 
     /// How long a caller waits for a connection before the operation fails.
     #[must_use]
-    pub fn acquire_timeout(mut self, timeout: Duration) -> Self {
+    pub fn acquire_timeout(mut self, timeout: SignedDuration) -> Self {
         self.acquire_timeout = timeout;
         self
     }
 
     /// How long an idle connection is kept; `None` keeps it.
     #[must_use]
-    pub fn idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+    pub fn idle_timeout(mut self, timeout: Option<SignedDuration>) -> Self {
         self.idle_timeout = timeout;
         self
     }
 
     /// How long a connection lives before it is recycled; `None` never.
     #[must_use]
-    pub fn max_lifetime(mut self, lifetime: Option<Duration>) -> Self {
+    pub fn max_lifetime(mut self, lifetime: Option<SignedDuration>) -> Self {
         self.max_lifetime = lifetime;
         self
     }
@@ -165,12 +165,12 @@ impl DatabaseOptions {
     }
 }
 
-fn std_duration(setting: &str, d: Duration) -> Result<std::time::Duration> {
+fn std_duration(setting: &str, d: SignedDuration) -> Result<std::time::Duration> {
     std::time::Duration::try_from(d)
         .map_err(|_| Error::config(format!("{setting} is negative ({d})")))
 }
 
-fn optional(setting: &str, d: Option<Duration>) -> Result<Option<std::time::Duration>> {
+fn optional(setting: &str, d: Option<SignedDuration>) -> Result<Option<std::time::Duration>> {
     d.map(|d| std_duration(setting, d)).transpose()
 }
 
@@ -259,7 +259,7 @@ mod tests {
     async fn a_negative_timeout_is_refused() {
         let err = Database::connect_lazy_with(
             URL,
-            &DatabaseOptions::new().acquire_timeout(Duration::seconds(-1)),
+            &DatabaseOptions::new().acquire_timeout(SignedDuration::from_secs(-1)),
         )
         .unwrap_err();
         assert!(err.to_string().contains("acquire_timeout"), "{err}");

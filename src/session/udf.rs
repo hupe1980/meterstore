@@ -49,13 +49,14 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
 };
+use jiff::Timestamp;
+use jiff::civil::Date;
 use metering::DayBoundary;
 use metering::QualityFlag;
 use metering::Resolution;
 use metering::ids::obis::ObisCode;
 use metering::ids::{Eic, EicType, Regelzone};
 use metering::series::interval::{Direction, Sparte};
-use time::{Date, OffsetDateTime};
 
 use crate::arrow::array::{
     Array, Date32Array, StringArray, TimestampMicrosecondArray, UInt32Array,
@@ -77,7 +78,7 @@ fn to_date32(date: Date) -> i32 {
 /// [`schema::instant`](crate::encode::schema::instant) in DataFusion's error
 /// type: the value comes off a column, so a file this crate did not write can
 /// put anything there and failing beats panicking.
-fn from_micros(micros: i64) -> DfResult<OffsetDateTime> {
+fn from_micros(micros: i64) -> DfResult<Timestamp> {
     crate::encode::schema::instant(micros)
         .map_err(|e| DataFusionError::Execution(format!("timestamp out of range: {e}")))
 }
@@ -939,7 +940,7 @@ impl ScalarUDFImpl for LocalMonth {
                 out.append_option(
                     DayBoundary::Strom
                         .day_of(from_micros(input.value(i))?)
-                        .and_then(|day| day.replace_day(1).ok())
+                        .map(|day| day.first_of_month())
                         .map(to_date32),
                 );
             }
@@ -1209,8 +1210,9 @@ pub fn all() -> Vec<ScalarUDF> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ts;
     use datafusion::prelude::SessionContext;
-    use time::macros::{date, datetime};
+    use jiff::civil::date;
 
     /// A session with the calendar functions registered and one row of input.
     fn ctx() -> SessionContext {
@@ -1345,24 +1347,19 @@ mod tests {
         // 23:00 UTC on the 20th is already the 21st in Berlin. This is the bug
         // `date_trunc('day', ...)` would introduce, silently, year-round.
         let got = one_date("SELECT meter_local_day(TIMESTAMP '2026-07-20T23:00:00Z')").await;
-        assert_eq!(got, Some(date!(2026 - 07 - 21)));
+        assert_eq!(got, Some(date(2026, 7, 21)));
     }
 
     #[tokio::test]
     async fn local_day_matches_metering_directly() {
         // The wrapper must not change the answer.
         for instant in [
-            datetime!(2026-07-20 12:00 UTC),
-            datetime!(2026-01-20 23:30 UTC),
-            datetime!(2026-03-29 01:30 UTC),
-            datetime!(2026-10-25 01:30 UTC),
+            ts("2026-07-20T12:00Z"),
+            ts("2026-01-20T23:30Z"),
+            ts("2026-03-29T01:30Z"),
+            ts("2026-10-25T01:30Z"),
         ] {
-            let sql = format!(
-                "SELECT meter_local_day(TIMESTAMP '{}')",
-                instant
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .unwrap()
-            );
+            let sql = format!("SELECT meter_local_day(TIMESTAMP '{instant}')");
             assert_eq!(
                 one_date(&sql).await,
                 DayBoundary::Strom.day_of(instant),
@@ -1505,12 +1502,12 @@ mod tests {
     async fn local_month_normalises_to_the_first() {
         assert_eq!(
             one_date("SELECT meter_local_month(TIMESTAMP '2026-07-20T12:00:00Z')").await,
-            Some(date!(2026 - 07 - 01))
+            Some(date(2026, 7, 1))
         );
         // Late-evening UTC on the last of the month is already the next month.
         assert_eq!(
             one_date("SELECT meter_local_month(TIMESTAMP '2026-07-31T23:00:00Z')").await,
-            Some(date!(2026 - 08 - 01))
+            Some(date(2026, 8, 1))
         );
     }
 
@@ -1665,20 +1662,20 @@ mod tests {
         // later it is 06:00 local and the new one has begun.
         assert_eq!(
             one_date("SELECT meter_gas_day(TIMESTAMP '2026-07-15T03:00:00Z')").await,
-            Some(date!(2026 - 07 - 14))
+            Some(date(2026, 7, 14))
         );
         assert_eq!(
             one_date("SELECT meter_gas_day(TIMESTAMP '2026-07-15T04:00:00Z')").await,
-            Some(date!(2026 - 07 - 15))
+            Some(date(2026, 7, 15))
         );
         // Winter: 06:00 CET is 05:00 UTC, so the boundary moves with the offset.
         assert_eq!(
             one_date("SELECT meter_gas_day(TIMESTAMP '2026-01-15T04:59:00Z')").await,
-            Some(date!(2026 - 01 - 14))
+            Some(date(2026, 1, 14))
         );
         assert_eq!(
             one_date("SELECT meter_gas_day(TIMESTAMP '2026-01-15T05:00:00Z')").await,
-            Some(date!(2026 - 01 - 15))
+            Some(date(2026, 1, 15))
         );
     }
 
@@ -1687,18 +1684,13 @@ mod tests {
         // The wrapper must not change the answer — same contract as the
         // calendar-day wrapper above.
         for instant in [
-            datetime!(2026-07-15 03:00 UTC),
-            datetime!(2026-01-15 05:00 UTC),
-            datetime!(2026-03-29 01:30 UTC),
-            datetime!(2026-10-25 01:30 UTC),
-            datetime!(2026-10-25 05:30 UTC),
+            ts("2026-07-15T03:00Z"),
+            ts("2026-01-15T05:00Z"),
+            ts("2026-03-29T01:30Z"),
+            ts("2026-10-25T01:30Z"),
+            ts("2026-10-25T05:30Z"),
         ] {
-            let sql = format!(
-                "SELECT meter_gas_day(TIMESTAMP '{}')",
-                instant
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .unwrap()
-            );
+            let sql = format!("SELECT meter_gas_day(TIMESTAMP '{instant}')");
             assert_eq!(
                 one_date(&sql).await,
                 DayBoundary::Gas.day_of(instant),
@@ -1715,18 +1707,18 @@ mod tests {
         let at = "TIMESTAMP '2026-07-14T22:15:00Z'";
         assert_eq!(
             one_date(&format!("SELECT meter_balancing_day({at}, 'STROM')")).await,
-            Some(date!(2026 - 07 - 15))
+            Some(date(2026, 7, 15))
         );
         assert_eq!(
             one_date(&format!("SELECT meter_balancing_day({at}, 'GAS')")).await,
-            Some(date!(2026 - 07 - 14))
+            Some(date(2026, 7, 14))
         );
         // Heat and water are calendar-day commodities, not "everything that is
         // not electricity".
         for sparte in ["WAERME", "WASSER"] {
             assert_eq!(
                 one_date(&format!("SELECT meter_balancing_day({at}, '{sparte}')")).await,
-                Some(date!(2026 - 07 - 15)),
+                Some(date(2026, 7, 15)),
                 "{sparte}"
             );
         }
@@ -1748,20 +1740,19 @@ mod tests {
             .await
             .unwrap();
 
-        let epoch = Date::from_ordinal_date(1970, 1).unwrap();
         let days = batches[0]
             .column(1)
             .as_any()
             .downcast_ref::<Date32Array>()
             .unwrap();
         assert_eq!(
-            epoch + time::Duration::days(i64::from(days.value(0))),
-            date!(2026 - 07 - 14),
+            crate::encode::schema::date_of(days.value(0)).unwrap(),
+            date(2026, 7, 14),
             "GAS sorts first"
         );
         assert_eq!(
-            epoch + time::Duration::days(i64::from(days.value(1))),
-            date!(2026 - 07 - 15),
+            crate::encode::schema::date_of(days.value(1)).unwrap(),
+            date(2026, 7, 15),
             "STROM must not inherit the gas day"
         );
     }
@@ -1838,21 +1829,21 @@ mod tests {
         let at = "TIMESTAMP '2026-03-01T01:00:00Z'";
         assert_eq!(
             one_date(&format!("SELECT meter_balancing_month({at}, 'STROM')")).await,
-            Some(date!(2026 - 03 - 01))
+            Some(date(2026, 3, 1))
         );
         assert_eq!(
             one_date(&format!("SELECT meter_balancing_month({at}, 'GAS')")).await,
-            Some(date!(2026 - 02 - 01))
+            Some(date(2026, 2, 1))
         );
         assert_eq!(
             one_date(&format!("SELECT meter_local_month({at})")).await,
-            Some(date!(2026 - 03 - 01)),
+            Some(date(2026, 3, 1)),
             "the calendar month is the electricity answer for every commodity"
         );
         for sparte in ["WAERME", "WASSER"] {
             assert_eq!(
                 one_date(&format!("SELECT meter_balancing_month({at}, '{sparte}')")).await,
-                Some(date!(2026 - 03 - 01)),
+                Some(date(2026, 3, 1)),
                 "{sparte}"
             );
         }
@@ -1875,20 +1866,19 @@ mod tests {
             .await
             .unwrap();
 
-        let epoch = Date::from_ordinal_date(1970, 1).unwrap();
         let months = batches[0]
             .column(1)
             .as_any()
             .downcast_ref::<Date32Array>()
             .unwrap();
         assert_eq!(
-            epoch + time::Duration::days(i64::from(months.value(0))),
-            date!(2026 - 02 - 01),
+            crate::encode::schema::date_of(months.value(0)).unwrap(),
+            date(2026, 2, 1),
             "GAS sorts first"
         );
         assert_eq!(
-            epoch + time::Duration::days(i64::from(months.value(1))),
-            date!(2026 - 03 - 01),
+            crate::encode::schema::date_of(months.value(1)).unwrap(),
+            date(2026, 3, 1),
             "STROM must not inherit the gas month"
         );
     }

@@ -47,7 +47,7 @@ ignore = [
     # flagged for wrapping `chrono`. Not vulnerabilities. Reached through
     # `arrow-*` and `object_store`, held at Arrow 58 / DataFusion 54 by
     # `iceberg-datafusion` — no version this crate can select drops them. This
-    # crate's own time arithmetic is `time`, through `metering`.
+    # crate's own time arithmetic is `jiff`, through `metering`.
     # Revisit: when Arrow and `object_store` leave `chrono`.
     "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0555",

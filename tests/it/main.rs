@@ -63,3 +63,47 @@ mod zaehlerstandsgang;
 fn fixture_pool(url: &str) -> sqlx::PgPool {
     sqlx::PgPool::connect_lazy(url).expect("a well-formed URL")
 }
+
+/// An instant from an RFC 3339 literal: `ts("2026-07-20T00:00Z")`.
+#[allow(dead_code)]
+pub fn ts(text: &str) -> jiff::Timestamp {
+    text.parse().expect("a literal instant")
+}
+
+/// A `jiff::Timestamp` as a `timestamptz` parameter or result, for SQL a test
+/// issues on its own pool.
+///
+/// Written from PostgreSQL's documented binary form rather than borrowed from
+/// the crate, so a test that reads back through the store and writes through
+/// this checks the store's codec against a second derivation of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pg(pub jiff::Timestamp);
+
+/// 2000-01-01T00:00:00Z, PostgreSQL's epoch, in Unix seconds.
+const PG_EPOCH_SECONDS: i64 = 946_684_800;
+
+impl sqlx::Type<sqlx::Postgres> for Pg {
+    fn type_info() -> sqlx::postgres::PgTypeInfo {
+        sqlx::postgres::PgTypeInfo::with_name("timestamptz")
+    }
+}
+
+impl sqlx::Encode<'_, sqlx::Postgres> for Pg {
+    fn encode_by_ref(
+        &self,
+        buf: &mut sqlx::postgres::PgArgumentBuffer,
+    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        let seconds = self.0.as_second() - PG_EPOCH_SECONDS;
+        let micros = seconds * 1_000_000 + i64::from(self.0.subsec_microsecond());
+        sqlx::Encode::<sqlx::Postgres>::encode(micros, buf)
+    }
+}
+
+impl<'r> sqlx::Decode<'r, sqlx::Postgres> for Pg {
+    fn decode(value: sqlx::postgres::PgValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+        let micros = <i64 as sqlx::Decode<sqlx::Postgres>>::decode(value)?;
+        let unix = micros.div_euclid(1_000_000) + PG_EPOCH_SECONDS;
+        let nanos = (micros.rem_euclid(1_000_000) * 1_000) as i32;
+        Ok(Self(jiff::Timestamp::new(unix, nanos)?))
+    }
+}

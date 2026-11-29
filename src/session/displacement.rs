@@ -25,10 +25,10 @@
 //! authoritative: a displacement report can always be reconstructed from it. What
 //! this saves is the extra round trip and the race, not the history.
 
+use jiff::Timestamp;
 use metering::QualityFlag;
 use metering::Unit;
 use rust_decimal::Decimal;
-use time::OffsetDateTime;
 
 use crate::version::ScopedVersion;
 
@@ -36,7 +36,7 @@ use crate::version::ScopedVersion;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredValue {
     /// Exclusive interval end at storage precision, or `None` for a register reading.
-    pub to: Option<OffsetDateTime>,
+    pub to: Option<Timestamp>,
     /// The quantity, in [`unit`](Self::unit).
     pub value: Decimal,
     /// The table's declared assertion attributes, including explicit nulls.
@@ -61,7 +61,7 @@ pub struct StoredValue {
     /// the mistake append-only storage exists to prevent, and the type refuses it.
     pub version: ScopedVersion,
     /// Transaction time — when the store learned this value.
-    pub recorded_at: OffsetDateTime,
+    pub recorded_at: Timestamp,
 }
 
 impl StoredValue {
@@ -143,7 +143,7 @@ pub struct Displacement {
     /// The measured channel, canonical.
     pub obis_code: String,
     /// Interval start.
-    pub from: OffsetDateTime,
+    pub from: Timestamp,
     /// Interval end (exclusive), or `None` for a register reading.
     ///
     /// Not part of the merge key — a reading is named by its start — but carried
@@ -154,7 +154,7 @@ pub struct Displacement {
     /// row is a Zählerstand at an instant and there is no span to report. An
     /// `Option` rather than a repeat of `from`, because a zero-width span is a
     /// span that reads as real.
-    pub to: Option<OffsetDateTime>,
+    pub to: Option<Timestamp>,
     /// The merge-key columns beyond `(malo_id, obis_code, from)`, in key order.
     ///
     /// The deployment's declared identity columns, and `melo_id` where the table
@@ -239,12 +239,12 @@ impl Displacement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ts;
     use crate::version::{Version, VersionScope};
-    use time::macros::datetime;
 
     fn value(v: i64, version: u128, quality: QualityFlag) -> StoredValue {
         StoredValue {
-            to: Some(datetime!(2026-07-20 00:15 UTC)),
+            to: Some(ts("2026-07-20T00:15Z")),
             assertion_attributes: Default::default(),
             value: Decimal::new(v, 0),
             unit: Unit::KiloWattHour,
@@ -253,7 +253,7 @@ mod tests {
                 VersionScope::new("9900000000003", 2026, 7).unwrap(),
                 Version::new(version).unwrap(),
             ),
-            recorded_at: datetime!(2026-07-27 06:00 UTC),
+            recorded_at: ts("2026-07-27T06:00Z"),
         }
     }
 
@@ -265,8 +265,8 @@ mod tests {
         Displacement {
             malo_id: "12345678905".into(),
             obis_code: "1-0:1.8.0".into(),
-            from: datetime!(2026-07-20 00:00 UTC),
-            to: Some(datetime!(2026-07-20 00:15 UTC)),
+            from: ts("2026-07-20T00:00Z"),
+            to: Some(ts("2026-07-20T00:15Z")),
             identity: Vec::new(),
             effect,
             superseded: prior,

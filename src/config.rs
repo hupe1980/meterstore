@@ -4,7 +4,7 @@
 //! that must agree with each other are checked here rather than discovered as a
 //! performance cliff in production.
 
-use time::Duration;
+use jiff::SignedDuration;
 
 use crate::arrow::datatypes::{DataType, Field};
 use crate::error::{Error, Result};
@@ -573,15 +573,15 @@ impl std::fmt::Display for TimeModel {
 
 /// Defaults chosen for German 15-minute metering at utility scale.
 pub mod defaults {
-    use time::Duration;
+    use jiff::SignedDuration;
 
     /// Archival window size, which is also the hot table's partition
     /// granularity — a purge drops exactly one partition per archived window.
-    pub const ARCHIVAL_STEP: Duration = Duration::DAY;
+    pub const ARCHIVAL_STEP: SignedDuration = SignedDuration::from_hours(24);
     /// How far behind wall clock archival stays.
-    pub const SETTLEMENT_LAG: Duration = Duration::weeks(1);
+    pub const SETTLEMENT_LAG: SignedDuration = SignedDuration::from_hours(7 * 24);
     /// How far ahead of the write frontier partitions are pre-created.
-    pub const PARTITION_HEADROOM: Duration = Duration::weeks(2);
+    pub const PARTITION_HEADROOM: SignedDuration = SignedDuration::from_hours(14 * 24);
     /// How long an archived partition is retained after its cold commit before
     /// the space is reclaimed. Must outlast the longest query — see
     /// [`TableConfig::reader_grace`](super::TableConfig::reader_grace).
@@ -589,14 +589,14 @@ pub mod defaults {
     /// An hour rather than the maintenance interval: matching it would leave a
     /// query exactly one cycle of protection, and the query this store exists
     /// for is a settlement scan over a year of a six-figure meter population.
-    pub const READER_GRACE: Duration = Duration::hours(1);
+    pub const READER_GRACE: SignedDuration = SignedDuration::from_hours(1);
     /// How long a query may hold the reclamation floor before the floor advances
     /// anyway — see [`TableConfig::max_pin_age`](super::TableConfig::max_pin_age).
     ///
     /// Six hours: comfortably above the settlement scan the grace is sized for,
     /// and well below the daily archival cycle, so a query that died without
     /// releasing its pin costs at most a fraction of one cycle's reclamation.
-    pub const MAX_PIN_AGE: Duration = Duration::hours(6);
+    pub const MAX_PIN_AGE: SignedDuration = SignedDuration::from_hours(6);
     /// Target Parquet data file size, in bytes.
     ///
     /// **A cold-tier setting, not a table setting**, and here only as the
@@ -617,7 +617,7 @@ pub mod defaults {
     ///
     /// Far longer than a general-purpose lakehouse default, because a snapshot
     /// is what makes a past settlement reproducible.
-    pub const SNAPSHOT_RETENTION: Duration = Duration::days(3_653);
+    pub const SNAPSHOT_RETENTION: SignedDuration = SignedDuration::from_hours(24 * 3_653);
     /// Snapshots kept regardless of age.
     pub const MIN_SNAPSHOTS_TO_KEEP: usize = 20;
 }
@@ -630,14 +630,14 @@ pub struct TableConfig {
     require_single_tier: bool,
     replay_fields: Vec<ReplayField>,
     time_model: TimeModel,
-    archival_step: Duration,
-    settlement_lag: Duration,
-    partition_headroom: Duration,
-    reader_grace: Duration,
-    max_pin_age: Duration,
+    archival_step: SignedDuration,
+    settlement_lag: SignedDuration,
+    partition_headroom: SignedDuration,
+    reader_grace: SignedDuration,
+    max_pin_age: SignedDuration,
     declared_file_size: Option<u64>,
     scan_chunk_rows: usize,
-    snapshot_retention: Duration,
+    snapshot_retention: SignedDuration,
     min_snapshots_to_keep: usize,
     melo_in_merge_key: Option<bool>,
     identity_columns: Vec<Field>,
@@ -736,19 +736,19 @@ impl TableConfig {
     /// old grid, and a window off that grid names a partition relation nothing
     /// creates. [`next_window`](crate::watermark::next_window) refuses rather
     /// than walking the boundary past rows PostgreSQL still holds.
-    pub fn archival_step(mut self, step: Duration) -> Self {
+    pub fn archival_step(mut self, step: SignedDuration) -> Self {
         self.archival_step = step;
         self
     }
 
     /// Set how far behind wall clock archival stays.
-    pub fn settlement_lag(mut self, lag: Duration) -> Self {
+    pub fn settlement_lag(mut self, lag: SignedDuration) -> Self {
         self.settlement_lag = lag;
         self
     }
 
     /// Set how far ahead partitions are pre-created.
-    pub fn partition_headroom(mut self, headroom: Duration) -> Self {
+    pub fn partition_headroom(mut self, headroom: SignedDuration) -> Self {
         self.partition_headroom = headroom;
         self
     }
@@ -778,7 +778,7 @@ impl TableConfig {
     ///
     /// A cold store that cannot report snapshot commit times cannot date an
     /// orphan, and gets no grace.
-    pub fn reader_grace(mut self, grace: Duration) -> Self {
+    pub fn reader_grace(mut self, grace: SignedDuration) -> Self {
         self.reader_grace = grace;
         self
     }
@@ -834,7 +834,7 @@ impl TableConfig {
     /// and only when a query actually dies mid-flight.
     ///
     /// [`reader_grace`]: Self::reader_grace
-    pub fn max_pin_age(mut self, age: Duration) -> Self {
+    pub fn max_pin_age(mut self, age: SignedDuration) -> Self {
         self.max_pin_age = age;
         self
     }
@@ -849,7 +849,7 @@ impl TableConfig {
     }
 
     /// How long cold snapshots are kept.
-    pub fn snapshot_retention(mut self, retention: Duration) -> Self {
+    pub fn snapshot_retention(mut self, retention: SignedDuration) -> Self {
         self.snapshot_retention = retention;
         self
     }
@@ -1008,7 +1008,7 @@ impl TableConfig {
                 self.name.len(),
             )));
         }
-        if self.archival_step <= Duration::ZERO {
+        if self.archival_step <= SignedDuration::ZERO {
             return Err(Error::config("archival_step must be positive"));
         }
         // A partition relation is named `<table>_YYYY_MM_DD_HHMM` — minute
@@ -1018,7 +1018,7 @@ impl TableConfig {
         // relation that already exists, or worse, `from_relation_name` reads an
         // orphan back as the wrong window and drops a partition that is still
         // above the watermark. Neither is discoverable from the setting.
-        if self.archival_step < Duration::MINUTE {
+        if self.archival_step < SignedDuration::from_mins(1) {
             return Err(Error::config(format!(
                 "archival_step is {}, and a partition relation is named to the minute \
                  (<table>_YYYY_MM_DD_HHMM) — two consecutive windows would name one \
@@ -1027,7 +1027,7 @@ impl TableConfig {
             )));
         }
 
-        if self.settlement_lag < Duration::ZERO {
+        if self.settlement_lag < SignedDuration::ZERO {
             return Err(Error::config("settlement_lag must not be negative"));
         }
         // A lag shorter than one window means archival could close a window that
@@ -1040,7 +1040,7 @@ impl TableConfig {
                 fmt_duration(self.archival_step),
             )));
         }
-        if self.reader_grace < Duration::ZERO {
+        if self.reader_grace < SignedDuration::ZERO {
             return Err(Error::config(
                 "reader_grace must not be negative: it is how long an archived \
                  partition is retained so a query planned before the boundary moved \
@@ -1061,7 +1061,7 @@ impl TableConfig {
                  a rewrite candidate. Leave it unset to publish no target at all",
             ));
         }
-        if self.max_pin_age < Duration::ZERO {
+        if self.max_pin_age < SignedDuration::ZERO {
             return Err(Error::config(
                 "max_pin_age must not be negative: it is how long one query may hold \
                  reclamation back before the floor advances anyway",
@@ -1079,7 +1079,7 @@ impl TableConfig {
                 "scan_chunk_rows must be positive: a zero-row chunk would page forever",
             ));
         }
-        if self.snapshot_retention <= Duration::ZERO {
+        if self.snapshot_retention <= SignedDuration::ZERO {
             return Err(Error::config("snapshot_retention must be positive"));
         }
         if self.min_snapshots_to_keep == 0 {
@@ -1207,24 +1207,24 @@ impl ValidatedTableConfig {
     }
     /// Archival window size, which is also the hot table's partition
     /// granularity: one archived window is exactly one partition.
-    pub fn archival_step(&self) -> Duration {
+    pub fn archival_step(&self) -> SignedDuration {
         self.0.archival_step
     }
     /// How far behind wall clock archival stays.
-    pub fn settlement_lag(&self) -> Duration {
+    pub fn settlement_lag(&self) -> SignedDuration {
         self.0.settlement_lag
     }
     /// How far ahead partitions are pre-created.
-    pub fn partition_headroom(&self) -> Duration {
+    pub fn partition_headroom(&self) -> SignedDuration {
         self.0.partition_headroom
     }
     /// How long an archived partition is retained before its space is reclaimed.
-    pub fn reader_grace(&self) -> Duration {
+    pub fn reader_grace(&self) -> SignedDuration {
         self.0.reader_grace
     }
 
     /// How long one query may hold reclamation back.
-    pub fn max_pin_age(&self) -> Duration {
+    pub fn max_pin_age(&self) -> SignedDuration {
         self.0.max_pin_age
     }
 
@@ -1264,7 +1264,7 @@ impl ValidatedTableConfig {
         .with_chunk_rows(self.scan_chunk_rows())
     }
     /// How long cold snapshots are kept.
-    pub fn snapshot_retention(&self) -> Duration {
+    pub fn snapshot_retention(&self) -> SignedDuration {
         self.0.snapshot_retention
     }
 
@@ -1388,7 +1388,7 @@ impl ValidatedTableConfig {
     /// Enough to cover the settlement lag plus the pre-creation headroom.
     pub fn expected_hot_partitions(&self) -> i64 {
         let span = self.0.settlement_lag + self.0.partition_headroom;
-        (span.whole_seconds() / self.0.archival_step.whole_seconds()).max(1)
+        (span.as_secs() / self.0.archival_step.as_secs()).max(1)
     }
 }
 
@@ -1418,8 +1418,8 @@ pub(crate) fn is_plain_identifier(name: &str) -> bool {
 }
 
 /// Render a duration the way the configuration file spells it.
-fn fmt_duration(d: Duration) -> String {
-    let secs = d.whole_seconds();
+fn fmt_duration(d: SignedDuration) -> String {
+    let secs = d.as_secs();
     match secs {
         s if s % 86_400 == 0 => format!("{}d", s / 86_400),
         s if s % 3_600 == 0 => format!("{}h", s / 3_600),
@@ -1658,15 +1658,15 @@ mod tests {
     fn defaults_validate() {
         let c = base().build().unwrap();
         assert_eq!(c.name(), "readings");
-        assert_eq!(c.archival_step(), Duration::DAY);
+        assert_eq!(c.archival_step(), SignedDuration::from_hours(24));
     }
 
     #[test]
     fn settlement_lag_must_cover_at_least_one_window() {
         // Otherwise a window can be archived while still receiving corrections.
         let err = base()
-            .archival_step(Duration::days(7))
-            .settlement_lag(Duration::DAY)
+            .archival_step(SignedDuration::from_hours(24 * 7))
+            .settlement_lag(SignedDuration::from_hours(24))
             .build()
             .unwrap_err();
         assert!(err.to_string().contains("settlement_lag"));
@@ -1674,13 +1674,13 @@ mod tests {
 
     #[test]
     fn zero_settlement_lag_is_rejected_when_a_window_is_positive() {
-        assert!(base().settlement_lag(Duration::ZERO).build().is_err());
+        assert!(base().settlement_lag(SignedDuration::ZERO).build().is_err());
     }
 
     #[test]
     fn headroom_must_cover_a_partition() {
         let err = base()
-            .partition_headroom(Duration::hours(1))
+            .partition_headroom(SignedDuration::from_hours(1))
             .build()
             .unwrap_err();
         assert!(err.to_string().contains("partition_headroom"));
@@ -1688,8 +1688,13 @@ mod tests {
 
     #[test]
     fn non_positive_steps_are_rejected() {
-        assert!(base().archival_step(Duration::ZERO).build().is_err());
-        assert!(base().archival_step(-Duration::DAY).build().is_err());
+        assert!(base().archival_step(SignedDuration::ZERO).build().is_err());
+        assert!(
+            base()
+                .archival_step(-SignedDuration::from_hours(24))
+                .build()
+                .is_err()
+        );
     }
 
     #[test]
@@ -1699,9 +1704,9 @@ mod tests {
         // resolves to the wrong window — so a partition still above the
         // watermark could be dropped.
         let err = base()
-            .archival_step(Duration::seconds(30))
-            .settlement_lag(Duration::minutes(5))
-            .partition_headroom(Duration::minutes(5))
+            .archival_step(SignedDuration::from_secs(30))
+            .settlement_lag(SignedDuration::from_mins(5))
+            .partition_headroom(SignedDuration::from_mins(5))
             .build()
             .unwrap_err()
             .to_string();
@@ -1710,9 +1715,9 @@ mod tests {
         // One minute is legal, and so is everything above it.
         assert!(
             base()
-                .archival_step(Duration::MINUTE)
-                .settlement_lag(Duration::minutes(5))
-                .partition_headroom(Duration::minutes(5))
+                .archival_step(SignedDuration::from_mins(1))
+                .settlement_lag(SignedDuration::from_mins(5))
+                .partition_headroom(SignedDuration::from_mins(5))
                 .build()
                 .is_ok()
         );
@@ -1972,9 +1977,9 @@ mod tests {
         assert_eq!(base().build().unwrap().expected_hot_partitions(), 21);
 
         let weekly = base()
-            .archival_step(Duration::weeks(1))
-            .settlement_lag(Duration::weeks(2))
-            .partition_headroom(Duration::weeks(2))
+            .archival_step(SignedDuration::from_hours(24 * 7))
+            .settlement_lag(SignedDuration::from_hours(24 * 7 * 2))
+            .partition_headroom(SignedDuration::from_hours(24 * 7 * 2))
             .build()
             .unwrap();
         assert_eq!(weekly.expected_hot_partitions(), 4);
@@ -1982,10 +1987,10 @@ mod tests {
 
     #[test]
     fn duration_formatting_is_human_readable() {
-        assert_eq!(fmt_duration(Duration::DAY), "1d");
-        assert_eq!(fmt_duration(Duration::weeks(1)), "7d");
-        assert_eq!(fmt_duration(Duration::hours(6)), "6h");
-        assert_eq!(fmt_duration(Duration::minutes(15)), "15m");
-        assert_eq!(fmt_duration(Duration::seconds(90)), "90s");
+        assert_eq!(fmt_duration(SignedDuration::from_hours(24)), "1d");
+        assert_eq!(fmt_duration(SignedDuration::from_hours(24 * 7)), "7d");
+        assert_eq!(fmt_duration(SignedDuration::from_hours(6)), "6h");
+        assert_eq!(fmt_duration(SignedDuration::from_mins(15)), "15m");
+        assert_eq!(fmt_duration(SignedDuration::from_secs(90)), "90s");
     }
 }

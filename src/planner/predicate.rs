@@ -11,7 +11,7 @@
 
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Between, BinaryExpr, Expr, Operator};
-use time::OffsetDateTime;
+use jiff::Timestamp;
 
 use crate::encode::schema::col;
 use crate::planner::split::TimeRange;
@@ -62,7 +62,7 @@ pub fn version_ceiling(max: crate::version::Version) -> Expr {
 /// Where [`version_ceiling`] pins which *assertion* was in force, this pins what
 /// the store had been **told** — every row carries `recorded_at`, in both tiers,
 /// so this is the one reproducible read that can include the hot window.
-pub fn recorded_at_ceiling(at: OffsetDateTime) -> Expr {
+pub fn recorded_at_ceiling(at: Timestamp) -> Expr {
     datafusion::logical_expr::col(col::RECORDED_AT).lt_eq(timestamp_lit(at))
 }
 
@@ -73,7 +73,7 @@ pub fn recorded_at_ceiling(at: OffsetDateTime) -> Expr {
 /// by two functions agreeing.
 ///
 /// [`schema::timestamp_scalar`]: crate::encode::schema::timestamp_scalar
-fn timestamp_lit(t: OffsetDateTime) -> Expr {
+fn timestamp_lit(t: Timestamp) -> Expr {
     datafusion::logical_expr::lit(crate::encode::schema::timestamp_scalar(t))
 }
 
@@ -131,7 +131,7 @@ fn as_from_bound(left: &Expr, op: Operator, right: &Expr) -> Option<TimeRange> {
 }
 
 /// The range implied by `from <op> value`.
-fn bound_from(op: Operator, value: OffsetDateTime) -> Option<TimeRange> {
+fn bound_from(op: Operator, value: Timestamp) -> Option<TimeRange> {
     Some(match op {
         Operator::Lt => TimeRange::new(None, Some(value)),
         Operator::LtEq => TimeRange::new(None, Some(next_stored_instant(value)?)),
@@ -164,8 +164,8 @@ fn flip(op: Operator) -> Operator {
 /// TIMESTAMP '2026-07-10 00:00:00.0000005'` would bound at `…0000015` and skip
 /// the row at `…000001`, which satisfies the predicate. Silently, because the row
 /// is simply not read — and this module may only ever err in the widening direction.
-fn next_stored_instant(t: OffsetDateTime) -> Option<OffsetDateTime> {
-    let micros = t.unix_timestamp_nanos().div_euclid(1_000);
+fn next_stored_instant(t: Timestamp) -> Option<Timestamp> {
+    let micros = t.as_nanosecond().div_euclid(1_000);
     // `div_euclid` floors towards negative infinity, so a pre-epoch instant
     // truncates downwards like every other one rather than towards zero.
     //
@@ -173,7 +173,7 @@ fn next_stored_instant(t: OffsetDateTime) -> Option<OffsetDateTime> {
     // into *no bound*. Falling back to `t` would make `<=` exclusive of the value
     // it includes and `=` empty — narrowing, the one direction this module may
     // not err in.
-    OffsetDateTime::from_unix_timestamp_nanos((micros + 1) * 1_000).ok()
+    Timestamp::from_nanosecond((micros + 1) * 1_000).ok()
 }
 
 /// Whether an expression is the `from` column, or a **lossless** cast of it.
@@ -230,7 +230,7 @@ fn is_lossless_target(ty: &crate::arrow::datatypes::DataType) -> bool {
 /// the literal, so reading the literal instead narrows the range and drops the
 /// rows in between. Only the widening direction is permitted, so an
 /// unrecognised cast leaves the range unbounded and costs a scan.
-fn as_timestamp(expr: &Expr) -> Option<OffsetDateTime> {
+fn as_timestamp(expr: &Expr) -> Option<Timestamp> {
     let scalar = match expr {
         Expr::Literal(v, _) => v,
         Expr::Cast(cast) if is_lossless_target(cast.field.data_type()) => {
@@ -250,7 +250,7 @@ fn as_timestamp(expr: &Expr) -> Option<OffsetDateTime> {
         _ => return None,
     };
 
-    OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()
+    Timestamp::from_nanosecond(nanos).ok()
 }
 
 /// The tighter of two ranges.
@@ -271,14 +271,14 @@ fn intersect(a: TimeRange, b: TimeRange) -> TimeRange {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ts;
     use datafusion::logical_expr::{col as df_col, lit};
-    use time::macros::datetime;
 
-    const T10: OffsetDateTime = datetime!(2026-07-10 00:00 UTC);
-    const T20: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+    const T10: Timestamp = Timestamp::constant(1783641600, 0); // 2026-07-10T00:00Z
+    const T20: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
     /// A timestamp literal in the unit storage uses.
-    fn ts(t: OffsetDateTime) -> Expr {
+    fn at(t: Timestamp) -> Expr {
         lit(crate::encode::schema::timestamp_scalar(t))
     }
 
@@ -293,12 +293,12 @@ mod tests {
     /// the predicate is never scanned, with no error and no row.
     #[test]
     fn a_bound_between_two_stored_instants_still_admits_the_next_one() {
-        let base = datetime!(2026-07-10 00:00 UTC);
-        let off_grid = base + time::Duration::nanoseconds(500);
-        let next_row = base + time::Duration::microseconds(1);
-        let nanos = |t: OffsetDateTime| {
+        let base = ts("2026-07-10T00:00Z");
+        let off_grid = base + jiff::SignedDuration::from_nanos(500);
+        let next_row = base + jiff::SignedDuration::from_micros(1);
+        let nanos = |t: Timestamp| {
             lit(ScalarValue::TimestampNanosecond(
-                Some(t.unix_timestamp_nanos() as i64),
+                Some(t.as_nanosecond() as i64),
                 Some("UTC".into()),
             ))
         };
@@ -326,7 +326,7 @@ mod tests {
     /// milliseconds, so it is checked rather than sampled.
     #[test]
     fn no_bound_near_the_grid_can_exclude_a_row_it_admits() {
-        let base = datetime!(2026-07-10 00:00 UTC);
+        let base = ts("2026-07-10T00:00Z");
         let ops = [
             (Operator::Lt, "<"),
             (Operator::LtEq, "<="),
@@ -336,9 +336,9 @@ mod tests {
         ];
 
         for bound_nanos in 0..2_000i64 {
-            let bound = base + time::Duration::nanoseconds(bound_nanos);
+            let bound = base + jiff::SignedDuration::from_nanos(bound_nanos);
             let literal = lit(ScalarValue::TimestampNanosecond(
-                Some(bound.unix_timestamp_nanos() as i64),
+                Some(bound.as_nanosecond() as i64),
                 Some("UTC".into()),
             ));
             for (op, name) in ops {
@@ -349,7 +349,7 @@ mod tests {
                 ))]);
 
                 for micros in 0..3i64 {
-                    let row = base + time::Duration::microseconds(micros);
+                    let row = base + jiff::SignedDuration::from_micros(micros);
                     let admitted = match op {
                         Operator::Lt => row < bound,
                         Operator::LtEq => row <= bound,
@@ -374,27 +374,28 @@ mod tests {
     fn a_bound_on_the_grid_is_unchanged() {
         assert_eq!(
             next_stored_instant(T10),
-            Some(T10 + time::Duration::microseconds(1))
+            Some(T10 + jiff::SignedDuration::from_micros(1))
         );
         // Pre-epoch instants truncate downwards too, so the successor of a grid
         // instant is still one microsecond on.
-        let before = datetime!(1969-12-31 23:59:59 UTC);
+        let before = ts("1969-12-31T23:59:59Z");
         assert_eq!(
             next_stored_instant(before),
-            Some(before + time::Duration::microseconds(1))
+            Some(before + jiff::SignedDuration::from_micros(1))
         );
 
         // At the end of the representable calendar there is no successor, and
         // the answer is *no bound* rather than the value itself. Returning `t`
         // would make `<=` exclusive of the instant it includes and `=` empty —
         // narrowing, which is the one direction this module may not err in.
-        let last = datetime!(+9999-12-31 23:59:59.999999 UTC);
+        // The last stored instant: `Timestamp::MAX` floored to its microsecond.
+        let last = Timestamp::from_microsecond(Timestamp::MAX.as_microsecond()).unwrap();
         assert_eq!(next_stored_instant(last), None);
         assert_eq!(
-            time_range(&[from().lt_eq(ts(last))]),
+            time_range(&[from().lt_eq(at(last))]),
             TimeRange::unbounded()
         );
-        assert_eq!(time_range(&[from().eq(ts(last))]), TimeRange::unbounded());
+        assert_eq!(time_range(&[from().eq(at(last))]), TimeRange::unbounded());
     }
 
     #[test]
@@ -421,21 +422,21 @@ mod tests {
 
     #[test]
     fn greater_than_or_equal_becomes_an_inclusive_lower_bound() {
-        let r = time_range(&[from().gt_eq(ts(T10))]);
+        let r = time_range(&[from().gt_eq(at(T10))]);
         assert_eq!(r.start(), Some(T10));
         assert_eq!(r.end(), None);
     }
 
     #[test]
     fn strictly_greater_than_excludes_the_bound_itself() {
-        let r = time_range(&[from().gt(ts(T10))]);
+        let r = time_range(&[from().gt(at(T10))]);
         assert_eq!(r.start(), next_stored_instant(T10));
         assert!(r.start().unwrap() > T10);
     }
 
     #[test]
     fn less_than_becomes_an_exclusive_upper_bound() {
-        let r = time_range(&[from().lt(ts(T20))]);
+        let r = time_range(&[from().lt(at(T20))]);
         assert_eq!(r.end(), Some(T20));
         assert_eq!(r.start(), None);
     }
@@ -444,47 +445,47 @@ mod tests {
     fn less_than_or_equal_still_matches_the_bound() {
         // Our upper bound is exclusive, so <= must extend past the value or the
         // matching row is dropped.
-        let r = time_range(&[from().lt_eq(ts(T20))]);
+        let r = time_range(&[from().lt_eq(at(T20))]);
         assert!(r.end().unwrap() > T20);
     }
 
     #[test]
     fn a_conjunction_intersects_bounds() {
-        let r = time_range(&[from().gt_eq(ts(T10)), from().lt(ts(T20))]);
+        let r = time_range(&[from().gt_eq(at(T10)), from().lt(at(T20))]);
         assert_eq!(r, TimeRange::between(T10, T20));
     }
 
     #[test]
     fn a_nested_and_intersects_too() {
-        let r = time_range(&[from().gt_eq(ts(T10)).and(from().lt(ts(T20)))]);
+        let r = time_range(&[from().gt_eq(at(T10)).and(from().lt(at(T20)))]);
         assert_eq!(r, TimeRange::between(T10, T20));
     }
 
     #[test]
     fn the_tightest_bound_wins() {
-        let mid = datetime!(2026-07-15 00:00 UTC);
-        let r = time_range(&[from().gt_eq(ts(T10)), from().gt_eq(ts(mid))]);
+        let mid = ts("2026-07-15T00:00Z");
+        let r = time_range(&[from().gt_eq(at(T10)), from().gt_eq(at(mid))]);
         assert_eq!(r.start(), Some(mid));
     }
 
     #[test]
     fn a_literal_on_the_left_flips_the_operator() {
         // `'2026-07-10' <= from` is the same as `from >= '2026-07-10'`.
-        let r = time_range(&[ts(T10).lt_eq(from())]);
+        let r = time_range(&[at(T10).lt_eq(from())]);
         assert_eq!(r.start(), Some(T10));
         assert_eq!(r.end(), None);
     }
 
     #[test]
     fn between_is_inclusive_on_both_sides() {
-        let r = time_range(&[from().between(ts(T10), ts(T20))]);
+        let r = time_range(&[from().between(at(T10), at(T20))]);
         assert_eq!(r.start(), Some(T10));
         assert!(r.end().unwrap() > T20, "the high value must still match");
     }
 
     #[test]
     fn equality_is_a_single_instant() {
-        let r = time_range(&[from().eq(ts(T10))]);
+        let r = time_range(&[from().eq(at(T10))]);
         assert_eq!(r.start(), Some(T10));
         assert!(r.end().unwrap() > T10);
         assert!(!r.is_empty());
@@ -493,7 +494,7 @@ mod tests {
     #[test]
     fn a_disjunction_yields_no_bound() {
         // One branch could be unbounded, so narrowing would drop rows.
-        let r = time_range(&[from().gt_eq(ts(T10)).or(from().lt(ts(T20)))]);
+        let r = time_range(&[from().gt_eq(at(T10)).or(from().lt(at(T20)))]);
         assert_eq!(r, TimeRange::unbounded());
     }
 
@@ -501,8 +502,8 @@ mod tests {
     fn a_disjunction_does_not_poison_a_sibling_conjunct() {
         // The AND still contributes its own bound.
         let r = time_range(&[
-            from().gt_eq(ts(T10)),
-            from().gt_eq(ts(T20)).or(from().lt(ts(T10))),
+            from().gt_eq(at(T10)),
+            from().gt_eq(at(T20)).or(from().lt(at(T10))),
         ]);
         assert_eq!(r.start(), Some(T10));
     }
@@ -516,7 +517,7 @@ mod tests {
     #[test]
     fn a_bound_on_another_timestamp_column_is_not_used() {
         // `to` does not determine the tier; only `from` does.
-        let r = time_range(&[df_col(col::TO).gt_eq(ts(T10))]);
+        let r = time_range(&[df_col(col::TO).gt_eq(at(T10))]);
         assert_eq!(r, TimeRange::unbounded());
     }
 
@@ -537,7 +538,7 @@ mod tests {
         // the other side is a nanosecond literal. Both keep every stored instant
         // distinct, so the bound they carry is the column's bound.
         for unit in [TimeUnit::Microsecond, TimeUnit::Nanosecond] {
-            let r = time_range(&[cast_from(timestamp(unit)).gt_eq(ts(T10))]);
+            let r = time_range(&[cast_from(timestamp(unit)).gt_eq(at(T10))]);
             assert_eq!(r.start(), Some(T10), "{unit:?}");
         }
     }
@@ -560,7 +561,7 @@ mod tests {
             timestamp(TimeUnit::Millisecond),
         ] {
             assert_eq!(
-                time_range(&[cast_from(ty.clone()).eq(ts(T10))]),
+                time_range(&[cast_from(ty.clone()).eq(at(T10))]),
                 TimeRange::unbounded(),
                 "{ty:?} truncates, so it cannot bound `from`"
             );
@@ -578,19 +579,16 @@ mod tests {
             Box::new(inner),
             timestamp(TimeUnit::Microsecond),
         ));
-        assert_eq!(time_range(&[outer.eq(ts(T10))]), TimeRange::unbounded());
+        assert_eq!(time_range(&[outer.eq(at(T10))]), TimeRange::unbounded());
     }
 
     #[test]
     fn timestamp_literals_in_other_units_are_understood() {
-        let secs = lit(ScalarValue::TimestampSecond(
-            Some(T10.unix_timestamp()),
-            None,
-        ));
+        let secs = lit(ScalarValue::TimestampSecond(Some(T10.as_second()), None));
         assert_eq!(time_range(&[from().gt_eq(secs)]).start(), Some(T10));
 
         let millis = lit(ScalarValue::TimestampMillisecond(
-            Some(T10.unix_timestamp() * 1_000),
+            Some(T10.as_second() * 1_000),
             None,
         ));
         assert_eq!(time_range(&[from().gt_eq(millis)]).start(), Some(T10));
@@ -606,7 +604,7 @@ mod tests {
         // TIMESTAMP(0))` admits rows from the start of that second onwards —
         // below the literal. Reading the literal instead narrows the range and
         // drops them. Widening only.
-        let inner = ts(T10 + time::Duration::microseconds(500_000));
+        let inner = at(T10 + jiff::SignedDuration::from_micros(500_000));
         for ty in [
             timestamp(TimeUnit::Second),
             timestamp(TimeUnit::Millisecond),
@@ -633,7 +631,7 @@ mod tests {
         // the bound.
         for unit in [TimeUnit::Microsecond, TimeUnit::Nanosecond] {
             let literal = Expr::Cast(datafusion::logical_expr::Cast::new(
-                Box::new(ts(T10)),
+                Box::new(at(T10)),
                 timestamp(unit),
             ));
             assert_eq!(time_range(&[from().gt_eq(literal)]).start(), Some(T10));
@@ -648,7 +646,7 @@ mod tests {
 
     #[test]
     fn contradictory_bounds_produce_an_empty_range() {
-        let r = time_range(&[from().gt_eq(ts(T20)), from().lt(ts(T10))]);
+        let r = time_range(&[from().gt_eq(at(T20)), from().lt(at(T10))]);
         assert!(r.is_empty());
     }
 
@@ -658,10 +656,10 @@ mod tests {
         // dependency's silent conversion — but the *narrowing* is what skips
         // files, and that is the optimisation worth having.
         for filter in [
-            from().gt_eq(ts(T10)),
-            from().lt(ts(T20)),
-            from().gt_eq(ts(T10)).and(from().lt(ts(T20))),
-            from().between(ts(T10), ts(T20)),
+            from().gt_eq(at(T10)),
+            from().lt(at(T20)),
+            from().gt_eq(at(T10)).and(from().lt(at(T20))),
+            from().between(at(T10), at(T20)),
         ] {
             assert_ne!(
                 time_range(std::slice::from_ref(&filter)),
@@ -676,7 +674,7 @@ mod tests {
         // Failing to recognise a bound must cost a wider scan, never a lost row.
         for filter in [
             df_col(col::MALO_ID).eq(lit("x")),
-            from().gt_eq(ts(T10)).or(from().lt(ts(T20))),
+            from().gt_eq(at(T10)).or(from().lt(at(T20))),
             from().is_null(),
         ] {
             assert_eq!(
@@ -741,11 +739,11 @@ mod properties {
     /// `Timestamp(Nanosecond)` carrying a value *between* two stored instants. A
     /// model in whole seconds can never generate one, which is exactly how a
     /// lower bound that skipped the next stored row survived this property.
-    fn at(nanos: i64) -> OffsetDateTime {
-        OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos)).expect("in range")
+    fn at(nanos: i64) -> Timestamp {
+        Timestamp::from_nanosecond(i128::from(nanos)).expect("in range")
     }
 
-    fn ts(nanos: i64) -> Expr {
+    fn nanos_lit(nanos: i64) -> Expr {
         lit(ScalarValue::TimestampNanosecond(
             Some(nanos),
             Some("UTC".into()),
@@ -756,9 +754,9 @@ mod properties {
         fn to_expr(&self) -> Expr {
             let from = df_col(col::FROM);
             match self {
-                Self::Cmp(op, t) => binary(from, *op, ts(*t)),
-                Self::Flipped(op, t) => binary(ts(*t), *op, from),
-                Self::Between(lo, hi) => from.between(ts(*lo), ts(*hi)),
+                Self::Cmp(op, t) => binary(from, *op, nanos_lit(*t)),
+                Self::Flipped(op, t) => binary(nanos_lit(*t), *op, from),
+                Self::Between(lo, hi) => from.between(nanos_lit(*lo), nanos_lit(*hi)),
                 Self::Foreign => df_col(col::MALO_ID).eq(lit("12345678905")),
                 Self::And(a, b) => a.to_expr().and(b.to_expr()),
                 Self::Or(a, b) => a.to_expr().or(b.to_expr()),

@@ -36,15 +36,15 @@
 
 use std::path::Path;
 
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::testkit::{MeteringWorkload, Oracle, TestHarness};
 use rust_decimal::Decimal;
 use testcontainers::core::{Mount, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// Printed last by every script, so waiting on it is deterministic.
 const SENTINEL: &str = "__meterstore_done__";
@@ -147,7 +147,7 @@ async fn archived(workload: MeteringWorkload) -> (TestHarness, Oracle) {
     let (from, to) = workload.range();
 
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -160,7 +160,7 @@ async fn archived(workload: MeteringWorkload) -> (TestHarness, Oracle) {
 
     store
         .admin()
-        .archive(to + Duration::days(2), 64)
+        .archive(to + SignedDuration::from_hours(24 * 2), 64)
         .await
         .expect("archive");
 
@@ -412,7 +412,7 @@ print("rows", len(best))
             .expect("a decimal")
     };
 
-    let expected = oracle.sum_kwh(START, START + Duration::days(3));
+    let expected = oracle.sum_kwh(START, START + SignedDuration::from_hours(24 * 3));
     let naive = value("naive ");
     let resolved = value("resolved ");
 

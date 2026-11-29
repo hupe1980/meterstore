@@ -23,11 +23,11 @@
 //! domain's own strings are stored. [`VirtualMeterKind`] has no upstream
 //! home, so it is owned here with its spelling frozen.
 
+use jiff::Timestamp;
 use metering::ids::BdewCode;
 use metering::vee::substitute::{Method, SubstitutionReason};
 use metering::{MaloId, MeloId, MeterInterval, ObisCode, QualityFlag, Resolution};
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
 
 /// How a delivery entered the system.
 ///
@@ -166,14 +166,14 @@ impl VirtualMeterKind {
 /// One event in a delivery's audit trail.
 ///
 /// Fields serialise in declaration order, and `occurred_at` as RFC 3339 —
-/// formatted here rather than by `time`'s own impl, which is
-/// feature-conditional and would leave the on-disk shape of an audit trail to
-/// Cargo feature unification.
+/// formatted here rather than by `jiff`'s own impl, which exists only where
+/// some crate in the graph enables `jiff/serde` and spells the instant as
+/// `jiff` chooses. The on-disk shape of an audit trail is this crate's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvenanceEntry {
     /// When it happened.
     #[serde(with = "rfc3339")]
-    pub occurred_at: OffsetDateTime,
+    pub occurred_at: Timestamp,
     /// What happened.
     pub event_type: ProvenanceEventType,
     /// Who or what did it.
@@ -247,7 +247,7 @@ impl MeasurementSeries {
         obis_code: Option<ObisCode>,
         intervals: Vec<MeterInterval>,
         source: MeasurementSource,
-        ingested_at: OffsetDateTime,
+        ingested_at: Timestamp,
     ) -> Self {
         let actor = source.label().to_owned();
         Self {
@@ -294,7 +294,7 @@ impl MeasurementSeries {
         &mut self,
         event_type: ProvenanceEventType,
         actor: impl Into<String>,
-        occurred_at: OffsetDateTime,
+        occurred_at: Timestamp,
     ) {
         self.provenance.push(ProvenanceEntry {
             occurred_at,
@@ -307,24 +307,25 @@ impl MeasurementSeries {
 
 /// An instant as RFC 3339, in a human-readable format and a binary one alike.
 ///
-/// One spelling for both, unlike `time`'s split: this column is only ever JSON,
-/// and a second representation is a second thing to keep stable.
+/// Stated on the field rather than left to `jiff`'s own `serde` impl, which is
+/// feature-gated: the stored spelling of an audit trail must not depend on what
+/// else in the build graph turned a feature on. This column is only ever JSON,
+/// and a second representation would be a second thing to keep stable.
 mod rfc3339 {
-    use serde::{Deserialize, Deserializer, Serializer, de, ser};
-    use time::OffsetDateTime;
-    use time::format_description::well_known::Rfc3339;
+    use jiff::Timestamp;
+    use serde::{Deserialize, Deserializer, Serializer, de};
 
     pub(super) fn serialize<S: Serializer>(
-        value: &OffsetDateTime,
+        value: &Timestamp,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&value.format(&Rfc3339).map_err(ser::Error::custom)?)
+        serializer.collect_str(value)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<OffsetDateTime, D::Error> {
+    ) -> Result<Timestamp, D::Error> {
         let text = <std::borrow::Cow<'_, str>>::deserialize(deserializer)?;
-        OffsetDateTime::parse(&text, &Rfc3339).map_err(de::Error::custom)
+        text.parse::<Timestamp>().map_err(de::Error::custom)
     }
 }

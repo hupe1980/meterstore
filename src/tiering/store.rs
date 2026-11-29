@@ -5,9 +5,7 @@
 //! archiver can be tested against in-memory fakes without a database.
 
 use async_trait::async_trait;
-use time::OffsetDateTime;
-use time::format_description::FormatItem;
-use time::macros::format_description;
+use jiff::Timestamp;
 
 use futures::stream::BoxStream;
 
@@ -169,11 +167,7 @@ impl ScanSpec {
 ///
 /// A partition starting at or after the aligned current instant can hold a row
 /// with `from >= now`. Zero means the next insert has nowhere to land.
-pub fn partitions_ahead(
-    starts: &[OffsetDateTime],
-    now: OffsetDateTime,
-    step: time::Duration,
-) -> usize {
+pub fn partitions_ahead(starts: &[Timestamp], now: Timestamp, step: jiff::SignedDuration) -> usize {
     // An instant that cannot be aligned is one no partition could ever hold, so
     // the honest count is zero — the same reading as "the frontier is exhausted",
     // which is what `partitions_ahead` is alerted on.
@@ -207,15 +201,15 @@ pub struct WriteHints {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PartitionId {
     table: String,
-    start: OffsetDateTime,
+    start: Timestamp,
 }
 
-const PARTITION_SUFFIX: &[FormatItem<'_>] =
-    format_description!("[year]_[month]_[day]_[hour][minute]");
+/// `strftime` spelling of a partition's start, in UTC: `2026_07_20_0000`.
+const PARTITION_SUFFIX: &str = "%Y_%m_%d_%H%M";
 
 impl PartitionId {
     /// Build the identifier for the partition starting at `start`.
-    pub fn new(table: impl Into<String>, start: OffsetDateTime) -> Self {
+    pub fn new(table: impl Into<String>, start: Timestamp) -> Self {
         Self {
             table: table.into(),
             start,
@@ -233,7 +227,7 @@ impl PartitionId {
     }
 
     /// The partition's inclusive lower bound.
-    pub fn start(&self) -> OffsetDateTime {
+    pub fn start(&self) -> Timestamp {
         self.start
     }
 
@@ -243,7 +237,7 @@ impl PartitionId {
     /// The identifier records only the start, because that is what the relation
     /// name carries; the step comes from the table's configuration and is the
     /// same for every partition of it.
-    pub fn end(&self, step: time::Duration) -> OffsetDateTime {
+    pub fn end(&self, step: jiff::SignedDuration) -> Timestamp {
         self.start + step
     }
 
@@ -262,9 +256,9 @@ impl PartitionId {
                     format!("{relation:?} is not a partition of {table:?}"),
                 )
             })?;
-        let start = time::PrimitiveDateTime::parse(suffix, PARTITION_SUFFIX)
-            .map_err(|e| Error::decode("partition name", format!("{suffix:?}: {e}")))?
-            .assume_utc();
+        let start = jiff::civil::DateTime::strptime(PARTITION_SUFFIX, suffix)
+            .and_then(|at| jiff::tz::Offset::UTC.to_timestamp(at))
+            .map_err(|e| Error::decode("partition name", format!("{suffix:?}: {e}")))?;
         Ok(Self {
             table: table.to_string(),
             start,
@@ -274,12 +268,9 @@ impl PartitionId {
     /// The physical relation name, e.g. `readings_2026_07_20_0000`.
     ///
     /// Includes hour and minute so sub-daily partition steps do not collide.
-    pub fn relation_name(&self) -> Result<String> {
-        let suffix = self
-            .start
-            .format(PARTITION_SUFFIX)
-            .map_err(|e| Error::encode("partition name", e.to_string()))?;
-        Ok(format!("{}_{suffix}", self.table))
+    #[must_use]
+    pub fn relation_name(&self) -> String {
+        format!("{}_{}", self.table, self.start.strftime(PARTITION_SUFFIX))
     }
 }
 
@@ -385,9 +376,9 @@ pub trait HotStore: Send + Sync {
     async fn ensure_partitions(
         &self,
         table: &str,
-        from: OffsetDateTime,
-        until: OffsetDateTime,
-        step: time::Duration,
+        from: Timestamp,
+        until: Timestamp,
+        step: jiff::SignedDuration,
     ) -> Result<Vec<PartitionId>>;
 
     /// Create the table, its primary key, and any deployment columns.
@@ -446,7 +437,7 @@ pub trait HotStore: Send + Sync {
     /// `Some(vec![])`, which means it can and there are none. The archiver keeps
     /// the one-window-per-commit behaviour for the former and would otherwise
     /// read "no partitions anywhere" out of "cannot say".
-    async fn partition_starts(&self, _table: &str) -> Result<Option<Vec<OffsetDateTime>>> {
+    async fn partition_starts(&self, _table: &str) -> Result<Option<Vec<Timestamp>>> {
         Ok(None)
     }
 
@@ -507,7 +498,7 @@ pub trait HotStore: Send + Sync {
     async fn drop_partition(
         &self,
         partition: &PartitionId,
-        reclaimed_below: OffsetDateTime,
+        reclaimed_below: Timestamp,
     ) -> Result<Reclamation>;
 
     /// Hold the reclamation floor at `watermark` until the pin is released or
@@ -539,8 +530,8 @@ pub trait HotStore: Send + Sync {
     async fn pin_reader(
         &self,
         _table: &str,
-        _watermark: OffsetDateTime,
-        _expires_at: OffsetDateTime,
+        _watermark: Timestamp,
+        _expires_at: Timestamp,
     ) -> Result<Option<ReaderPin>> {
         Ok(None)
     }
@@ -559,7 +550,7 @@ pub trait HotStore: Send + Sync {
     ///
     /// A store that cannot remember returns `None` and loses the detection, not
     /// the data.
-    async fn reclaimed_below(&self, _table: &str) -> Result<Option<OffsetDateTime>> {
+    async fn reclaimed_below(&self, _table: &str) -> Result<Option<Timestamp>> {
         Ok(None)
     }
 
@@ -586,17 +577,18 @@ pub trait HotStore: Send + Sync {
     /// row belongs to the cold tier, return [`Error::BoundaryMoved`] before
     /// creating partitions or publishing rows. Otherwise ensure the required
     /// partitions and publish the batch in one transaction. Custom backends
-    /// must implement this contract to accept authoritative hot writes. With an
-    /// expected predecessor, the batch must be its single-row successor. Compare
-    /// the current scoped version at the full key before publishing, in the same
-    /// transaction. An absent or different predecessor is a
-    /// [`PredecessorMismatch`](Error::PredecessorMismatch).
+    /// must implement this contract to accept authoritative hot writes. With
+    /// expected predecessors, `expected[i]` is row `i`'s, and every row must be
+    /// its predecessor's successor. Compare every row's current scoped version
+    /// at the full key before publishing any, in the same transaction. An absent
+    /// or different predecessor is a
+    /// [`PredecessorMismatch`](Error::PredecessorMismatch) and publishes nothing.
     async fn append_single_tier(
         &self,
         config: &crate::ValidatedTableConfig,
         _batch: &RecordBatch,
         _cold: &dyn ColdStore,
-        _expected: Option<&crate::ScopedVersion>,
+        _expected: Option<&[crate::ScopedVersion]>,
     ) -> Result<Vec<crate::session::Displacement>> {
         Err(crate::Error::config(format!(
             "{} requires single-tier appends, which this hot backend does not support",
@@ -669,7 +661,7 @@ pub trait ColdStore: Send + Sync {
     /// that does not keep it. **Absent is not a mismatch**: the archiver
     /// establishes the step on the next commit rather than refusing, because a
     /// check that cannot run must not become a check that fails.
-    async fn archival_step(&self, _table: &str) -> Result<Option<time::Duration>> {
+    async fn archival_step(&self, _table: &str) -> Result<Option<jiff::SignedDuration>> {
         Ok(None)
     }
 
@@ -689,17 +681,17 @@ pub trait ColdStore: Send + Sync {
         batches: BatchStream,
         hints: WriteHints,
         window: ArchivalWindow,
-        step: time::Duration,
-        now: OffsetDateTime,
+        step: jiff::SignedDuration,
+        now: Timestamp,
     ) -> Result<CommitInfo>;
 
     /// Expire snapshots older than `retain_for`, keeping at least `retain_last`.
     async fn expire_snapshots(
         &self,
         table: &str,
-        retain_for: time::Duration,
+        retain_for: jiff::SignedDuration,
         retain_last: usize,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<usize>;
 
     /// Append rows without moving the watermark.
@@ -765,7 +757,7 @@ pub trait ColdStore: Send + Sync {
     async fn version_stats(
         &self,
         _table: &str,
-        _range: (OffsetDateTime, OffsetDateTime),
+        _range: (Timestamp, Timestamp),
     ) -> Result<Vec<crate::planner::FileStats>> {
         Ok(vec![crate::planner::FileStats::unknown()])
     }
@@ -830,7 +822,7 @@ pub struct SnapshotInfo {
     /// Iceberg snapshot id — the exact selector for a reproducible read.
     pub snapshot_id: i64,
     /// When the commit landed.
-    pub committed_at: OffsetDateTime,
+    pub committed_at: Timestamp,
     /// The tiering watermark this snapshot published, if it carries one.
     ///
     /// `None` for a snapshot written by something other than MeterStore — an
@@ -842,7 +834,7 @@ pub struct SnapshotInfo {
     /// Distinct from [`committed_at`](Self::committed_at), which is Iceberg's
     /// own timestamp and therefore a different clock. `None` for a foreign
     /// commit, and for a store that does not record one.
-    pub archived_at: Option<OffsetDateTime>,
+    pub archived_at: Option<Timestamp>,
     /// Rows the commit added, as recorded in its summary.
     pub rows: Option<u64>,
 }
@@ -862,9 +854,9 @@ impl<T: HotStore + ?Sized> HotStore for std::sync::Arc<T> {
     async fn ensure_partitions(
         &self,
         table: &str,
-        from: OffsetDateTime,
-        until: OffsetDateTime,
-        step: time::Duration,
+        from: Timestamp,
+        until: Timestamp,
+        step: jiff::SignedDuration,
     ) -> Result<Vec<PartitionId>> {
         (**self).ensure_partitions(table, from, until, step).await
     }
@@ -895,7 +887,7 @@ impl<T: HotStore + ?Sized> HotStore for std::sync::Arc<T> {
         (**self).partition_exists(partition).await
     }
 
-    async fn partition_starts(&self, table: &str) -> Result<Option<Vec<OffsetDateTime>>> {
+    async fn partition_starts(&self, table: &str) -> Result<Option<Vec<Timestamp>>> {
         (**self).partition_starts(table).await
     }
 
@@ -921,7 +913,7 @@ impl<T: HotStore + ?Sized> HotStore for std::sync::Arc<T> {
         config: &crate::ValidatedTableConfig,
         batch: &RecordBatch,
         cold: &dyn ColdStore,
-        expected: Option<&crate::ScopedVersion>,
+        expected: Option<&[crate::ScopedVersion]>,
     ) -> Result<Vec<crate::session::Displacement>> {
         (**self)
             .append_single_tier(config, batch, cold, expected)
@@ -939,20 +931,20 @@ impl<T: HotStore + ?Sized> HotStore for std::sync::Arc<T> {
     async fn drop_partition(
         &self,
         partition: &PartitionId,
-        reclaimed_below: OffsetDateTime,
+        reclaimed_below: Timestamp,
     ) -> Result<Reclamation> {
         (**self).drop_partition(partition, reclaimed_below).await
     }
 
-    async fn reclaimed_below(&self, table: &str) -> Result<Option<OffsetDateTime>> {
+    async fn reclaimed_below(&self, table: &str) -> Result<Option<Timestamp>> {
         (**self).reclaimed_below(table).await
     }
 
     async fn pin_reader(
         &self,
         table: &str,
-        watermark: OffsetDateTime,
-        expires_at: OffsetDateTime,
+        watermark: Timestamp,
+        expires_at: Timestamp,
     ) -> Result<Option<ReaderPin>> {
         (**self).pin_reader(table, watermark, expires_at).await
     }
@@ -986,7 +978,7 @@ impl<T: ColdStore + ?Sized> ColdStore for std::sync::Arc<T> {
         (**self).watermark(table).await
     }
 
-    async fn archival_step(&self, table: &str) -> Result<Option<time::Duration>> {
+    async fn archival_step(&self, table: &str) -> Result<Option<jiff::SignedDuration>> {
         (**self).archival_step(table).await
     }
 
@@ -996,8 +988,8 @@ impl<T: ColdStore + ?Sized> ColdStore for std::sync::Arc<T> {
         batches: BatchStream,
         hints: WriteHints,
         window: ArchivalWindow,
-        step: time::Duration,
-        now: OffsetDateTime,
+        step: jiff::SignedDuration,
+        now: Timestamp,
     ) -> Result<CommitInfo> {
         (**self)
             .append_and_commit(table, batches, hints, window, step, now)
@@ -1007,9 +999,9 @@ impl<T: ColdStore + ?Sized> ColdStore for std::sync::Arc<T> {
     async fn expire_snapshots(
         &self,
         table: &str,
-        retain_for: time::Duration,
+        retain_for: jiff::SignedDuration,
         retain_last: usize,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<usize> {
         (**self)
             .expire_snapshots(table, retain_for, retain_last, now)
@@ -1019,7 +1011,7 @@ impl<T: ColdStore + ?Sized> ColdStore for std::sync::Arc<T> {
     async fn version_stats(
         &self,
         table: &str,
-        range: (OffsetDateTime, OffsetDateTime),
+        range: (Timestamp, Timestamp),
     ) -> Result<Vec<crate::planner::FileStats>> {
         (**self).version_stats(table, range).await
     }
@@ -1130,7 +1122,7 @@ pub struct MaintenancePolicy {
     /// has to be declared by the deployment that measured it.
     pub declared_file_size: Option<u64>,
     /// `history.expire.max-snapshot-age-ms`.
-    pub snapshot_retention: time::Duration,
+    pub snapshot_retention: jiff::SignedDuration,
     /// `history.expire.min-snapshots-to-keep`.
     pub min_snapshots_to_keep: usize,
 }
@@ -1151,19 +1143,19 @@ impl Default for MaintenancePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use time::macros::datetime;
+    use crate::ts;
 
     #[test]
     fn relation_name_is_derived_from_the_lower_bound() {
-        let p = PartitionId::new("readings", datetime!(2026-07-20 00:00 UTC));
-        assert_eq!(p.relation_name().unwrap(), "readings_2026_07_20_0000");
+        let p = PartitionId::new("readings", ts("2026-07-20T00:00Z"));
+        assert_eq!(p.relation_name(), "readings_2026_07_20_0000");
     }
 
     #[test]
     fn sub_daily_partitions_do_not_collide() {
-        let a = PartitionId::new("readings", datetime!(2026-07-20 00:00 UTC));
-        let b = PartitionId::new("readings", datetime!(2026-07-20 06:00 UTC));
-        assert_ne!(a.relation_name().unwrap(), b.relation_name().unwrap());
+        let a = PartitionId::new("readings", ts("2026-07-20T00:00Z"));
+        let b = PartitionId::new("readings", ts("2026-07-20T06:00Z"));
+        assert_ne!(a.relation_name(), b.relation_name());
     }
 
     #[test]
@@ -1173,8 +1165,8 @@ mod tests {
         // enumeration decides what the archiver detaches and *drops*. The suffix
         // must parse whole, which is what keeps them apart.
         for sibling in ["readings_2026", "readings_gas", "readings_2026_07"] {
-            let partition = PartitionId::new(sibling, datetime!(2026-07-20 00:00 UTC));
-            let name = partition.relation_name().unwrap();
+            let partition = PartitionId::new(sibling, ts("2026-07-20T00:00Z"));
+            let name = partition.relation_name();
             assert!(
                 name.starts_with("readings_"),
                 "{name} is what the LIKE pattern offers"
@@ -1193,20 +1185,16 @@ mod tests {
 
     #[test]
     fn partition_for_window_uses_the_windows_lower_bound() {
-        let w = ArchivalWindow::new(
-            datetime!(2026-07-20 00:00 UTC),
-            datetime!(2026-07-21 00:00 UTC),
-        )
-        .unwrap();
+        let w = ArchivalWindow::new(ts("2026-07-20T00:00Z"), ts("2026-07-21T00:00Z")).unwrap();
         let p = PartitionId::for_window("readings", w);
         assert_eq!(p.start(), w.from());
-        assert_eq!(p.relation_name().unwrap(), "readings_2026_07_20_0000");
+        assert_eq!(p.relation_name(), "readings_2026_07_20_0000");
     }
 
     #[test]
     fn relation_name_round_trips() {
-        let p = PartitionId::new("readings", datetime!(2026-07-20 06:30 UTC));
-        let name = p.relation_name().unwrap();
+        let p = PartitionId::new("readings", ts("2026-07-20T06:30Z"));
+        let name = p.relation_name();
         assert_eq!(
             PartitionId::from_relation_name("readings", &name).unwrap(),
             p
@@ -1223,12 +1211,12 @@ mod tests {
     #[test]
     fn partitions_order_by_start() {
         let mut v = [
-            PartitionId::new("readings", datetime!(2026-07-21 00:00 UTC)),
-            PartitionId::new("readings", datetime!(2026-07-19 00:00 UTC)),
-            PartitionId::new("readings", datetime!(2026-07-20 00:00 UTC)),
+            PartitionId::new("readings", ts("2026-07-21T00:00Z")),
+            PartitionId::new("readings", ts("2026-07-19T00:00Z")),
+            PartitionId::new("readings", ts("2026-07-20T00:00Z")),
         ];
         v.sort();
-        assert_eq!(v[0].start(), datetime!(2026-07-19 00:00 UTC));
-        assert_eq!(v[2].start(), datetime!(2026-07-21 00:00 UTC));
+        assert_eq!(v[0].start(), ts("2026-07-19T00:00Z"));
+        assert_eq!(v[2].start(), ts("2026-07-21T00:00Z"));
     }
 }

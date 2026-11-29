@@ -10,7 +10,7 @@ weight = 1
 |---|---|---|
 | Rust | 1.95 | Minimum supported toolchain |
 | PostgreSQL | **15 or later** | Integration-tested on 15 and 18 |
-| `metering` | **0.27** | The domain layer that supplies MeterStore's public measurement types |
+| `metering` | **0.28** | The domain layer that supplies MeterStore's public measurement types and its date-time stack (`jiff` 1, re-exported as `metering::jiff`) |
 | Apache Iceberg | format v2 | Deliberately not v3 — see [Architecture](@/docs/architecture.md#format-version) |
 
 MeterStore needs no server configuration, no restart and no superuser — which is
@@ -103,7 +103,7 @@ the tiers in code:
 ```rust
 use meterstore::prelude::*;
 use std::sync::Arc;
-use time::Duration;
+use metering::jiff::SignedDuration;
 
 // The store opens its own pool, TLS by default; no `sqlx` type is in the API.
 // One `Database` serves the hot tier and the subject registry.
@@ -125,8 +125,8 @@ let cold_tier = IcebergSqlCatalog {
 let cold = cold_tier.cold();
 
 let table = TableConfig::new("readings_versions")
-    .settlement_lag(Duration::days(7))
-    .archival_step(Duration::DAY)
+    .settlement_lag(SignedDuration::from_hours(7 * 24))
+    .archival_step(SignedDuration::from_hours(24))
     .build()?;
 cold.create_table_for(&table).await?;
 let provider = cold.table_provider(table.name()).await?;

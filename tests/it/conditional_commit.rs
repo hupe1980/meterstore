@@ -19,15 +19,15 @@ use iceberg::{
     Catalog, Namespace, NamespaceIdent, Result as IcebergResult, TableCommit, TableCreation,
     TableIdent,
 };
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::cold::IcebergCold;
 use meterstore::config::TableConfig;
 use meterstore::testkit::TestHarness;
 use meterstore::tiering::store::{ColdStore, WriteHints, stream_of};
 use meterstore::watermark::ArchivalWindow;
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-01 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1782864000, 0); // 2026-07-01T00:00Z
 
 type Hook = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
 
@@ -168,7 +168,7 @@ async fn setup(
     ColdStore::create_tables(plain.as_ref(), &config)
         .await
         .expect("cold table");
-    advance(&plain, table, START - Duration::DAY, START)
+    advance(&plain, table, START - SignedDuration::from_hours(24), START)
         .await
         .expect("seed the boundary");
     (harness, plain, guarded, interleave)
@@ -177,15 +177,15 @@ async fn setup(
 async fn advance(
     cold: &IcebergCold,
     table: &str,
-    from: OffsetDateTime,
-    to: OffsetDateTime,
+    from: Timestamp,
+    to: Timestamp,
 ) -> meterstore::Result<()> {
     cold.append_and_commit(
         table,
         stream_of(Vec::new()),
         WriteHints::default(),
         ArchivalWindow::new(from, to)?,
-        Duration::DAY,
+        SignedDuration::from_hours(24),
         to,
     )
     .await
@@ -198,9 +198,14 @@ fn archive_next_day(plain: &Arc<IcebergCold>, table: &str) -> Hook {
     let table = table.to_string();
     Box::new(move || {
         Box::pin(async move {
-            advance(&plain, &table, START, START + Duration::DAY)
-                .await
-                .expect("the competing archival commit lands");
+            advance(
+                &plain,
+                &table,
+                START,
+                START + SignedDuration::from_hours(24),
+            )
+            .await
+            .expect("the competing archival commit lands");
         })
     })
 }
@@ -220,7 +225,7 @@ async fn a_correction_racing_archival_cannot_restate_an_older_boundary() {
 
     assert_eq!(
         plain.watermark(table).await.expect("watermark").get(),
-        START + Duration::DAY,
+        START + SignedDuration::from_hours(24),
         "a correction derived from the boundary at START landed over the archival \
          advance and restated the older boundary — the commit was not conditional"
     );
@@ -234,7 +239,13 @@ async fn a_second_archival_commit_of_one_window_is_refused_not_landed_twice() {
     // Two archivers for one window — what a lost lease allows. The competing one
     // lands while the guarded one's commit reloads the table.
     interleave.arm(2, archive_next_day(&plain, table));
-    let second = advance(&guarded, table, START, START + Duration::DAY).await;
+    let second = advance(
+        &guarded,
+        table,
+        START,
+        START + SignedDuration::from_hours(24),
+    )
+    .await;
 
     // Refused as a routine contended outcome, not as a fault an operator is
     // paged for: a lost lease is a deployment fact.
@@ -242,9 +253,9 @@ async fn a_second_archival_commit_of_one_window_is_refused_not_landed_twice() {
         matches!(second, Err(meterstore::Error::AlreadyArchived { .. })),
         "the second commit of [START, START+1d) must be refused, got {second:?}"
     );
-    let window = ArchivalWindow::new(START, START + Duration::DAY)
-        .and_then(|w| w.to_property())
-        .expect("window");
+    let window = ArchivalWindow::new(START, START + SignedDuration::from_hours(24))
+        .expect("window")
+        .to_property();
     let loaded = plain.load(table).await.expect("load");
     let commits_of_window = loaded
         .metadata()
@@ -261,7 +272,7 @@ async fn a_second_archival_commit_of_one_window_is_refused_not_landed_twice() {
 
 /// One generated day of readings, encoded as the cold tier stores them.
 fn some_rows(seed: u64) -> Vec<meterstore::arrow::array::RecordBatch> {
-    let series = meterstore::testkit::MeteringWorkload::new(START - Duration::DAY)
+    let series = meterstore::testkit::MeteringWorkload::new(START - SignedDuration::from_hours(24))
         .seed(seed)
         .malo_ids(1)
         .days(1)
@@ -338,7 +349,7 @@ async fn a_restamp_racing_archival_cannot_restate_an_older_boundary() {
 
     assert_eq!(
         plain.watermark(table).await.expect("watermark").get(),
-        START + Duration::DAY,
+        START + SignedDuration::from_hours(24),
         "the re-stamp republished the boundary it read over the archival advance"
     );
 }
@@ -353,12 +364,17 @@ async fn expiry_racing_archival_cannot_restate_an_older_boundary() {
     // three loads as a bare re-stamp.
     interleave.arm(3, archive_next_day(&plain, table));
     let _ = guarded
-        .expire_snapshots(table, Duration::ZERO, 1, START + Duration::days(400))
+        .expire_snapshots(
+            table,
+            SignedDuration::ZERO,
+            1,
+            START + SignedDuration::from_hours(24 * 400),
+        )
         .await;
 
     assert_eq!(
         plain.watermark(table).await.expect("watermark").get(),
-        START + Duration::DAY,
+        START + SignedDuration::from_hours(24),
         "expiry's re-stamp republished the boundary it read over the archival advance"
     );
 }

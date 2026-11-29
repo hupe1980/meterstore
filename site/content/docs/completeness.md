@@ -102,7 +102,7 @@ window:
 // Anything that reported in the month before this one is expected in it.
 let report = store
     .completeness(from, to)
-    .seen_since(from - Duration::days(30))
+    .seen_since(from - SignedDuration::from_hours(30 * 24))
     .await?;
 
 for gone in report.iter().filter(|r| r.is_silent()) {

@@ -7,7 +7,6 @@
 
 use clap::ValueEnum;
 use serde_json::{Value, json};
-use time::format_description::well_known::Rfc3339;
 
 use crate::erasure::ErasureRecord;
 use crate::error::{Error, Result};
@@ -45,8 +44,8 @@ fn emit(format: Format, json: &Value, table: impl FnOnce()) -> Result<()> {
 }
 
 /// An instant, in the one spelling both formats use.
-fn instant(at: time::OffsetDateTime) -> String {
-    at.format(&Rfc3339).unwrap_or_else(|_| at.to_string())
+fn instant(at: jiff::Timestamp) -> String {
+    at.to_string()
 }
 
 /// `system.tables`, for one invocation.
@@ -126,7 +125,7 @@ pub struct ArchiveLine {
     /// Whether a statement declined to wait for a lock.
     pub deferred: bool,
     /// Where the boundary stands afterwards.
-    pub watermark: time::OffsetDateTime,
+    pub watermark: jiff::Timestamp,
 }
 
 impl ArchiveLine {
@@ -141,7 +140,7 @@ impl ArchiveLine {
             deferred: outcomes.iter().any(|o| o.deferred),
             watermark: outcomes
                 .last()
-                .map_or(time::OffsetDateTime::UNIX_EPOCH, |o| o.watermark.get()),
+                .map_or(jiff::Timestamp::UNIX_EPOCH, |o| o.watermark.get()),
         }
     }
 }
@@ -249,8 +248,8 @@ pub fn reassert_watermark(lines: &[ReassertLine], format: Format) -> Result<()> 
 /// `missing = 4` means nothing without the period it was counted over.
 pub fn completeness(
     rows: &[(String, Completeness)],
-    from: time::OffsetDateTime,
-    to: time::OffsetDateTime,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
     format: Format,
 ) -> Result<()> {
     let document = json!({
@@ -656,6 +655,7 @@ fn fmt_lag(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ts;
 
     #[test]
     fn a_lag_is_reported_in_a_unit_a_person_can_read() {
@@ -673,8 +673,7 @@ mod tests {
     fn provenance_says_whether_an_answer_reproduces() {
         // The whole point of carrying the boundary. A number that touched the
         // hot tier is only true now; one from the cold tier alone is a fact.
-        let watermark =
-            crate::watermark::TieringWatermark::new(time::macros::datetime!(2026-07-20 00:00 UTC));
+        let watermark = crate::watermark::TieringWatermark::new(ts("2026-07-20T00:00Z"));
         let marks = vec![("readings_versions".to_string(), watermark)];
 
         let spanning = provenance(&marks, &[Tier::Cold, Tier::Hot], true);
@@ -751,8 +750,8 @@ mod tests {
         use crate::watermark::{ArchivalWindow, TieringWatermark};
 
         let window = |day: i64| {
-            let from = time::macros::datetime!(2026-07-20 00:00 UTC) + time::Duration::days(day);
-            ArchivalWindow::new(from, from + time::Duration::DAY).unwrap()
+            let from = ts("2026-07-20T00:00Z") + jiff::SignedDuration::from_hours(24 * day);
+            ArchivalWindow::new(from, from + jiff::SignedDuration::from_hours(24)).unwrap()
         };
         let outcome = |day: i64, rows: u64| ArchivalOutcome {
             window: Some(window(day)),
@@ -768,10 +767,7 @@ mod tests {
         let line = ArchiveLine::of("readings_versions", &[outcome(0, 96), outcome(1, 100)]);
         assert_eq!(line.windows, 2);
         assert_eq!(line.rows, 196);
-        assert_eq!(
-            line.watermark,
-            time::macros::datetime!(2026-07-22 00:00 UTC)
-        );
+        assert_eq!(line.watermark, ts("2026-07-22T00:00Z"));
 
         // A run that did nothing has to say *why*, or it reads as "up to date".
         let idle = ArchivalOutcome {

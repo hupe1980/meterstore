@@ -22,15 +22,17 @@
 
 #![cfg(feature = "testkit")]
 
+use crate::ts;
+use jiff::SignedDuration;
+use jiff::Timestamp;
+use jiff::civil::date;
 use metering::{DayBoundary, Resolution, Sparte};
 use meterstore::testkit::{MeteringWorkload, Oracle, TestHarness};
-use time::macros::{date, datetime};
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// The Berlin calendar day, as `metering` cuts it.
-fn civil(day: time::Date) -> metering::Period {
+fn civil(day: jiff::civil::Date) -> metering::Period {
     DayBoundary::Strom
         .day(day)
         .expect("inside the calendar's years")
@@ -42,7 +44,7 @@ async fn split_store(workload: &MeteringWorkload) -> (TestHarness, meterstore::M
 
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -55,7 +57,7 @@ async fn split_store(workload: &MeteringWorkload) -> (TestHarness, meterstore::M
 
     store
         .admin()
-        .archive(from + Duration::days(2), 1)
+        .archive(from + SignedDuration::from_hours(24 * 2), 1)
         .await
         .expect("archive");
 
@@ -76,17 +78,17 @@ fn the_domain_counts_sub_quarter_hour_intervals_per_calendar_day() {
     );
 
     assert_eq!(
-        civil(date!(2026 - 07 - 20)).count(minute),
+        civil(date(2026, 7, 20)).count(minute),
         Some(1440),
         "an ordinary day"
     );
     assert_eq!(
-        civil(date!(2026 - 03 - 29)).count(minute),
+        civil(date(2026, 3, 29)).count(minute),
         Some(1380),
         "the 23-hour spring day"
     );
     assert_eq!(
-        civil(date!(2026 - 10 - 25)).count(minute),
+        civil(date(2026, 10, 25)).count(minute),
         Some(1500),
         "the 25-hour autumn day — the direction a flat 1440 gets dangerously wrong"
     );
@@ -115,17 +117,17 @@ fn a_resolution_that_does_not_divide_a_day_is_refused_by_the_generator() {
     // these tests fail for a reason that has nothing to do with resolution.
     assert!(
         MeteringWorkload::new(START)
-            .resolution(Duration::minutes(7))
+            .resolution(SignedDuration::from_mins(7))
             .is_err()
     );
     assert!(
         MeteringWorkload::new(START)
-            .resolution(Duration::ZERO)
+            .resolution(SignedDuration::ZERO)
             .is_err()
     );
     assert!(
         MeteringWorkload::new(START)
-            .resolution(Duration::minutes(1))
+            .resolution(SignedDuration::from_mins(1))
             .is_ok()
     );
 }
@@ -137,7 +139,7 @@ async fn one_minute_data_survives_both_tiers_intact() {
     // same merge resolution.
     let workload = MeteringWorkload::new(START)
         .seed(0x60_5EC)
-        .resolution(Duration::minutes(1))
+        .resolution(SignedDuration::from_mins(1))
         .expect("a minute divides a day")
         .malo_ids(2)
         .days(2);
@@ -170,9 +172,9 @@ async fn completeness_measures_a_one_minute_series_against_the_right_day_length(
     // The assertion this whole file exists for. A store that assumed 96 — or
     // that derived the expectation from a flat 86 400 — would call the autumn
     // day complete while 60 intervals were missing.
-    let workload = MeteringWorkload::new(datetime!(2026-10-25 00:00 UTC))
+    let workload = MeteringWorkload::new(ts("2026-10-25T00:00Z"))
         .seed(0xD57)
-        .resolution(Duration::minutes(1))
+        .resolution(SignedDuration::from_mins(1))
         .expect("a minute divides a day")
         .malo_ids(1)
         .days(1);
@@ -180,7 +182,10 @@ async fn completeness_measures_a_one_minute_series_against_the_right_day_length(
     let (from, to) = workload.range();
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(from - Duration::days(1), to + Duration::days(1))
+        .ensure_partitions(
+            from - SignedDuration::from_hours(24),
+            to + SignedDuration::from_hours(24),
+        )
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -193,8 +198,8 @@ async fn completeness_measures_a_one_minute_series_against_the_right_day_length(
     // The local day 2026-10-25 runs 22:00Z on the 24th to 23:00Z on the 25th —
     // 25 hours, 1500 minutes. Asked over exactly that span, a complete series
     // reports 1500 expected and no gap.
-    let (local_start, local_end) = civil(date!(2026 - 10 - 25)).range();
-    assert_eq!(local_end - local_start, Duration::hours(25));
+    let (local_start, local_end) = civil(date(2026, 10, 25)).range();
+    assert_eq!(local_end - local_start, SignedDuration::from_hours(25));
 
     let rows = store
         .completeness(local_start, local_end)
@@ -220,7 +225,7 @@ async fn a_gap_in_one_minute_data_is_reported_rather_than_absorbed() {
     // pass the test above and still be useless.
     let workload = MeteringWorkload::new(START)
         .seed(0x6A9)
-        .resolution(Duration::minutes(1))
+        .resolution(SignedDuration::from_mins(1))
         .expect("a minute divides a day")
         .malo_ids(1)
         .days(1)
@@ -229,7 +234,10 @@ async fn a_gap_in_one_minute_data_is_reported_rather_than_absorbed() {
     let (from, to) = workload.range();
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(from - Duration::days(1), to + Duration::days(1))
+        .ensure_partitions(
+            from - SignedDuration::from_hours(24),
+            to + SignedDuration::from_hours(24),
+        )
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -239,7 +247,7 @@ async fn a_gap_in_one_minute_data_is_reported_rather_than_absorbed() {
         .await
         .expect("ingest");
 
-    let (local_start, local_end) = civil(date!(2026 - 07 - 20)).range();
+    let (local_start, local_end) = civil(date(2026, 7, 20)).range();
     let rows = store
         .completeness(local_start, local_end)
         .await
@@ -262,7 +270,7 @@ async fn a_sub_quarter_hour_water_series_works_like_any_other() {
     let workload = MeteringWorkload::new(START)
         .seed(0xC0_1D)
         .sparte(Sparte::Wasser)
-        .resolution(Duration::minutes(5))
+        .resolution(SignedDuration::from_mins(5))
         .expect("five minutes divides a day")
         .malo_ids(2)
         .days(2);

@@ -18,13 +18,14 @@
 
 #![cfg(feature = "testkit")]
 
+use crate::ts;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::config::TableConfig;
 use meterstore::testkit::{MeteringWorkload, TestHarness};
 use meterstore::{MeterCatalog, ValidatedTableConfig};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// The non-authoritative second stream, named so nothing mistakes it for
 /// billing data.
@@ -32,7 +33,7 @@ const SECOND: &str = "esa_typ2_versions";
 
 fn config(name: &str) -> ValidatedTableConfig {
     TableConfig::new(name)
-        .settlement_lag(Duration::days(1))
+        .settlement_lag(SignedDuration::from_hours(24))
         .build()
         .expect("config")
 }
@@ -67,15 +68,15 @@ async fn two_tables() -> (TestHarness, MeterCatalog) {
             .ensure_partitions(
                 store.config().name(),
                 START,
-                START + Duration::days(3),
-                Duration::DAY,
+                START + SignedDuration::from_hours(24 * 3),
+                SignedDuration::from_hours(24),
             )
             .await
             .expect("partitions");
         // Without a seeded boundary a table starts at the epoch, and its first
         // archival walks fifty years of empty windows before reaching any data.
         harness
-            .seed_watermark_for(store.config().name(), START, Duration::DAY)
+            .seed_watermark_for(store.config().name(), START, SignedDuration::from_hours(24))
             .await
             .expect("watermark");
     }
@@ -235,7 +236,7 @@ async fn a_result_carries_every_table_boundary_not_one() {
         .table(TestHarness::TABLE)
         .expect("primary")
         .admin()
-        .archive(START + Duration::days(2), 1)
+        .archive(START + SignedDuration::from_hours(24 * 2), 1)
         .await
         .expect("archive");
 
@@ -278,7 +279,7 @@ async fn a_result_is_attributed_only_to_the_tables_it_read() {
         .table(TestHarness::TABLE)
         .expect("primary")
         .admin()
-        .archive(START + Duration::days(2), 1)
+        .archive(START + SignedDuration::from_hours(24 * 2), 1)
         .await
         .expect("archive");
 
@@ -354,11 +355,11 @@ async fn system_tables_show_every_table() {
     // and a table that has never archived legitimately has none — asserting
     // against an empty relation would prove nothing about attribution.
     catalog
-        .archive_all(START + Duration::days(2), 4)
+        .archive_all(START + SignedDuration::from_hours(24 * 2), 4)
         .await
         .expect("archive");
     catalog
-        .refresh_system_tables(START + Duration::days(3))
+        .refresh_system_tables(START + SignedDuration::from_hours(24 * 3))
         .await
         .expect("refresh");
 
@@ -406,7 +407,7 @@ async fn each_table_keeps_its_own_watermark_and_archiver() {
         .table(TestHarness::TABLE)
         .expect("primary")
         .admin()
-        .archive(START + Duration::days(2), 1)
+        .archive(START + SignedDuration::from_hours(24 * 2), 1)
         .await
         .expect("archive");
 
@@ -432,7 +433,7 @@ async fn archiving_the_whole_catalog_reports_per_table() {
     let (_h, catalog) = two_tables().await;
 
     let outcomes = catalog
-        .archive_all(START + Duration::days(2), 4)
+        .archive_all(START + SignedDuration::from_hours(24 * 2), 4)
         .await
         .expect("archive all");
 
@@ -690,7 +691,7 @@ async fn one_maintenance_loop_covers_every_table_and_names_them_apart() {
 
     // One cycle, both tables archived, each reported by name.
     let outcome = maintenance
-        .run_once(START + Duration::days(2))
+        .run_once(START + SignedDuration::from_hours(24 * 2))
         .await
         .expect("cycle");
 
@@ -718,7 +719,7 @@ async fn one_maintenance_loop_covers_every_table_and_names_them_apart() {
 fn tenanted(name: &str) -> ValidatedTableConfig {
     use datafusion::arrow::datatypes::{DataType, Field};
     TableConfig::new(name)
-        .settlement_lag(Duration::days(1))
+        .settlement_lag(SignedDuration::from_hours(24))
         .identity_column(Field::new("tenant", DataType::Utf8, false))
         .build()
         .expect("config")
@@ -732,7 +733,7 @@ fn tenant_reading(tenant: &str, kwh: i64, version: u128) -> meterstore::encode::
 
     let interval = MeterInterval::new(
         START,
-        START + Duration::minutes(15),
+        START + SignedDuration::from_mins(15),
         rust_decimal::Decimal::new(kwh, 0),
         metering::QualityFlag::Measured,
     )
@@ -746,7 +747,7 @@ fn tenant_reading(tenant: &str, kwh: i64, version: u128) -> meterstore::encode::
             operator_id: "test".to_string(),
             reason: "fixture".to_string(),
         },
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     );
     meterstore::encode::StoredSeries::new(
         series,
@@ -754,7 +755,7 @@ fn tenant_reading(tenant: &str, kwh: i64, version: u128) -> meterstore::encode::
             meterstore::VersionScope::for_interval("9900000000003", START, Sparte::Strom).unwrap(),
             meterstore::Version::new(version).unwrap(),
         ),
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     )
     .with_extra("tenant", ScalarValue::Utf8(Some(tenant.to_string())))
 }
@@ -790,13 +791,13 @@ async fn two_tenanted_tables() -> (TestHarness, MeterCatalog) {
             .ensure_partitions(
                 store.config().name(),
                 START,
-                START + Duration::days(2),
-                Duration::DAY,
+                START + SignedDuration::from_hours(24 * 2),
+                SignedDuration::from_hours(24),
             )
             .await
             .expect("partitions");
         harness
-            .seed_watermark_for(store.config().name(), START, Duration::DAY)
+            .seed_watermark_for(store.config().name(), START, SignedDuration::from_hours(24))
             .await
             .expect("watermark");
         // Different values per tenant, so a scope that leaked would change the
@@ -946,7 +947,7 @@ async fn a_derived_catalog_keeps_the_scope_it_was_given() {
     }
 
     let known = confined
-        .as_known_at(datetime!(2026-07-28 00:00 UTC))
+        .as_known_at(ts("2026-07-28T00:00Z"))
         .await
         .expect("as_known_at");
     for store in known.tables() {
@@ -989,11 +990,11 @@ async fn a_failing_table_reaches_the_caller_as_the_error_it_raised() {
 
     let direct = store
         .admin()
-        .archive(START + Duration::days(30), 4)
+        .archive(START + SignedDuration::from_hours(24 * 30), 4)
         .await
         .expect_err("the hot table is gone");
     let through_catalog = catalog
-        .archive_all(START + Duration::days(30), 4)
+        .archive_all(START + SignedDuration::from_hours(24 * 30), 4)
         .await
         .expect_err("so the catalog cannot archive it either");
 
@@ -1089,7 +1090,7 @@ async fn a_derived_catalog_binds_completeness_to_every_table_too() {
     use meterstore::arrow::array::AsArray;
     let (_h, catalog) = two_tables().await;
     let derived = catalog
-        .as_known_at(START + Duration::days(30))
+        .as_known_at(START + SignedDuration::from_hours(24 * 30))
         .await
         .expect("derived");
 

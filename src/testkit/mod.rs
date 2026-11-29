@@ -31,11 +31,12 @@
 use std::collections::BTreeMap;
 
 use crate::delivery::{MeasurementSeries, MeasurementSource};
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use metering::Resolution;
 use metering::ids::{MaloId, MeloId};
 use metering::series::interval::{MeterInterval, QualityFlag, Sparte, Unit};
 use rust_decimal::Decimal;
-use time::{Duration, OffsetDateTime};
 
 use crate::encode::{StoredReadings, StoredSeries};
 use crate::error::{Error, Result};
@@ -93,8 +94,8 @@ pub struct MeteringWorkload {
     seed: u64,
     malo_ids: usize,
     days: i64,
-    start: OffsetDateTime,
-    resolution: Duration,
+    start: Timestamp,
+    resolution: SignedDuration,
     correction_rate: f64,
     gap_rate: f64,
     operator: metering::ids::BdewCode,
@@ -107,13 +108,13 @@ pub struct MeteringWorkload {
 
 impl MeteringWorkload {
     /// A workload starting at `start`, with the oracle's own defaults.
-    pub fn new(start: OffsetDateTime) -> Self {
+    pub fn new(start: Timestamp) -> Self {
         Self {
             seed: 0x5EED,
             malo_ids: 10,
             days: 3,
             start,
-            resolution: Duration::minutes(15),
+            resolution: SignedDuration::from_mins(15),
             correction_rate: 0.0,
             gap_rate: 0.0,
             operator: "9900000000003".parse().expect("a valid Marktpartner-ID"),
@@ -187,9 +188,9 @@ impl MeteringWorkload {
     /// Rejected if it does not divide a day evenly: a workload that generated a
     /// ragged final interval would fail for a reason that has nothing to do with
     /// what it was written to test.
-    pub fn resolution(mut self, resolution: Duration) -> Result<Self> {
-        let seconds = resolution.whole_seconds();
-        if seconds <= 0 || Duration::DAY.whole_seconds() % seconds != 0 {
+    pub fn resolution(mut self, resolution: SignedDuration) -> Result<Self> {
+        let seconds = resolution.as_secs();
+        if seconds <= 0 || SignedDuration::from_hours(24).as_secs() % seconds != 0 {
             return Err(Error::config(format!(
                 "workload resolution {resolution} must be a positive divisor of 24 h"
             )));
@@ -252,7 +253,7 @@ impl MeteringWorkload {
     /// The 92-interval day. A workload that never spans one leaves the most
     /// error-prone fixture in the domain untested.
     pub fn spanning_spring_forward(mut self) -> Self {
-        self.start = time::macros::datetime!(2026-03-28 00:00 UTC);
+        self.start = jiff::Timestamp::constant(1_774_656_000, 0); // 2026-03-28T00:00Z
         self.days = self.days.max(3);
         self
     }
@@ -262,14 +263,17 @@ impl MeteringWorkload {
     /// The 100-interval day, and the dangerous direction: a check that assumed
     /// 96 would call a four-interval shortfall complete.
     pub fn spanning_autumn_back(mut self) -> Self {
-        self.start = time::macros::datetime!(2026-10-24 00:00 UTC);
+        self.start = jiff::Timestamp::constant(1_792_800_000, 0); // 2026-10-24T00:00Z
         self.days = self.days.max(3);
         self
     }
 
     /// The interval range the workload covers.
-    pub fn range(&self) -> (OffsetDateTime, OffsetDateTime) {
-        (self.start, self.start + Duration::days(self.days))
+    pub fn range(&self) -> (Timestamp, Timestamp) {
+        (
+            self.start,
+            self.start + SignedDuration::from_hours(24 * self.days),
+        )
     }
 
     /// Generate the series, in delivery order.
@@ -280,11 +284,11 @@ impl MeteringWorkload {
     pub fn generate(&self) -> Result<Vec<StoredSeries>> {
         let mut rng = Rng::new(self.seed);
         let mut out = Vec::new();
-        let mut corrections: Vec<(usize, Option<usize>, OffsetDateTime, Decimal)> = Vec::new();
+        let mut corrections: Vec<(usize, Option<usize>, Timestamp, Decimal)> = Vec::new();
 
         for day in 0..self.days {
-            let day_start = self.start + Duration::days(day);
-            let steps = Duration::DAY.whole_seconds() / self.resolution.whole_seconds();
+            let day_start = self.start + SignedDuration::from_hours(24 * day);
+            let steps = SignedDuration::from_hours(24).as_secs() / self.resolution.as_secs();
 
             for malo in 0..self.malo_ids {
                 for meter in self.meters() {
@@ -356,14 +360,14 @@ impl MeteringWorkload {
 
         let mut rng = Rng::new(self.seed);
         let mut out = Vec::new();
-        let mut corrections: Vec<(usize, usize, OffsetDateTime, Decimal)> = Vec::new();
+        let mut corrections: Vec<(usize, usize, Timestamp, Decimal)> = Vec::new();
         // One running register per (measuring point, meter), so a reading only
         // ever ascends — across days as well as within one.
         let mut registers: BTreeMap<(usize, usize), Decimal> = BTreeMap::new();
 
         for day in 0..self.days {
-            let day_start = self.start + Duration::days(day);
-            let steps = Duration::DAY.whole_seconds() / self.resolution.whole_seconds();
+            let day_start = self.start + SignedDuration::from_hours(24 * day);
+            let steps = SignedDuration::from_hours(24).as_secs() / self.resolution.as_secs();
 
             for malo in 0..self.malo_ids {
                 for meter in 0..self.messlokationen.max(1) {
@@ -428,7 +432,7 @@ impl MeteringWorkload {
         }
     }
 
-    fn interval(&self, from: OffsetDateTime, kwh: Decimal) -> MeterInterval {
+    fn interval(&self, from: Timestamp, kwh: Decimal) -> MeterInterval {
         // The constructor rather than a struct literal, so a field added
         // upstream does not silently acquire a default here.
         let interval = MeterInterval::new(from, from + self.resolution, kwh, QualityFlag::Measured)
@@ -445,7 +449,7 @@ impl MeteringWorkload {
         meter: Option<usize>,
         intervals: Vec<MeterInterval>,
         version: u128,
-        scope_anchor: OffsetDateTime,
+        scope_anchor: Timestamp,
     ) -> Result<StoredSeries> {
         let malo_id = malo_id(self.malo_offset + malo);
         let recorded_at = intervals.last().map(|i| i.to()).unwrap_or(scope_anchor);
@@ -487,7 +491,7 @@ impl MeteringWorkload {
         meter: usize,
         readings: Vec<metering::series::reading::MeterReading>,
         version: u128,
-        scope_anchor: OffsetDateTime,
+        scope_anchor: Timestamp,
     ) -> Result<StoredReadings> {
         let malo_id = malo_id(self.malo_offset + malo);
         let recorded_at = readings
@@ -521,7 +525,7 @@ impl MeteringWorkload {
 
     /// The workload's interval length as the domain spells it.
     fn declared_resolution(&self) -> Resolution {
-        let seconds = u32::try_from(self.resolution.whole_seconds())
+        let seconds = u32::try_from(self.resolution.as_secs())
             .expect("the builder rejects non-positive resolutions");
         Resolution::from_seconds(seconds).expect("the builder rejects a zero-length resolution")
     }
@@ -538,8 +542,8 @@ impl MeteringWorkload {
 fn group_by_scope(
     intervals: Vec<MeterInterval>,
     sparte: Sparte,
-) -> Vec<(time::Date, Vec<MeterInterval>)> {
-    let mut out: Vec<(time::Date, Vec<MeterInterval>)> = Vec::new();
+) -> Vec<(jiff::civil::Date, Vec<MeterInterval>)> {
+    let mut out: Vec<(jiff::civil::Date, Vec<MeterInterval>)> = Vec::new();
     for interval in intervals {
         let month = crate::planner::balancing_month(interval.from(), sparte)
             .expect("a generated instant is inside the calendar's years");
@@ -556,8 +560,14 @@ fn group_by_scope(
 fn group_readings_by_scope(
     readings: Vec<metering::series::reading::MeterReading>,
     sparte: Sparte,
-) -> Vec<(time::Date, Vec<metering::series::reading::MeterReading>)> {
-    let mut out: Vec<(time::Date, Vec<metering::series::reading::MeterReading>)> = Vec::new();
+) -> Vec<(
+    jiff::civil::Date,
+    Vec<metering::series::reading::MeterReading>,
+)> {
+    let mut out: Vec<(
+        jiff::civil::Date,
+        Vec<metering::series::reading::MeterReading>,
+    )> = Vec::new();
     for reading in readings {
         let month = crate::planner::balancing_month(reading.at, sparte)
             .expect("a generated instant is inside the calendar's years");
@@ -607,7 +617,7 @@ fn melo_id(malo: usize, meter: usize) -> MeloId {
 
 /// What identifies one reading in the reference: the core key, plus whatever the
 /// deployment declared as identity.
-type OracleKey = (String, String, OffsetDateTime, Vec<String>);
+type OracleKey = (String, String, Timestamp, Vec<String>);
 
 /// The reference implementation the store is checked against.
 ///
@@ -821,7 +831,7 @@ impl Oracle {
     }
 
     /// Rows the reference expects in `[from, to)`.
-    pub fn row_count(&self, from: OffsetDateTime, to: OffsetDateTime) -> u64 {
+    pub fn row_count(&self, from: Timestamp, to: Timestamp) -> u64 {
         self.rows
             .keys()
             .filter(|(_, _, start, _)| *start >= from && *start < to)
@@ -829,7 +839,7 @@ impl Oracle {
     }
 
     /// The sum of the values in force over `[from, to)`.
-    pub fn sum_kwh(&self, from: OffsetDateTime, to: OffsetDateTime) -> Decimal {
+    pub fn sum_kwh(&self, from: Timestamp, to: Timestamp) -> Decimal {
         self.rows
             .iter()
             .filter(|((_, _, start, _), _)| *start >= from && *start < to)
@@ -838,7 +848,7 @@ impl Oracle {
     }
 
     /// The sum of the values in force for one measuring point.
-    pub fn sum_kwh_for(&self, malo_id: &str, from: OffsetDateTime, to: OffsetDateTime) -> Decimal {
+    pub fn sum_kwh_for(&self, malo_id: &str, from: Timestamp, to: Timestamp) -> Decimal {
         self.rows
             .iter()
             .filter(|((malo, _, start, _), _)| malo == malo_id && *start >= from && *start < to)
@@ -872,9 +882,9 @@ impl Oracle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use time::macros::datetime;
+    use crate::ts;
 
-    const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+    const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
     #[test]
     fn an_oracle_over_a_tenant_table_keeps_the_tenants_apart() {
@@ -968,7 +978,7 @@ mod tests {
             .generate_readings()
             .expect("workload");
 
-        let mut latest: BTreeMap<(String, String), (OffsetDateTime, Decimal)> = BTreeMap::new();
+        let mut latest: BTreeMap<(String, String), (Timestamp, Decimal)> = BTreeMap::new();
         for delivery in &deliveries {
             // Corrections restate a value upwards at a higher version, so they
             // are not part of the monotonic first-delivery sequence.
@@ -1068,11 +1078,11 @@ mod tests {
 
         let mut oracle = Oracle::new();
         oracle.record(&first).expect("first");
-        let before = oracle.sum_kwh(START, START + Duration::days(1));
+        let before = oracle.sum_kwh(START, START + SignedDuration::from_hours(24));
         oracle.record(&restated).expect("restated");
 
         assert_eq!(
-            oracle.sum_kwh(START, START + Duration::days(1)),
+            oracle.sum_kwh(START, START + SignedDuration::from_hours(24)),
             before,
             "an equal version must not overwrite"
         );
@@ -1157,7 +1167,7 @@ mod tests {
 
         let mut oracle = Oracle::new();
         oracle.record(&base).unwrap();
-        let before = oracle.sum_kwh(START, START + Duration::DAY);
+        let before = oracle.sum_kwh(START, START + SignedDuration::from_hours(24));
 
         // Restate the same intervals at a higher version, +1 kWh each.
         let mut corrected = base.clone();
@@ -1174,9 +1184,9 @@ mod tests {
         }
         oracle.record(&corrected).unwrap();
 
-        let intervals = oracle.row_count(START, START + Duration::DAY);
+        let intervals = oracle.row_count(START, START + SignedDuration::from_hours(24));
         assert_eq!(
-            oracle.sum_kwh(START, START + Duration::DAY),
+            oracle.sum_kwh(START, START + SignedDuration::from_hours(24)),
             before + Decimal::from(intervals),
             "each interval counted once, at its corrected value"
         );
@@ -1221,13 +1231,13 @@ mod tests {
     fn the_dst_workloads_span_their_transition() {
         let spring = MeteringWorkload::new(START).spanning_spring_forward();
         let (from, to) = spring.range();
-        assert!(from <= time::macros::datetime!(2026-03-29 00:00 UTC));
-        assert!(to > time::macros::datetime!(2026-03-29 00:00 UTC));
+        assert!(from <= ts("2026-03-29T00:00Z"));
+        assert!(to > ts("2026-03-29T00:00Z"));
 
         let autumn = MeteringWorkload::new(START).spanning_autumn_back();
         let (from, to) = autumn.range();
-        assert!(from <= time::macros::datetime!(2026-10-25 00:00 UTC));
-        assert!(to > time::macros::datetime!(2026-10-25 00:00 UTC));
+        assert!(from <= ts("2026-10-25T00:00Z"));
+        assert!(to > ts("2026-10-25T00:00Z"));
     }
 
     #[test]
@@ -1262,7 +1272,7 @@ mod tests {
         // of a calendar month in the previous month's scope, and the generator
         // would then produce a workload the store is right to refuse.
         for sparte in [Sparte::Strom, Sparte::Gas, Sparte::Waerme, Sparte::Wasser] {
-            let series = MeteringWorkload::new(datetime!(2026-07-30 00:00 UTC))
+            let series = MeteringWorkload::new(ts("2026-07-30T00:00Z"))
                 .sparte(sparte)
                 .malo_ids(1)
                 .days(4)
@@ -1294,7 +1304,7 @@ mod tests {
         // 06:00 local on the first of a month has its opening intervals in the
         // *previous* Bilanzierungsmonat, so the generator must emit two
         // deliveries rather than one mislabelled batch.
-        let series = MeteringWorkload::new(datetime!(2026-02-28 23:00 UTC))
+        let series = MeteringWorkload::new(ts("2026-02-28T23:00Z"))
             .sparte(Sparte::Gas)
             .malo_ids(1)
             .days(2)

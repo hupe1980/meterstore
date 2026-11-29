@@ -14,19 +14,22 @@ use meterstore::{TieringWatermark, Version, VersionScope};
 use metering::series::interval::MeterInterval;
 use metering::{QualityFlag, Resolution};
 use meterstore::delivery::{MeasurementSeries, MeasurementSource};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
+fn ts(s: &str) -> jiff::Timestamp {
+    s.parse().expect("a literal instant")
+}
+use jiff::SignedDuration;
+use jiff::Timestamp;
 
 /// One day of 15-minute readings for a single measuring point.
-fn day_of_readings(start: OffsetDateTime, version: u128) -> StoredSeries {
+fn day_of_readings(start: Timestamp, version: u128) -> StoredSeries {
     let intervals: Vec<MeterInterval> = (0..96)
         .map(|i| {
-            let from = start + Duration::minutes(15 * i);
+            let from = start + SignedDuration::from_mins(15 * i);
             // Deliberately six decimal places: this must survive exactly.
             let value = format!("0.2{:05}", i).parse().unwrap();
             MeterInterval::new(
                 from,
-                from + Duration::minutes(15),
+                from + SignedDuration::from_mins(15),
                 value,
                 QualityFlag::Measured,
             )
@@ -48,7 +51,7 @@ fn day_of_readings(start: OffsetDateTime, version: u128) -> StoredSeries {
             sender_mp_id: "9900000000003".parse().expect("a valid Marktpartner-ID"),
         },
         // Ingestion time is injected, so this example is reproducible.
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     );
     series.resolution = Some(Resolution::QUARTER_HOUR);
 
@@ -59,13 +62,13 @@ fn day_of_readings(start: OffsetDateTime, version: u128) -> StoredSeries {
             VersionScope::for_interval("9900000000003", start, Sparte::Strom).unwrap(),
             Version::new(version).unwrap(),
         ),
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     )
 }
 
 fn main() -> meterstore::Result<()> {
     // ---- 1. Encode a day of metering data ------------------------------------
-    let day = datetime!(2026-07-20 00:00 UTC);
+    let day = ts("2026-07-20T00:00Z");
     let original = day_of_readings(day, 20_260_721_000_001);
 
     let batch = to_record_batch(std::slice::from_ref(&original))?;
@@ -128,12 +131,12 @@ fn main() -> meterstore::Result<()> {
     }
 
     // ---- 4. The tiering boundary ---------------------------------------------
-    let watermark = TieringWatermark::new(datetime!(2026-07-20 00:00 UTC));
+    let watermark = TieringWatermark::new(ts("2026-07-20T00:00Z"));
     println!("\nwatermark: {watermark}");
     for probe in [
-        datetime!(2026-07-19 23:45 UTC),
-        datetime!(2026-07-20 00:00 UTC),
-        datetime!(2026-07-25 12:00 UTC),
+        ts("2026-07-19T23:45Z"),
+        ts("2026-07-20T00:00Z"),
+        ts("2026-07-25T12:00Z"),
     ] {
         let tier = watermark.tier_for(probe);
         let store = match tier {
@@ -144,9 +147,9 @@ fn main() -> meterstore::Result<()> {
     }
 
     // ---- 5. Window selection respects the settlement lag ----------------------
-    let now = datetime!(2026-07-30 03:00 UTC);
-    let lag = Duration::days(7);
-    match next_window(watermark, now, lag, Duration::DAY)? {
+    let now = ts("2026-07-30T03:00Z");
+    let lag = SignedDuration::from_hours(24 * 7);
+    match next_window(watermark, now, lag, SignedDuration::from_hours(24))? {
         Some(window) => {
             println!(
                 "\nnext archival window: {} .. {}",
@@ -160,7 +163,14 @@ fn main() -> meterstore::Result<()> {
     }
 
     // With a longer lag the same call declines to archive a partial window.
-    if next_window(watermark, now, Duration::days(30), Duration::DAY)?.is_none() {
+    if next_window(
+        watermark,
+        now,
+        SignedDuration::from_hours(24 * 30),
+        SignedDuration::from_hours(24),
+    )?
+    .is_none()
+    {
         println!("  with a 30d settlement lag: correctly declines to archive");
     }
 

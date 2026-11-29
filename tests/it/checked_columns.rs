@@ -23,16 +23,17 @@ use meterstore::hot::PostgresHot;
 use meterstore::tiering::store::HotStore;
 use meterstore::{ScopedVersion, Version, VersionScope};
 
+use crate::ts;
 use datafusion::common::ScalarValue;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use metering::series::interval::{MeterInterval, QualityFlag, Sparte};
 use meterstore::delivery::{MeasurementSeries, MeasurementSource};
 use sqlx::PgPool;
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
 const TABLE: &str = "readings_versions";
-const D20: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
-const D21: OffsetDateTime = datetime!(2026-07-21 00:00 UTC);
+const D20: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
+const D21: Timestamp = Timestamp::constant(1784592000, 0); // 2026-07-21T00:00Z
 
 /// A valid Bilanzierungsgebiet EIC: German LIO `11`, `Y` function, `N` for the
 /// TenneT Regelzone at position 4, and the check character the ENTSO-E
@@ -104,7 +105,7 @@ async fn hot_with_checked_columns() -> (PostgresHot, TableConfig, PgPool) {
     let declared = declared();
     let config = declared.clone().build().expect("config");
     hot.create_tables(&config).await.expect("hot table");
-    hot.ensure_partitions(TABLE, D20, D21, Duration::DAY)
+    hot.ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .expect("partitions");
 
@@ -120,7 +121,7 @@ fn delivery(column: Option<(&str, &str)>) -> StoredSeries {
         vec![
             MeterInterval::new(
                 D20,
-                D20 + Duration::minutes(15),
+                D20 + SignedDuration::from_mins(15),
                 "1.5".parse().expect("decimal"),
                 QualityFlag::Measured,
             )
@@ -132,7 +133,7 @@ fn delivery(column: Option<(&str, &str)>) -> StoredSeries {
             message_ref: None,
             sender_mp_id: "9900000000003".parse().expect("Marktpartner-ID"),
         },
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     );
 
     let stored = StoredSeries::new(
@@ -141,7 +142,7 @@ fn delivery(column: Option<(&str, &str)>) -> StoredSeries {
             VersionScope::for_interval("9900000000003", D20, Sparte::Strom).expect("scope"),
             Version::new(20_260_727_000_001).expect("version"),
         ),
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     );
     match column {
         None => stored,
@@ -363,10 +364,10 @@ async fn the_database_refuses_a_badly_shaped_value_from_a_writer_that_is_not_thi
                    VALUES ('12345678905','1-0:1.8.0','STROM',$1,$2,1.5,'KWH','MEASURED',
                            'MSCONS','{{}}',$3,'9900000000003:2026-07',$4,DATE '2026-07-20',$5)"#
             )))
-            .bind(D20)
-            .bind(D20 + Duration::minutes(15))
+            .bind(crate::Pg(D20))
+            .bind(crate::Pg(D20 + SignedDuration::from_mins(15)))
             .bind(rust_decimal::Decimal::new(20_260_727_000_001, 0))
-            .bind(datetime!(2026-07-27 06:00 UTC))
+            .bind(crate::Pg(ts("2026-07-27T06:00Z")))
             .bind(code)
             .execute(&pool)
             .await
@@ -432,7 +433,7 @@ async fn a_value_check_this_build_does_not_know_is_refused_by_both_halves() {
             .build()
             .expect("config");
         hot.create_tables(&config).await.expect("hot table");
-        hot.ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        hot.ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
             .await
             .expect("partitions");
 

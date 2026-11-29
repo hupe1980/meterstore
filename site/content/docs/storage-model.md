@@ -89,8 +89,9 @@ cast one straight out of the JSON:
 [{"occurred_at":"2026-03-01T00:00:00Z","event_type":"INGESTED","actor":"MSCONS","note":null}]
 ```
 
-`delivery` formats that instant itself, because `time`'s serde shape depends on
-its Cargo features, and the on-disk shape must not.
+`delivery` formats that instant itself rather than through a date-time crate's
+feature-gated `serde` impl: the on-disk shape is this crate's, whatever else the
+build enables.
 
 A typed read returns `Error::Decode` for an `AUTO_SUBSTITUTE` payload with an
 unknown procedure code, a noncanonical resolution such as `PT60S`, or a

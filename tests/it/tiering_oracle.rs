@@ -18,14 +18,14 @@
 
 #![cfg(feature = "testkit")]
 
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::planner::ReadMode;
 use meterstore::testkit::{MeteringWorkload, Oracle, TestHarness};
 use rust_decimal::Decimal;
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
 /// The instant the workloads start from.
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// Run a workload through a store, archiving `archive_days` of it.
 ///
@@ -38,7 +38,7 @@ async fn run(
     let (from, to) = workload.range();
 
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -53,11 +53,11 @@ async fn run(
     if archive_days > 0 {
         // The horizon is `now - settlement_lag`, and the harness uses a one-day
         // lag, so this archives exactly `archive_days` windows.
-        let now = from + Duration::days(archive_days + 1);
+        let now = from + SignedDuration::from_hours(24 * (archive_days + 1));
         store.admin().archive(now, 64).await.expect("archive");
         assert_eq!(
             store.watermark().await.unwrap().get(),
-            from + Duration::days(archive_days),
+            from + SignedDuration::from_hours(24 * archive_days),
             "the boundary must land where the test expects, or it proves nothing"
         );
     }
@@ -76,20 +76,13 @@ async fn scalar(store: &meterstore::MeterStore, sql: &str) -> i64 {
 }
 
 /// The store's total, scaled to compare against the oracle's `Decimal`.
-async fn total_kwh(
-    store: &meterstore::MeterStore,
-    from: OffsetDateTime,
-    to: OffsetDateTime,
-) -> Decimal {
+async fn total_kwh(store: &meterstore::MeterStore, from: Timestamp, to: Timestamp) -> Decimal {
     use datafusion::arrow::array::AsArray;
     let result = store
         .query(&format!(
             r#"SELECT COALESCE(SUM(value), 0) FROM readings
                WHERE "from" >= TIMESTAMP '{}' AND "from" < TIMESTAMP '{}'"#,
-            from.format(&time::format_description::well_known::Rfc3339)
-                .unwrap(),
-            to.format(&time::format_description::well_known::Rfc3339)
-                .unwrap(),
+            from, to,
         ))
         .await
         .expect("query");
@@ -258,21 +251,27 @@ async fn every_partial_range_matches_the_reference() {
     let (from, _) = workload.range();
     let (_h, store, oracle) = run(workload, 2).await;
 
-    let boundary = from + Duration::days(2);
+    let boundary = from + SignedDuration::from_hours(24 * 2);
     let ranges = [
-        (from, from + Duration::hours(6)), // inside cold
-        (from, boundary),                  // exactly cold
-        (boundary - Duration::hours(6), boundary + Duration::hours(6)), // across
-        (boundary, boundary + Duration::days(2)), // exactly hot
-        (boundary + Duration::hours(3), boundary + Duration::hours(9)), // inside hot
-        (from + Duration::hours(18), boundary + Duration::days(1)), // wide
+        (from, from + SignedDuration::from_hours(6)), // inside cold
+        (from, boundary),                             // exactly cold
+        (
+            boundary - SignedDuration::from_hours(6),
+            boundary + SignedDuration::from_hours(6),
+        ), // across
+        (boundary, boundary + SignedDuration::from_hours(24 * 2)), // exactly hot
+        (
+            boundary + SignedDuration::from_hours(3),
+            boundary + SignedDuration::from_hours(9),
+        ), // inside hot
+        (
+            from + SignedDuration::from_hours(18),
+            boundary + SignedDuration::from_hours(24),
+        ), // wide
     ];
 
     for (lo, hi) in ranges {
-        let rfc = |t: OffsetDateTime| {
-            t.format(&time::format_description::well_known::Rfc3339)
-                .unwrap()
-        };
+        let rfc = |t: Timestamp| t.to_string();
         let got = scalar(
             &store,
             &format!(
@@ -307,7 +306,7 @@ async fn archiving_window_by_window_never_changes_the_answer() {
 
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -328,7 +327,7 @@ async fn archiving_window_by_window_never_changes_the_answer() {
     for day in 1..=4 {
         store
             .admin()
-            .archive(from + Duration::days(day + 1), 1)
+            .archive(from + SignedDuration::from_hours(24 * (day + 1)), 1)
             .await
             .expect("archive");
         assert_eq!(
@@ -348,7 +347,7 @@ async fn a_historical_read_matches_the_reference_over_the_archived_range() {
     let (from, _) = workload.range();
     let (harness, store, oracle) = run(workload, 2).await;
 
-    let boundary = from + Duration::days(2);
+    let boundary = from + SignedDuration::from_hours(24 * 2);
     let historical = meterstore::MeterStore::builder()
         .hot(harness.hot().clone() as std::sync::Arc<dyn meterstore::HotStore>)
         .cold(
@@ -429,7 +428,7 @@ async fn a_channel_that_stops_delivering_entirely_is_only_visible_against_a_rost
 
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -489,15 +488,9 @@ async fn a_channel_that_stops_delivering_entirely_is_only_visible_against_a_rost
         .query(&format!(
             "SELECT malo_id FROM meter_completeness('{from}', '{boundary}', '{to}') \
              WHERE actual = 0",
-            from = from
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap(),
-            boundary = boundary
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap(),
-            to = to
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap(),
+            from = from,
+            boundary = boundary,
+            to = to,
         ))
         .await
         .expect("meter_completeness");
@@ -524,7 +517,7 @@ async fn run_readings(
 
     let config = TableConfig::new(TestHarness::TABLE)
         .time_model(TimeModel::Point)
-        .settlement_lag(Duration::DAY)
+        .settlement_lag(SignedDuration::from_hours(24))
         .build()
         .expect("point table configuration");
 
@@ -532,7 +525,7 @@ async fn run_readings(
     let (from, to) = workload.range();
 
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -551,11 +544,11 @@ async fn run_readings(
         .expect("ingest");
 
     if archive_days > 0 {
-        let now = from + Duration::days(archive_days + 1);
+        let now = from + SignedDuration::from_hours(24 * (archive_days + 1));
         store.admin().archive(now, 64).await.expect("archive");
         assert_eq!(
             store.watermark().await.unwrap().get(),
-            from + Duration::days(archive_days),
+            from + SignedDuration::from_hours(24 * archive_days),
             "the boundary must land where the test expects, or it proves nothing"
         );
     }

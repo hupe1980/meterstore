@@ -341,8 +341,8 @@ requests. The same value is the `trigger` attribute on
 ```rust
 let q3 = catalog.erasures(
     &ErasureQuery::new()
-        .since(datetime!(2026-07-01 0:00 UTC))
-        .until(datetime!(2026-10-01 0:00 UTC))
+        .since("2026-07-01T00:00Z".parse()?)
+        .until("2026-10-01T00:00Z".parse()?)
         .trigger(ErasureTrigger::Retention)
         .limit(10_000),
 ).await?;

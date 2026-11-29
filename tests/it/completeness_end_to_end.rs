@@ -13,30 +13,32 @@
 
 #![cfg(feature = "testkit")]
 
+use crate::ts;
+use jiff::SignedDuration;
+use jiff::Timestamp;
+use jiff::civil::date;
 use metering::series::interval::{MeterInterval, QualityFlag, Sparte};
 use meterstore::delivery::{MeasurementSeries, MeasurementSource};
 use meterstore::encode::StoredSeries;
 use meterstore::testkit::TestHarness;
-use time::macros::{date, datetime};
-use time::{Duration, OffsetDateTime};
 
 const MALO: &str = "12345678905";
 const OBIS: &str = "1-0:1.29.0";
 
 /// A quarter-hourly Lastgang covering `[from, to)` for `MALO` on `OBIS`.
-fn series(from: OffsetDateTime, to: OffsetDateTime) -> StoredSeries {
+fn series(from: Timestamp, to: Timestamp) -> StoredSeries {
     series_of(MALO, OBIS, from, to)
 }
 
 /// A quarter-hourly Lastgang for a named measuring point and channel.
-fn series_of(malo: &str, obis: &str, from: OffsetDateTime, to: OffsetDateTime) -> StoredSeries {
+fn series_of(malo: &str, obis: &str, from: Timestamp, to: Timestamp) -> StoredSeries {
     let intervals: Vec<MeterInterval> =
-        std::iter::successors(Some(from), |t| Some(*t + Duration::minutes(15)))
+        std::iter::successors(Some(from), |t| Some(*t + SignedDuration::from_mins(15)))
             .take_while(|t| *t < to)
             .map(|t| {
                 MeterInterval::new(
                     t,
-                    t + Duration::minutes(15),
+                    t + SignedDuration::from_mins(15),
                     rust_decimal::Decimal::new(1, 0),
                     QualityFlag::Measured,
                 )
@@ -65,19 +67,19 @@ fn series_of(malo: &str, obis: &str, from: OffsetDateTime, to: OffsetDateTime) -
                 .expect("scope"),
             meterstore::Version::new(20_260_727_000_001).expect("version"),
         ),
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     )
 }
 
 /// A store holding `deliveries`, over `[from, to)` of hot partitions.
 async fn store_with(
-    from: OffsetDateTime,
-    to: OffsetDateTime,
+    from: Timestamp,
+    to: Timestamp,
     deliveries: &[StoredSeries],
 ) -> (TestHarness, meterstore::MeterStore) {
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -89,11 +91,11 @@ async fn store_with(
 }
 
 /// The Berlin days of July 2026 are all 24 hours, so the arithmetic is plain.
-const D01: OffsetDateTime = datetime!(2026-06-30 22:00 UTC); // 00:00 local, 1 July
-const D02: OffsetDateTime = datetime!(2026-07-01 22:00 UTC);
-const D03: OffsetDateTime = datetime!(2026-07-02 22:00 UTC);
-const D04: OffsetDateTime = datetime!(2026-07-03 22:00 UTC);
-const D06: OffsetDateTime = datetime!(2026-07-05 22:00 UTC);
+const D01: Timestamp = Timestamp::constant(1782856800, 0); // 2026-06-30T22:00Z // 00:00 local, 1 July
+const D02: Timestamp = Timestamp::constant(1782943200, 0); // 2026-07-01T22:00Z
+const D03: Timestamp = Timestamp::constant(1783029600, 0); // 2026-07-02T22:00Z
+const D04: Timestamp = Timestamp::constant(1783116000, 0); // 2026-07-03T22:00Z
+const D06: Timestamp = Timestamp::constant(1783288800, 0); // 2026-07-05T22:00Z
 
 #[tokio::test]
 async fn a_channel_that_stopped_is_short_by_every_day_after_it_stopped() {
@@ -111,7 +113,7 @@ async fn a_channel_that_stopped_is_short_by_every_day_after_it_stopped() {
     assert_eq!(row.missing, 96 * 3);
     assert_eq!(row.surplus, 0, "a day nobody delivered is not a duplicate");
     assert!(!row.is_complete(), "{row:?}");
-    assert_eq!(row.first_gap, Some(date!(2026 - 07 - 03)));
+    assert_eq!(row.first_gap, Some(date(2026, 7, 3)));
     assert!(
         !row.is_silent(),
         "it delivered something, so the roster is not what finds it"
@@ -130,7 +132,7 @@ async fn a_whole_day_missing_from_the_middle_is_found() {
     assert_eq!(row.actual, 96 * 2);
     assert_eq!(row.expected, 96 * 3);
     assert_eq!(row.missing, 96, "the 2nd of July, in full");
-    assert_eq!(row.first_gap, Some(date!(2026 - 07 - 02)));
+    assert_eq!(row.first_gap, Some(date(2026, 7, 2)));
 }
 
 #[tokio::test]

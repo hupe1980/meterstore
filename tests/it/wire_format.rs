@@ -9,15 +9,15 @@
 //! Cargo features are **additive and global to a build graph**. A feature that
 //! *adds* an impl is safe; one that *replaces* an existing one decides a wire
 //! format for every crate in the workspace, including crates that never named
-//! the one that turned it on. Two exist in this crate's graph:
+//! the one that turned it on. Two hazards of that kind reach this crate:
 //!
 //! - `rust_decimal/serde-str` and `rust_decimal/serde-float` replace the global
 //!   `Serialize`/`Deserialize` for `rust_decimal::Decimal`. `serde-str` makes a
 //!   JSON *number* stop deserialising everywhere; `serde-float` is the worse
 //!   half, turning an exact decimal into an `f64` on the way out.
-//! - `time/serde-human-readable` replaces `time`'s own impls, so an
-//!   `OffsetDateTime` goes to JSON as a nine-element ordinal-date array without
-//!   it and as a formatted string with it.
+//! - `jiff`'s own `serde` impls exist only where some crate in the graph enables
+//!   `jiff/serde`, so a `jiff::Timestamp` left to them has a stored spelling
+//!   that appears, or does not, with a feature this crate never chose.
 //!
 //! This crate is a library, and enables `metering/serde` for everyone downstream
 //! of it. Whether it decides a representation on their behalf is therefore a
@@ -64,8 +64,8 @@ fn sources() -> Vec<(PathBuf, String)> {
 #[test]
 fn the_crate_reaches_for_no_feature_that_replaces_a_wire_format() {
     // The manifest, read rather than remembered. The comment beside
-    // `[dependencies] time` says this crate deliberately does not enable
-    // `serde-human-readable`; that sentence is now a mechanism.
+    // `[dependencies] jiff` says this crate deliberately enables no serde
+    // feature on it; that sentence is a mechanism.
     let manifest = std::fs::read_to_string(crate_root().join("Cargo.toml")).expect("Cargo.toml");
 
     // Comments are stripped first: this file's own prose names the very
@@ -100,7 +100,7 @@ fn the_crate_reaches_for_no_feature_that_replaces_a_wire_format() {
         ),
         (
             "serde-human-readable",
-            "replaces time's own impls, so an OffsetDateTime goes to JSON as a formatted \
+            "replaces time's own impls, so a time date-time goes to JSON as a formatted \
              string instead of an ordinal-date array — or the reverse, depending on who \
              else in the graph asked",
         ),
@@ -116,7 +116,12 @@ fn the_crate_reaches_for_no_feature_that_replaces_a_wire_format() {
 
     // And the path spelling, for a feature enabled on a shared crate through a
     // `[features]` entry rather than a dependency line.
-    for path in ["rust_decimal/serde", "chrono/serde", "time/serde-"] {
+    for path in [
+        "rust_decimal/serde",
+        "chrono/serde",
+        "time/serde-",
+        "jiff/serde",
+    ] {
         assert!(
             !code.contains(path),
             "Cargo.toml enables {path:?} on a crate the consumer also uses. Only \
@@ -127,7 +132,7 @@ fn the_crate_reaches_for_no_feature_that_replaces_a_wire_format() {
 
 #[test]
 fn no_serde_type_in_this_crate_leaves_its_representation_to_the_build_graph() {
-    // A `serde`-derived type carrying a bare `OffsetDateTime`, `Date` or
+    // A `serde`-derived type carrying a bare `Timestamp`, `Date` or
     // `Decimal` has a wire format decided by whichever features happen to be on,
     // which is the defect above one level down. None exists today; this is what
     // keeps that true, because the failure is silent in both directions — a
@@ -136,7 +141,7 @@ fn no_serde_type_in_this_crate_leaves_its_representation_to_the_build_graph() {
     // The rule is not "no such field" but "no such field *without a stated
     // representation*": `#[serde(with = "…")]` on the field is the fix, and it
     // is what `metering` does for every one of its own.
-    const AMBIGUOUS: [&str; 4] = ["OffsetDateTime", "Decimal", "Date", "time::Duration"];
+    const AMBIGUOUS: [&str; 4] = ["Timestamp", "Decimal", "Date", "SignedDuration"];
 
     let mut offenders = Vec::new();
     for (path, text) in sources() {
@@ -172,7 +177,7 @@ fn no_serde_type_in_this_crate_leaves_its_representation_to_the_build_graph() {
                     && !stated
                     && trimmed.contains(':')
                     && !trimmed.starts_with("//")
-                    // `Date` is a substring of `OffsetDateTime`, so the line is
+                    // `Date` is a substring of `DateTime`, so the line is
                     // reported once however many names it matches.
                     && AMBIGUOUS.iter().any(|ty| trimmed.contains(ty))
                 {
@@ -199,11 +204,11 @@ fn the_features_this_crate_turns_on_for_a_consumer_are_only_additive() {
     // depending on `meterstore` must not silently change how a consumer's own
     // types serialise.
     //
-    // `metering/serde` is the one enabled here that reaches a shared crate — it
-    // resolves to `["dep:serde", "time/serde"]`, and `time/serde` *adds* impls
-    // that do not otherwise exist rather than replacing any. Read from the
-    // resolved lockfile rather than asserted, so an upstream change to what that
-    // feature means is caught here instead of in a consumer's workspace.
+    // `metering/serde` is the one feature enabled here on a crate a consumer
+    // may share — it resolves to `["dep:serde"]`, adding `metering`'s own impls
+    // and turning on no feature of `jiff` or any other shared crate. Read from
+    // the manifest rather than assumed, so a change to how this crate asks for
+    // it is caught here instead of in a consumer's workspace.
     let lock = std::fs::read_to_string(crate_root().join("Cargo.lock")).expect("Cargo.lock");
     assert!(
         lock.contains("name = \"metering\""),

@@ -25,7 +25,7 @@ use iceberg::writer::file_writer::location_generator::{
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
-use time::OffsetDateTime;
+use jiff::Timestamp;
 use tracing::{debug, info, warn};
 
 use crate::arrow::array::RecordBatch;
@@ -288,9 +288,9 @@ impl IcebergCold {
     pub async fn expire_snapshots(
         &self,
         table: &str,
-        retain_for: time::Duration,
+        retain_for: jiff::SignedDuration,
         retain_last: usize,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<usize> {
         // **Before anything is expired**, put the boundary back on the current
         // snapshot. The walk-back through the parent chain is what makes a
@@ -304,7 +304,7 @@ impl IcebergCold {
         let metadata = loaded.metadata();
         let before = metadata.snapshots().count();
 
-        let cutoff_ms = (now - retain_for).unix_timestamp() * 1_000;
+        let cutoff_ms = (now - retain_for).as_second() * 1_000;
 
         // Chosen here rather than by `expire_older_than_ms`, because one snapshot
         // has to survive that neither age nor count identifies.
@@ -474,7 +474,7 @@ impl IcebergCold {
     pub async fn version_stats(
         &self,
         table: &str,
-        range: (OffsetDateTime, OffsetDateTime),
+        range: (Timestamp, Timestamp),
     ) -> Result<Vec<crate::planner::FileStats>> {
         use crate::encode::schema::col;
         use crate::planner::{FileStats, VersionStats};
@@ -573,17 +573,16 @@ impl IcebergCold {
                 let properties = &s.summary().additional_properties;
                 SnapshotInfo {
                     snapshot_id: s.snapshot_id(),
-                    committed_at: OffsetDateTime::from_unix_timestamp_nanos(
+                    committed_at: Timestamp::from_nanosecond(
                         i128::from(s.timestamp_ms()) * 1_000_000,
                     )
-                    .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+                    .unwrap_or(Timestamp::UNIX_EPOCH),
                     watermark: properties
                         .get(WATERMARK_PROPERTY)
                         .and_then(|v| TieringWatermark::from_property(v).ok()),
-                    archived_at: properties.get(ARCHIVED_AT_PROPERTY).and_then(|v| {
-                        OffsetDateTime::parse(v, &time::format_description::well_known::Rfc3339)
-                            .ok()
-                    }),
+                    archived_at: properties
+                        .get(ARCHIVED_AT_PROPERTY)
+                        .and_then(|v| v.parse::<Timestamp>().ok()),
                     rows: properties
                         .get(ROW_COUNT_PROPERTY)
                         .and_then(|v| v.parse().ok()),
@@ -621,7 +620,7 @@ impl IcebergCold {
                 Ok(id)
             }
             SnapshotSelector::Timestamp(instant) => {
-                let cutoff_ms = instant.unix_timestamp() * 1_000 + i64::from(instant.millisecond());
+                let cutoff_ms = instant.as_millisecond();
                 metadata
                     .snapshots()
                     .filter(|s| s.timestamp_ms() <= cutoff_ms)
@@ -883,12 +882,12 @@ impl IcebergCold {
                 }
             };
             let mut properties = HashMap::from([
-                (WATERMARK_PROPERTY.to_string(), watermark.to_property()?),
+                (WATERMARK_PROPERTY.to_string(), watermark.to_property()),
                 (ROW_COUNT_PROPERTY.to_string(), rows.to_string()),
                 (COMMIT_ID_PROPERTY.to_string(), commit_id.clone()),
             ]);
             if let Summary::Advance(window, step, archived_at) = summary {
-                properties.insert(ARCHIVED_RANGE_PROPERTY.to_string(), window.to_property()?);
+                properties.insert(ARCHIVED_RANGE_PROPERTY.to_string(), window.to_property());
                 // The grid the boundary sits on, beside the boundary. Written
                 // only on an advance: a correction append republishes the
                 // watermark it found and cuts no window, so it has no step of
@@ -897,14 +896,7 @@ impl IcebergCold {
                     ARCHIVAL_STEP_PROPERTY.to_string(),
                     crate::watermark::step_to_property(step),
                 );
-                properties.insert(
-                    ARCHIVED_AT_PROPERTY.to_string(),
-                    archived_at
-                        .format(&time::format_description::well_known::Rfc3339)
-                        .map_err(|e| {
-                            crate::error::Error::encode(ARCHIVED_AT_PROPERTY, e.to_string())
-                        })?,
-                );
+                properties.insert(ARCHIVED_AT_PROPERTY.to_string(), archived_at.to_string());
             }
 
             let txn = Transaction::new(&base);
@@ -1195,7 +1187,7 @@ enum Summary {
     /// window widened over an empty stretch is legitimately wider than the step
     /// — the first commit of a fresh table spans from the epoch — so the width
     /// says nothing about the grid.
-    Advance(ArchivalWindow, time::Duration, OffsetDateTime),
+    Advance(ArchivalWindow, jiff::SignedDuration, Timestamp),
     /// A late correction: restate whatever the base already published. The
     /// boundary is about which tier owns a range, and a correction does not
     /// change that.
@@ -1348,7 +1340,7 @@ fn policy_properties(policy: &MaintenancePolicy) -> HashMap<String, String> {
         (COMMIT_RETRIES_PROPERTY.to_string(), "0".to_string()),
         (
             MAX_SNAPSHOT_AGE_PROPERTY.to_string(),
-            (policy.snapshot_retention.whole_milliseconds().max(0)).to_string(),
+            (policy.snapshot_retention.as_millis().max(0)).to_string(),
         ),
         (
             MIN_SNAPSHOTS_PROPERTY.to_string(),
@@ -1844,7 +1836,7 @@ impl ColdStore for IcebergCold {
         watermark_of(&loaded)
     }
 
-    async fn archival_step(&self, table: &str) -> Result<Option<time::Duration>> {
+    async fn archival_step(&self, table: &str) -> Result<Option<jiff::SignedDuration>> {
         let loaded = self.load(table).await?;
         archival_step_of(&loaded)
     }
@@ -1855,8 +1847,8 @@ impl ColdStore for IcebergCold {
         batches: BatchStream,
         hints: WriteHints,
         window: ArchivalWindow,
-        step: time::Duration,
-        now: OffsetDateTime,
+        step: jiff::SignedDuration,
+        now: Timestamp,
     ) -> Result<CommitInfo> {
         // The watermark rides along in the same commit as the data. That is the
         // atomicity that makes recovery trivial — and the reason the summary is
@@ -1868,9 +1860,9 @@ impl ColdStore for IcebergCold {
     async fn expire_snapshots(
         &self,
         table: &str,
-        retain_for: time::Duration,
+        retain_for: jiff::SignedDuration,
         retain_last: usize,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<usize> {
         IcebergCold::expire_snapshots(self, table, retain_for, retain_last, now).await
     }
@@ -1878,7 +1870,7 @@ impl ColdStore for IcebergCold {
     async fn version_stats(
         &self,
         table: &str,
-        range: (OffsetDateTime, OffsetDateTime),
+        range: (Timestamp, Timestamp),
     ) -> Result<Vec<crate::planner::FileStats>> {
         IcebergCold::version_stats(self, table, range).await
     }
@@ -1997,7 +1989,7 @@ fn summary_property(table: &Table, key: &str) -> Option<String> {
 /// history predates the property. **Absent is not a mismatch**: a step that
 /// cannot be read is a check that cannot run, and refusing on it would refuse
 /// every table that ever archived without recording one.
-fn archival_step_of(table: &Table) -> Result<Option<time::Duration>> {
+fn archival_step_of(table: &Table) -> Result<Option<jiff::SignedDuration>> {
     summary_property(table, ARCHIVAL_STEP_PROPERTY)
         .map(|v| crate::watermark::step_from_property(&v))
         .transpose()
@@ -2054,12 +2046,12 @@ fn as_i128(datum: &iceberg::spec::Datum) -> Option<i128> {
 }
 
 /// A `from` bound as a timestamp, if it is one.
-fn as_timestamp(datum: &iceberg::spec::Datum) -> Option<OffsetDateTime> {
+fn as_timestamp(datum: &iceberg::spec::Datum) -> Option<Timestamp> {
     use iceberg::spec::PrimitiveLiteral;
     let PrimitiveLiteral::Long(micros) = datum.literal() else {
         return None;
     };
-    OffsetDateTime::from_unix_timestamp_nanos(i128::from(*micros) * 1_000).ok()
+    Timestamp::from_nanosecond(i128::from(*micros) * 1_000).ok()
 }
 
 #[cfg(test)]

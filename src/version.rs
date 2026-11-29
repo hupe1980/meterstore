@@ -12,9 +12,9 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+use jiff::Timestamp;
 use metering::ids::BdewCode;
 use metering::series::interval::Sparte;
-use time::OffsetDateTime;
 
 use crate::error::{Error, Result};
 
@@ -106,16 +106,16 @@ impl Version {
     ///
     /// ```rust
     /// use meterstore::Version;
-    /// use time::macros::datetime;
+    /// # fn ts(s: &str) -> jiff::Timestamp { s.parse().unwrap() }
     ///
-    /// let v = Version::arrival(datetime!(2026-08-25 06:00:00.123 UTC))?;
+    /// let v = Version::arrival(ts("2026-08-25T06:00:00.123Z"))?;
     /// assert_eq!(v.get(), 1_787_637_600_123);
     /// assert!(!v.is_well_formed(), "not an MSCONS label, and says so");
     /// assert!(v.get() < Version::mscons(10_000_000_000_000)?.get());
     /// # Ok::<(), meterstore::Error>(())
     /// ```
-    pub fn arrival(recorded_at: OffsetDateTime) -> Result<Self> {
-        let millis = recorded_at.unix_timestamp_nanos().div_euclid(1_000_000);
+    pub fn arrival(recorded_at: Timestamp) -> Result<Self> {
+        let millis = recorded_at.as_nanosecond().div_euclid(1_000_000);
         let millis = u128::try_from(millis).map_err(|_| {
             Error::encode(
                 "version",
@@ -215,7 +215,7 @@ impl VersionScope {
     /// `operator` is anything that parses as a [`BdewCode`], so a `&str` from a
     /// configuration file or an MSCONS `NAD+MS` segment works directly and a
     /// malformed one fails here rather than becoming a scope nothing matches.
-    pub fn new<O>(operator: O, year: i32, month: u8) -> Result<Self>
+    pub fn new<O>(operator: O, year: i16, month: i8) -> Result<Self>
     where
         O: TryInto<BdewCode>,
         O::Error: fmt::Display,
@@ -252,13 +252,13 @@ impl VersionScope {
     /// ```rust
     /// use meterstore::VersionScope;
     /// use metering::series::interval::Sparte;
-    /// use time::macros::datetime;
+    /// # fn ts(s: &str) -> jiff::Timestamp { s.parse().unwrap() }
     ///
     /// // The network operator's Marktpartner-ID, as MSCONS carries it in NAD+MS.
     /// let nb = "9900000000003";
     ///
     /// // 02:00 local on 1 March: already March, still the February gas month.
-    /// let at = datetime!(2026-03-01 1:00 UTC);
+    /// let at = ts("2026-03-01T01:00Z");
     /// assert_eq!(VersionScope::for_interval(nb, at, Sparte::Strom)?.period(), "2026-03");
     /// assert_eq!(VersionScope::for_interval(nb, at, Sparte::Gas)?.period(), "2026-02");
     ///
@@ -267,11 +267,7 @@ impl VersionScope {
     /// assert!(VersionScope::for_interval("99", at, Sparte::Strom).is_err());
     /// # Ok::<(), meterstore::Error>(())
     /// ```
-    pub fn for_interval<O>(
-        operator: O,
-        interval_start: OffsetDateTime,
-        sparte: Sparte,
-    ) -> Result<Self>
+    pub fn for_interval<O>(operator: O, interval_start: Timestamp, sparte: Sparte) -> Result<Self>
     where
         O: TryInto<BdewCode>,
         O::Error: fmt::Display,
@@ -282,7 +278,7 @@ impl VersionScope {
                  {sparte} Bilanzierungsmonat to scope a version to"
             ))
         })?;
-        Self::new(operator, month.year(), u8::from(month.month()))
+        Self::new(operator, month.year(), month.month())
     }
 
     /// The `YYYY-MM` period this scope covers.
@@ -314,7 +310,7 @@ impl VersionScope {
     /// `sparte` decides where the month is cut, exactly as in
     /// [`for_interval`](Self::for_interval). Passing the wrong one here is what
     /// turned a correctly-scoped gas delivery into a write error.
-    pub fn covers(&self, interval_start: OffsetDateTime, sparte: Sparte) -> bool {
+    pub fn covers(&self, interval_start: Timestamp, sparte: Sparte) -> bool {
         // An instant with no Bilanzierungsmonat is covered by no scope.
         let Some(month) = crate::planner::balancing_month(interval_start, sparte) else {
             return false;
@@ -323,7 +319,7 @@ impl VersionScope {
         let Some((year, rest)) = period.split_once('-') else {
             return false;
         };
-        year.parse::<i32>() == Ok(month.year()) && rest.parse::<u8>() == Ok(u8::from(month.month()))
+        year.parse::<i16>() == Ok(month.year()) && rest.parse::<i8>() == Ok(month.month())
     }
 
     /// Parse the canonical stored form.
@@ -450,10 +446,20 @@ impl ScopedVersion {
         self.version
     }
 
-    /// Check the version observed for a single reading in the writer's transaction.
-    pub(crate) fn require_current(&self, actual: Option<&Self>) -> Result<()> {
+    /// Check the version observed for one reading in the writer's transaction,
+    /// naming the slot `(malo_id, obis_code, from)` if it differs.
+    pub(crate) fn require_current(
+        &self,
+        actual: Option<&Self>,
+        (malo_id, obis_code, from): (&str, &str, jiff::Timestamp),
+    ) -> Result<()> {
         if actual != Some(self) {
             return Err(Error::PredecessorMismatch {
+                slot: Box::new(crate::error::Slot {
+                    malo_id: malo_id.to_owned(),
+                    obis_code: obis_code.to_owned(),
+                    from,
+                }),
                 expected: self.clone(),
                 actual: actual.cloned(),
             });
@@ -506,7 +512,8 @@ impl ScopedVersion {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use time::Duration;
+    use crate::ts;
+    use jiff::SignedDuration;
 
     #[test]
     fn an_operator_arrives_as_whatever_the_caller_is_holding() {
@@ -515,7 +522,7 @@ mod tests {
         // parser hands back from an MSCONS `NAD+MS` segment — therefore needs
         // `TryFrom<String>` upstream to be accepted at all. This pins that the
         // three shapes a caller actually holds are interchangeable.
-        let at = time::macros::datetime!(2026-07-20 00:00 UTC);
+        let at = ts("2026-07-20T00:00Z");
         let owned: String = "9900000000003".to_string();
         let borrowed: &str = "9900000000003";
         let parsed: BdewCode = borrowed.parse().unwrap();
@@ -545,7 +552,7 @@ mod tests {
         assert!(VersionScope::new("9900000000003", 0, 1).is_ok());
         assert!(VersionScope::new("9900000000003", 9999, 12).is_ok());
 
-        for year in [-1, -100, 10_000, i32::MAX, i32::MIN] {
+        for year in [-1, -100, 10_000, i16::MAX, i16::MIN] {
             let err = VersionScope::new("9900000000003", year, 7)
                 .expect_err("outside the canonical form")
                 .to_string();
@@ -556,7 +563,7 @@ mod tests {
     #[test]
     fn parse_accepts_exactly_what_new_produces() {
         // The invariant `parse` documents. `"-100"` is four characters and
-        // parses as an `i32`, which is why the check is on *digits*.
+        // parses as an `i16`, which is why the check is on *digits*.
         let canonical = VersionScope::new("9900000000003", 2026, 7).unwrap();
         assert_eq!(
             VersionScope::parse(canonical.as_str().to_string()).unwrap(),
@@ -578,7 +585,7 @@ mod tests {
     /// A second one, for the comparisons that must not cross operators.
     const OTHER_OPERATOR: &str = "9900000000029";
 
-    fn scope(op: &str, y: i32, m: u8) -> VersionScope {
+    fn scope(op: &str, y: i16, m: i8) -> VersionScope {
         VersionScope::new(op, y, m).unwrap()
     }
 
@@ -617,7 +624,7 @@ mod tests {
 
     #[test]
     fn an_arrival_version_always_sorts_below_a_stated_one() {
-        use time::macros::datetime;
+        use crate::ts;
 
         // The whole point of choosing milliseconds. A delivery that states no
         // version must never outrank one that does, whatever order they arrive
@@ -626,11 +633,11 @@ mod tests {
         let floor = Version::mscons(10_000_000_000_000).unwrap();
 
         for at in [
-            datetime!(1970-01-02 00:00 UTC),
-            datetime!(2026-08-25 06:00:00.123 UTC),
-            datetime!(2100-01-01 00:00 UTC),
+            ts("1970-01-02T00:00Z"),
+            ts("2026-08-25T06:00:00.123Z"),
+            ts("2100-01-01T00:00Z"),
             // Milliseconds stay 13 digits until 20 November 2286.
-            datetime!(2286-11-20 00:00 UTC),
+            ts("2286-11-20T00:00Z"),
         ] {
             let v = Version::arrival(at).unwrap();
             assert!(v.get() < floor.get(), "{at}: {v} is not below {floor}");
@@ -640,25 +647,26 @@ mod tests {
 
     #[test]
     fn an_arrival_version_is_sub_second() {
-        use time::macros::datetime;
+        use crate::ts;
 
         // Seconds would be safely below the MSCONS band and still wrong: two
         // writes for one interval inside one second would share a version, and
         // the second would be refused as a divergent restatement of the first.
-        let a = Version::arrival(datetime!(2026-08-25 06:00:00.001 UTC)).unwrap();
-        let b = Version::arrival(datetime!(2026-08-25 06:00:00.002 UTC)).unwrap();
+        let a = Version::arrival(ts("2026-08-25T06:00:00.001Z")).unwrap();
+        let b = Version::arrival(ts("2026-08-25T06:00:00.002Z")).unwrap();
         assert!(b.get() > a.get());
         assert_eq!(b.get() - a.get(), 1);
     }
 
     #[test]
     fn arrival_versions_ascend_with_arrival() {
-        use time::macros::datetime;
+        use crate::ts;
 
-        let mut previous = Version::arrival(datetime!(2026-01-01 00:00 UTC)).unwrap();
+        let mut previous = Version::arrival(ts("2026-01-01T00:00Z")).unwrap();
         for hours in 1..48 {
             let next =
-                Version::arrival(datetime!(2026-01-01 00:00 UTC) + Duration::hours(hours)).unwrap();
+                Version::arrival(ts("2026-01-01T00:00Z") + SignedDuration::from_hours(hours))
+                    .unwrap();
             assert!(next.get() > previous.get());
             previous = next;
         }
@@ -666,11 +674,11 @@ mod tests {
 
     #[test]
     fn a_pre_epoch_instant_has_no_arrival_version() {
-        use time::macros::datetime;
+        use crate::ts;
 
         // Versions are unsigned and must ascend; a negative one cannot be stored
         // and would order wrongly if it could.
-        let err = Version::arrival(datetime!(1970-01-01 00:00 UTC) - Duration::NANOSECOND)
+        let err = Version::arrival(ts("1970-01-01T00:00Z") - SignedDuration::from_nanos(1))
             .unwrap_err()
             .to_string();
         assert!(err.contains("epoch"), "{err}");
@@ -759,16 +767,14 @@ mod tests {
 
     #[test]
     fn a_scope_derived_from_an_interval_uses_the_local_month() {
-        use time::macros::datetime;
+        use crate::ts;
 
         // 23:00 UTC on 31 July is already 1 August in Berlin, and the market
         // works in local time.
         let july =
-            VersionScope::for_interval(OPERATOR, datetime!(2026-07-31 20:00 UTC), Sparte::Strom)
-                .unwrap();
+            VersionScope::for_interval(OPERATOR, ts("2026-07-31T20:00Z"), Sparte::Strom).unwrap();
         let august =
-            VersionScope::for_interval(OPERATOR, datetime!(2026-07-31 23:00 UTC), Sparte::Strom)
-                .unwrap();
+            VersionScope::for_interval(OPERATOR, ts("2026-07-31T23:00Z"), Sparte::Strom).unwrap();
 
         assert_eq!(july.period(), "2026-07");
         assert_eq!(august.period(), "2026-08");
@@ -776,7 +782,7 @@ mod tests {
 
     #[test]
     fn the_gas_bilanzierungsmonat_is_cut_at_the_gastag_boundary() {
-        use time::macros::datetime;
+        use crate::ts;
 
         // EDI@Energy Allgemeine Festlegungen v6.1c Kap. 3.1: the gas
         // Bilanzierungsmonat Juni 2021 covers 01.06 06:00 to 01.07 06:00, so the
@@ -784,7 +790,7 @@ mod tests {
         //
         // 01:00 UTC on 1 March is 02:00 local — March by the calendar, still the
         // February Gastag.
-        let early = datetime!(2026-03-01 1:00 UTC);
+        let early = ts("2026-03-01T01:00Z");
         assert_eq!(
             VersionScope::for_interval(OPERATOR, early, Sparte::Strom)
                 .unwrap()
@@ -799,7 +805,7 @@ mod tests {
         );
 
         // Past 06:00 local the two agree again.
-        let later = datetime!(2026-03-01 6:00 UTC);
+        let later = ts("2026-03-01T06:00Z");
         for sparte in [Sparte::Strom, Sparte::Gas] {
             assert_eq!(
                 VersionScope::for_interval(OPERATOR, later, sparte)
@@ -812,13 +818,13 @@ mod tests {
 
     #[test]
     fn a_correctly_scoped_gas_delivery_is_accepted() {
-        use time::macros::datetime;
+        use crate::ts;
 
         // Checked against the calendar month instead, a producer deriving the
         // real gas Bilanzierungsmonat has its delivery refused at the write while
         // one deriving the calendar month is accepted: the wrong rule, enforced
         // firmly.
-        let early = datetime!(2026-03-01 1:00 UTC);
+        let early = ts("2026-03-01T01:00Z");
         let correct = VersionScope::for_interval(OPERATOR, early, Sparte::Gas).unwrap();
         assert!(correct.covers(early, Sparte::Gas));
 
@@ -833,11 +839,11 @@ mod tests {
 
     #[test]
     fn every_version_of_one_interval_derives_the_same_scope() {
-        use time::macros::datetime;
+        use crate::ts;
 
         // The property resolution depends on: when the correction was delivered
         // is irrelevant, because the scope comes from the interval.
-        let interval = datetime!(2026-07-20 06:00 UTC);
+        let interval = ts("2026-07-20T06:00Z");
         for sparte in [Sparte::Strom, Sparte::Gas] {
             let original = VersionScope::for_interval(OPERATOR, interval, sparte).unwrap();
             let correction = VersionScope::for_interval(OPERATOR, interval, sparte).unwrap();
@@ -847,33 +853,32 @@ mod tests {
 
     #[test]
     fn a_derived_scope_always_covers_the_interval_it_came_from() {
-        use time::macros::datetime;
+        use crate::ts;
 
         // The invariant the encode-time check rests on, over a year of instants
         // and both boundaries.
-        let mut at = datetime!(2026-01-01 00:00 UTC);
-        let end = datetime!(2027-01-01 00:00 UTC);
+        let mut at = ts("2026-01-01T00:00Z");
+        let end = ts("2027-01-01T00:00Z");
         while at < end {
             for sparte in [Sparte::Strom, Sparte::Gas, Sparte::Waerme, Sparte::Wasser] {
                 let scope = VersionScope::for_interval(OPERATOR, at, sparte).unwrap();
                 assert!(scope.covers(at, sparte), "{at} {sparte} {scope}");
             }
-            at += time::Duration::hours(5);
+            at += jiff::SignedDuration::from_hours(5);
         }
     }
 
     #[test]
     fn covers_accepts_only_intervals_in_the_scope_month() {
-        use time::macros::datetime;
+        use crate::ts;
 
         let july =
-            VersionScope::for_interval(OPERATOR, datetime!(2026-07-20 00:00 UTC), Sparte::Strom)
-                .unwrap();
-        assert!(july.covers(datetime!(2026-07-01 00:00 UTC), Sparte::Strom));
-        assert!(july.covers(datetime!(2026-07-31 20:00 UTC), Sparte::Strom));
-        assert!(!july.covers(datetime!(2026-08-01 00:00 UTC), Sparte::Strom));
+            VersionScope::for_interval(OPERATOR, ts("2026-07-20T00:00Z"), Sparte::Strom).unwrap();
+        assert!(july.covers(ts("2026-07-01T00:00Z"), Sparte::Strom));
+        assert!(july.covers(ts("2026-07-31T20:00Z"), Sparte::Strom));
+        assert!(!july.covers(ts("2026-08-01T00:00Z"), Sparte::Strom));
         // Local, not UTC: this instant is already August in Berlin.
-        assert!(!july.covers(datetime!(2026-07-31 23:00 UTC), Sparte::Strom));
+        assert!(!july.covers(ts("2026-07-31T23:00Z"), Sparte::Strom));
     }
 
     #[test]

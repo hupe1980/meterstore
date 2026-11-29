@@ -50,15 +50,16 @@
 
 use std::path::Path;
 
+use crate::ts;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::testkit::{MeteringWorkload, Oracle, TestHarness};
 use rust_decimal::Decimal;
 use testcontainers::core::{Mount, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// Printed last by every script, so waiting on it is deterministic.
 ///
@@ -154,7 +155,7 @@ async fn archived(workload: MeteringWorkload) -> (TestHarness, meterstore::Meter
     let (from, to) = workload.range();
 
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -167,7 +168,7 @@ async fn archived(workload: MeteringWorkload) -> (TestHarness, meterstore::Meter
 
     store
         .admin()
-        .archive(to + Duration::days(2), 64)
+        .archive(to + SignedDuration::from_hours(24 * 2), 64)
         .await
         .expect("archive");
     assert!(
@@ -393,7 +394,7 @@ async fn duckdb_grouping_a_gas_lastgang_agrees_with_the_gastag() {
     // two calendars disagree about *which* day is long, so an expression that
     // merely shifted by a fixed six hours would pass everywhere else and fail
     // here.
-    let workload = MeteringWorkload::new(datetime!(2026-10-23 00:00 UTC))
+    let workload = MeteringWorkload::new(ts("2026-10-23T00:00Z"))
         .seed(0x9A5)
         .sparte(metering::series::interval::Sparte::Gas)
         .malo_ids(2)
@@ -476,13 +477,13 @@ async fn a_foreign_engine_can_read_the_audit_trail() {
     // person during an investigation, and this crate tells operators to point
     // Spark, Trino and DuckDB at these files directly.
     //
-    // `ProvenanceEntry::occurred_at` is a `time::OffsetDateTime`, whose own serde
-    // impl lands as `[2026,208,6,0,0,0,0,0,0]` unless `serde-human-readable` is
-    // on somewhere in the graph — unreadable, and worse, decided by feature
-    // unification rather than by any crate with an opinion. `delivery` states
-    // it on the field, as RFC 3339, and this is the assertion that the result is
-    // genuinely portable: an engine that has never heard of `time` parses the
-    // timestamp as a timestamp. If it ever fails, that formatter moved.
+    // `ProvenanceEntry::occurred_at` is a `jiff::Timestamp`, whose own serde
+    // impl exists only where some crate in the graph enables `jiff/serde` — a
+    // stored spelling decided by feature unification rather than by any crate
+    // with an opinion. `delivery` states it on the field, as RFC 3339, and this
+    // is the assertion that the result is genuinely portable: an engine that
+    // has never heard of `jiff` parses the timestamp as a timestamp. If it ever
+    // fails, that formatter moved.
     let workload = MeteringWorkload::new(START)
         .seed(0xA0D17)
         .malo_ids(1)
@@ -504,7 +505,7 @@ async fn a_foreign_engine_can_read_the_audit_trail() {
     .await;
 
     // The header plus at least one entry, and the timestamp survived a cast to
-    // TIMESTAMPTZ — which the tuple form could not have.
+    // TIMESTAMPTZ.
     assert!(rows.len() > 1, "no provenance entries came back: {rows:?}");
     let first = &rows[1];
     assert!(

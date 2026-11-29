@@ -27,6 +27,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::ts;
+use jiff::Timestamp;
 use metering::Resolution;
 use metering::series::interval::{MeterInterval, QualityFlag, Sparte};
 use metering::series::reading::MeterReading;
@@ -40,8 +42,6 @@ use meterstore::encode::{
     readings_to_record_batch, to_record_batch,
 };
 use rust_decimal::Decimal;
-use time::OffsetDateTime;
-use time::macros::datetime;
 
 /// The columns whose spelling is a vocabulary, in the order a file lists them.
 const COLUMNS: [&str; 8] = [
@@ -57,7 +57,7 @@ const COLUMNS: [&str; 8] = [
 
 /// Mid-month and midday, so the electricity and gas Bilanzierungsmonat agree and
 /// a row may carry either commodity under one version scope.
-const AT: OffsetDateTime = datetime!(2026-07-15 12:00 UTC);
+const AT: Timestamp = Timestamp::constant(1784116800, 0); // 2026-07-15T12:00Z
 
 type Row = BTreeMap<String, Option<String>>;
 
@@ -162,7 +162,7 @@ fn every_provenance() -> Vec<ProvenanceEntry> {
         .iter()
         .enumerate()
         .map(|(i, event_type)| ProvenanceEntry {
-            occurred_at: datetime!(2026-07-16 06:00 UTC) + time::Duration::seconds(i as i64),
+            occurred_at: ts("2026-07-16T06:00Z") + jiff::SignedDuration::from_secs(i as i64),
             event_type: *event_type,
             actor: format!("actor-{i}"),
             note: (i % 2 == 0).then(|| format!("note {i}")),
@@ -270,7 +270,7 @@ fn series_of(shape: &Shape) -> StoredSeries {
         vec![
             MeterInterval::new(
                 AT,
-                AT + time::Duration::minutes(15),
+                AT + jiff::SignedDuration::from_mins(15),
                 Decimal::new(1234, 3),
                 shape.quality,
             )

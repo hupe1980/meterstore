@@ -15,11 +15,14 @@
 
 use std::sync::Arc;
 
+use crate::ts;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent};
 use iceberg_catalog_sql::{
     SQL_CATALOG_PROP_BIND_STYLE, SQL_CATALOG_PROP_URI, SQL_CATALOG_PROP_WAREHOUSE, SqlBindStyle,
     SqlCatalogBuilder,
 };
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use metering::QualityFlag;
 use metering::series::interval::{Sparte, Unit};
 use metering::series::reading::MeterReading;
@@ -30,11 +33,9 @@ use meterstore::encode::StoredReadings;
 use meterstore::hot::PostgresHot;
 use meterstore::tiering::store::{ColdStore, HotStore};
 use rust_decimal::Decimal;
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
 const TABLE: &str = "meter_reads_versions";
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 const MALO: &str = "12345678905";
 /// The Messlokation the register belongs to.
 ///
@@ -89,7 +90,7 @@ async fn point_store_with(config: TableConfig) -> (meterstore::MeterStore, tempf
 
     let config = config
         .time_model(TimeModel::Point)
-        .settlement_lag(Duration::days(1))
+        .settlement_lag(SignedDuration::from_hours(24))
         .build()
         .expect("config");
 
@@ -109,25 +110,24 @@ async fn point_store_with(config: TableConfig) -> (meterstore::MeterStore, tempf
         .expect("store");
 
     store.admin().create_tables().await.expect("tables");
-    hot.ensure_partitions(TABLE, START, START + Duration::days(3), Duration::DAY)
-        .await
-        .expect("partitions");
+    hot.ensure_partitions(
+        TABLE,
+        START,
+        START + SignedDuration::from_hours(24 * 3),
+        SignedDuration::from_hours(24),
+    )
+    .await
+    .expect("partitions");
     (store, warehouse)
 }
 
 /// `count` quarter-hourly register readings, climbing by `step` each time.
-fn zsg(first: OffsetDateTime, count: i64, start_value: i64, step: i64) -> StoredReadings {
+fn zsg(first: Timestamp, count: i64, start_value: i64, step: i64) -> StoredReadings {
     zsg_at(MELO, first, count, start_value, step)
 }
 
 /// [`zsg`] for a named Messlokation.
-fn zsg_at(
-    melo: &str,
-    first: OffsetDateTime,
-    count: i64,
-    start_value: i64,
-    step: i64,
-) -> StoredReadings {
+fn zsg_at(melo: &str, first: Timestamp, count: i64, start_value: i64, step: i64) -> StoredReadings {
     zsg_register(melo, "1-0:1.8.0", first, count, start_value, step)
 }
 
@@ -135,14 +135,14 @@ fn zsg_at(
 fn zsg_register(
     melo: &str,
     obis: &str,
-    first: OffsetDateTime,
+    first: Timestamp,
     count: i64,
     start_value: i64,
     step: i64,
 ) -> StoredReadings {
     let readings: Vec<MeterReading> = (0..count)
         .map(|i| MeterReading {
-            at: first + Duration::minutes(15 * i),
+            at: first + SignedDuration::from_mins(15 * i),
             value: Decimal::new(start_value + step * i, 0),
             quality: QualityFlag::Measured,
             obis_code: None,
@@ -165,7 +165,7 @@ fn zsg_register(
                 .expect("scope"),
             meterstore::Version::new(20_260_720_000_001).expect("version"),
         ),
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     )
     .with_melo_id(melo.parse().expect("a valid MeLo-ID"))
     .at_cadence(metering::Resolution::QUARTER_HOUR)
@@ -185,7 +185,7 @@ async fn a_zaehlerstandsgang_round_trips_as_the_domain_type() {
     let back = store
         .readings(MALO)
         .expect("a point table")
-        .range(START, START + Duration::days(1))
+        .range(START, START + SignedDuration::from_hours(24))
         .deliveries()
         .await
         .expect("typed read");
@@ -242,7 +242,7 @@ async fn a_zaehlerstandsgang_tiers_like_everything_else() {
         .await
         .expect("day one");
     store
-        .append_readings(&[zsg(START + Duration::days(1), 96, 100_285, 3)])
+        .append_readings(&[zsg(START + SignedDuration::from_hours(24), 96, 100_285, 3)])
         .await
         .expect("day two");
 
@@ -250,12 +250,12 @@ async fn a_zaehlerstandsgang_tiers_like_everything_else() {
     // closes exactly the first window.
     store
         .admin()
-        .archive(START + Duration::days(2), 4)
+        .archive(START + SignedDuration::from_hours(24 * 2), 4)
         .await
         .expect("archive");
     assert_eq!(
         store.watermark().await.expect("watermark").get(),
-        START + Duration::days(1),
+        START + SignedDuration::from_hours(24),
         "the first day moved to Iceberg"
     );
 
@@ -275,7 +275,7 @@ async fn a_zaehlerstandsgang_tiers_like_everything_else() {
     let all = store
         .readings(MALO)
         .expect("a point table")
-        .range(START, START + Duration::days(2))
+        .range(START, START + SignedDuration::from_hours(24 * 2))
         .deliveries()
         .await
         .expect("typed read across the boundary");
@@ -318,7 +318,7 @@ async fn the_two_shapes_cannot_be_confused() {
         store
             .series(MALO)
             .expect("parses")
-            .range(START, START + Duration::days(1))
+            .range(START, START + SignedDuration::from_hours(24))
             .collect()
             .await
             .is_err(),
@@ -356,7 +356,7 @@ fn interval_series() -> meterstore::encode::StoredSeries {
         vec![
             metering::series::interval::MeterInterval::new(
                 START,
-                START + Duration::minutes(15),
+                START + SignedDuration::from_mins(15),
                 Decimal::new(3, 0),
                 QualityFlag::Measured,
             )
@@ -368,7 +368,7 @@ fn interval_series() -> meterstore::encode::StoredSeries {
             message_ref: None,
             sender_mp_id: "9900000000003".parse().expect("a valid Marktpartner-ID"),
         },
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     );
     series.resolution = Some(metering::Resolution::QUARTER_HOUR);
 
@@ -379,7 +379,7 @@ fn interval_series() -> meterstore::encode::StoredSeries {
                 .expect("scope"),
             meterstore::Version::new(20_260_720_000_001).expect("version"),
         ),
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     )
 }
 
@@ -412,7 +412,7 @@ async fn two_messlokationen_under_one_marktlokation_are_two_registers() {
     let back = store
         .readings(MALO)
         .expect("a point table")
-        .range(START, START + Duration::days(1))
+        .range(START, START + SignedDuration::from_hours(24))
         .deliveries()
         .await
         .expect("typed read");
@@ -488,7 +488,7 @@ async fn corrections_still_supersede_within_one_messlokation() {
     let back = store
         .readings(MALO)
         .expect("a point table")
-        .range(START, START + Duration::hours(1))
+        .range(START, START + SignedDuration::from_hours(1))
         .deliveries()
         .await
         .expect("typed read");
@@ -524,7 +524,7 @@ async fn a_late_correction_reconciles_per_messlokation() {
 
     store
         .admin()
-        .archive(START + Duration::days(2), 4)
+        .archive(START + SignedDuration::from_hours(24 * 2), 4)
         .await
         .expect("archive");
     assert!(
@@ -548,7 +548,7 @@ async fn a_late_correction_reconciles_per_messlokation() {
     let back = store
         .readings(MALO)
         .expect("a point table")
-        .range(START, START + Duration::hours(1))
+        .range(START, START + SignedDuration::from_hours(1))
         .deliveries()
         .await
         .expect("typed read");
@@ -666,7 +666,7 @@ async fn completeness_reports_a_row_per_meter() {
         .expect("the second, four short");
 
     let report = store
-        .completeness(START, START + Duration::days(1))
+        .completeness(START, START + SignedDuration::from_hours(24))
         .await
         .expect("completeness");
 
@@ -687,12 +687,8 @@ async fn completeness_reports_a_row_per_meter() {
             "SELECT melo_id, missing FROM {}('{}', '{}') ORDER BY melo_id",
             meterstore::session::CompletenessFunction::NAME,
             // Instants: a bare date is the start of that day in Berlin.
-            START
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap(),
-            (START + Duration::days(1))
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap(),
+            START,
+            START + SignedDuration::from_hours(24),
         ))
         .await
         .expect("query")
@@ -725,7 +721,7 @@ async fn the_current_meter_reading_is_one_row_not_a_history() {
         .expect("latest")
         .expect("the meter has been read");
 
-    assert_eq!(latest.at, START + Duration::minutes(15 * 95));
+    assert_eq!(latest.at, START + SignedDuration::from_mins(15 * 95));
     assert_eq!(latest.value, Decimal::new(100_000 + 3 * 95, 0));
 }
 
@@ -750,7 +746,7 @@ async fn a_register_read_narrows_to_one_meter() {
         let one = query()
             .melo(melo)
             .expect("melo")
-            .range(START, START + Duration::hours(1))
+            .range(START, START + SignedDuration::from_hours(1))
             .collect()
             .await
             .expect("collect")
@@ -767,7 +763,7 @@ async fn a_register_read_narrows_to_one_meter() {
 
     // And an unnarrowed fold is refused rather than silently interleaved.
     let err = query()
-        .range(START, START + Duration::hours(1))
+        .range(START, START + SignedDuration::from_hours(1))
         .collect()
         .await
         .unwrap_err()
@@ -777,7 +773,7 @@ async fn a_register_read_narrows_to_one_meter() {
 
     // The unfolded shape is still available, because an audit trail wants it.
     let both = query()
-        .range(START, START + Duration::hours(1))
+        .range(START, START + SignedDuration::from_hours(1))
         .deliveries()
         .await
         .expect("deliveries");
@@ -792,7 +788,7 @@ async fn a_register_read_resolves_corrections_and_spans_the_boundary() {
     store
         .append_readings(&[
             zsg(START, 96, 100_000, 3),
-            zsg(START + Duration::DAY, 96, 100_288, 3),
+            zsg(START + SignedDuration::from_hours(24), 96, 100_288, 3),
         ])
         .await
         .expect("append");
@@ -816,7 +812,7 @@ async fn a_register_read_resolves_corrections_and_spans_the_boundary() {
         .expect("a point table")
         .melo(MELO)
         .expect("melo")
-        .range(START, START + Duration::days(2))
+        .range(START, START + SignedDuration::from_hours(24 * 2))
         .collect()
         .await
         .expect("collect")
@@ -839,7 +835,7 @@ async fn a_register_read_resolves_corrections_and_spans_the_boundary() {
         .expect("a point table")
         .melo(MELO)
         .expect("melo")
-        .range(START, START + Duration::days(2))
+        .range(START, START + SignedDuration::from_hours(24 * 2))
         .quality_in(&[QualityFlag::Measured])
         .values()
         .await
@@ -965,10 +961,13 @@ async fn below_the_boundary(store: &meterstore::MeterStore) {
             TABLE,
             meterstore::tiering::store::stream_of(Vec::new()),
             meterstore::tiering::store::WriteHints::default(),
-            meterstore::watermark::ArchivalWindow::new(START, START + Duration::DAY)
-                .expect("window"),
-            Duration::DAY,
-            START + Duration::DAY,
+            meterstore::watermark::ArchivalWindow::new(
+                START,
+                START + SignedDuration::from_hours(24),
+            )
+            .expect("window"),
+            SignedDuration::from_hours(24),
+            START + SignedDuration::from_hours(24),
         )
         .await
         .expect("boundary");
@@ -1067,7 +1066,7 @@ async fn single_tier_point_batches_use_the_reading_instant() {
     h.seed_watermark(START).await.unwrap();
     let store = h.store().await.unwrap();
     // One register delivery contains instants immediately before and exactly at the boundary.
-    let mixed = zsg(START - Duration::minutes(15), 2, 100_000, 3);
+    let mixed = zsg(START - SignedDuration::from_mins(15), 2, 100_000, 3);
     for _ in 0..2 {
         let error = store
             .append_readings(std::slice::from_ref(&mixed))
@@ -1107,7 +1106,7 @@ async fn point_replays_compare_selected_quality_and_unit_in_both_tiers() {
         if cold {
             store
                 .admin()
-                .archive(START + Duration::days(2), 4)
+                .archive(START + SignedDuration::from_hours(24 * 2), 4)
                 .await
                 .unwrap();
             assert!(START < store.watermark().await.unwrap().get());

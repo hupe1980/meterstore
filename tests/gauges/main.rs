@@ -7,14 +7,14 @@
 
 #![cfg(feature = "testkit")]
 
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::config::TableConfig;
 use meterstore::testkit::{MeteringWorkload, TestHarness};
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// One in-memory provider for the process, installed before anything records.
 fn telemetry() -> &'static (SdkMeterProvider, InMemoryMetricExporter) {
@@ -104,10 +104,15 @@ async fn store_for(
     store
         .admin()
         .hot_store()
-        .ensure_partitions(&table, START, START + Duration::days(4), step)
+        .ensure_partitions(
+            &table,
+            START,
+            START + SignedDuration::from_hours(24 * 4),
+            step,
+        )
         .await
         .expect("partitions");
-    h.seed_watermark_for(&table, START, Duration::DAY)
+    h.seed_watermark_for(&table, START, SignedDuration::from_hours(24))
         .await
         .expect("boundary, cut on a one-day step");
     store
@@ -122,8 +127,8 @@ async fn the_lag_gauge_rises_while_archival_fails() {
     let failing = store_for(
         &h,
         TableConfig::new(table)
-            .settlement_lag(Duration::DAY)
-            .archival_step(Duration::hours(12))
+            .settlement_lag(SignedDuration::from_hours(24))
+            .archival_step(SignedDuration::from_hours(12))
             .build()
             .expect("config"),
     )
@@ -131,23 +136,23 @@ async fn the_lag_gauge_rises_while_archival_fails() {
 
     failing
         .admin()
-        .archive(START + Duration::days(2), 1)
+        .archive(START + SignedDuration::from_hours(24 * 2), 1)
         .await
         .expect_err("the step does not match");
     assert_eq!(
         value("meterstore.tiering.watermark_lag", table),
-        Some(Duration::days(2).whole_seconds() as u64),
+        Some(SignedDuration::from_hours(24 * 2).as_secs() as u64),
         "recorded on a failing run"
     );
 
     failing
         .admin()
-        .archive(START + Duration::days(3), 1)
+        .archive(START + SignedDuration::from_hours(24 * 3), 1)
         .await
         .expect_err("still failing");
     assert_eq!(
         value("meterstore.tiering.watermark_lag", table),
-        Some(Duration::days(3).whole_seconds() as u64),
+        Some(SignedDuration::from_hours(24 * 3).as_secs() as u64),
         "the lag keeps rising through the outage it exists to show"
     );
     assert!(
@@ -167,7 +172,7 @@ async fn a_healthy_run_reads_as_healthy() {
     let store = store_for(
         &h,
         TableConfig::new(table)
-            .settlement_lag(Duration::DAY)
+            .settlement_lag(SignedDuration::from_hours(24))
             .build()
             .expect("config"),
     )
@@ -185,7 +190,7 @@ async fn a_healthy_run_reads_as_healthy() {
     .expect("ingest");
     store
         .admin()
-        .archive(START + Duration::days(3), 4)
+        .archive(START + SignedDuration::from_hours(24 * 3), 4)
         .await
         .expect("archive");
 
@@ -195,7 +200,7 @@ async fn a_healthy_run_reads_as_healthy() {
     assert_eq!(value("meterstore.archival.deferred", table), None);
     assert_eq!(
         value("meterstore.tiering.watermark_lag", table),
-        Some(Duration::DAY.whole_seconds() as u64)
+        Some(SignedDuration::from_hours(24).as_secs() as u64)
     );
 }
 
@@ -210,7 +215,7 @@ async fn a_replica_that_loses_the_lease_still_records_lag() {
     let store = store_for(
         &h,
         TableConfig::new(table)
-            .settlement_lag(Duration::DAY)
+            .settlement_lag(SignedDuration::from_hours(24))
             .build()
             .expect("config"),
     )
@@ -225,13 +230,13 @@ async fn a_replica_that_loses_the_lease_still_records_lag() {
         .expect("free");
     let outcome = store
         .admin()
-        .archive(START + Duration::days(3), 1)
+        .archive(START + SignedDuration::from_hours(24 * 3), 1)
         .await
         .expect("a contended run is not a failure");
     assert!(outcome.iter().all(|o| o.lease_contended), "{outcome:?}");
     assert_eq!(
         value("meterstore.tiering.watermark_lag", table),
-        Some(Duration::days(3).whole_seconds() as u64)
+        Some(SignedDuration::from_hours(24 * 3).as_secs() as u64)
     );
     held.release().await.expect("release");
 }
@@ -245,7 +250,7 @@ async fn a_plan_short_a_reclaimed_window_is_counted_where_it_happened() {
     let store = store_for(
         &h,
         TableConfig::new(table)
-            .settlement_lag(Duration::DAY)
+            .settlement_lag(SignedDuration::from_hours(24))
             .build()
             .expect("config"),
     )
@@ -253,7 +258,7 @@ async fn a_plan_short_a_reclaimed_window_is_counted_where_it_happened() {
     let first = PartitionId::new(table, START);
     h.hot().detach_partition(&first).await.expect("detach");
     h.hot()
-        .drop_partition(&first, START + Duration::DAY)
+        .drop_partition(&first, START + SignedDuration::from_hours(24))
         .await
         .expect("drop");
     assert_eq!(value("meterstore.tiering.boundary_moved", table), None);

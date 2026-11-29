@@ -22,15 +22,16 @@ async fn collect_stream(stream: BatchStream) -> Vec<datafusion::arrow::array::Re
 }
 use meterstore::watermark::TieringWatermark;
 
+use crate::ts;
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::delivery::MeasurementSource;
 use sqlx::{PgPool, Row};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
 const TABLE: &str = "readings";
-const D20: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
-const D21: OffsetDateTime = datetime!(2026-07-21 00:00 UTC);
-const D22: OffsetDateTime = datetime!(2026-07-22 00:00 UTC);
+const D20: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
+const D21: Timestamp = Timestamp::constant(1784592000, 0); // 2026-07-21T00:00Z
+const D22: Timestamp = Timestamp::constant(1784678400, 0); // 2026-07-22T00:00Z
 
 /// A running Postgres plus a prepared hot table.
 struct Harness {
@@ -69,7 +70,7 @@ impl Harness {
     /// The provenance payload is produced by serializing a real
     /// `MeasurementSource`, never hand-written: a literal fixture would silently
     /// drift from the actual representation.
-    async fn insert_readings(&self, start: OffsetDateTime, count: i64) {
+    async fn insert_readings(&self, start: Timestamp, count: i64) {
         let source = MeasurementSource::Mscons {
             pid: 13_005,
             message_ref: None,
@@ -78,7 +79,7 @@ impl Harness {
         let source_detail = serde_json::to_string(&source).expect("serialize source");
 
         for i in 0..count {
-            let from = start + Duration::minutes(15 * i);
+            let from = start + SignedDuration::from_mins(15 * i);
             sqlx::query(
                 r#"INSERT INTO readings
                    (malo_id, melo_id, obis_code, sparte, "from", "to", value, unit,
@@ -90,8 +91,8 @@ impl Harness {
             .bind("12345678905")
             .bind(Some("DE0001234567890123456789012345678"))
             .bind(meterstore::canonical_obis("1-0:1.8.0").unwrap())
-            .bind(from)
-            .bind(from + Duration::minutes(15))
+            .bind(crate::Pg(from))
+            .bind(crate::Pg(from + SignedDuration::from_mins(15)))
             .bind(rust_decimal::Decimal::new(1_234_567, 6))
             .bind(metering::QualityFlag::Measured.as_str())
             .bind(Some("PT15M"))
@@ -100,7 +101,7 @@ impl Harness {
             .bind(Some("[]"))
             .bind(rust_decimal::Decimal::new(20_260_727_000_001, 0))
             .bind("9900000000003:2026-07")
-            .bind(datetime!(2026-07-27 06:00 UTC))
+            .bind(crate::Pg(ts("2026-07-27T06:00Z")))
             .execute(self.pool())
             .await
             .expect("insert reading");
@@ -141,7 +142,7 @@ async fn creates_partitions_across_a_range() {
 
     let created = h
         .hot
-        .ensure_partitions(TABLE, D20, D22, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D22, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -156,12 +157,12 @@ async fn ensure_partitions_is_idempotent() {
 
     let first = h
         .hot
-        .ensure_partitions(TABLE, D20, D22, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D22, SignedDuration::from_hours(24))
         .await
         .unwrap();
     let second = h
         .hot
-        .ensure_partitions(TABLE, D20, D22, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D22, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -176,7 +177,12 @@ async fn partition_bounds_are_aligned_regardless_of_the_requested_start() {
     let h = Harness::start().await;
 
     h.hot
-        .ensure_partitions(TABLE, datetime!(2026-07-20 13:47 UTC), D21, Duration::DAY)
+        .ensure_partitions(
+            TABLE,
+            ts("2026-07-20T13:47Z"),
+            D21,
+            SignedDuration::from_hours(24),
+        )
         .await
         .unwrap();
 
@@ -187,7 +193,7 @@ async fn partition_bounds_are_aligned_regardless_of_the_requested_start() {
 async fn rows_route_to_the_partition_covering_their_interval() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D22, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D22, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -209,7 +215,7 @@ async fn insert_fails_when_no_partition_covers_the_interval() {
     // degrade, it stops writes outright.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -220,8 +226,8 @@ async fn insert_fails_when_no_partition_covers_the_interval() {
            VALUES ('1','1-0:1.8.0','STROM',$1,$2,1.0,'KWH','MEASURED','MSCONS',1,
                    '9900000000003:2026-07',$1,CAST(($1 AT TIME ZONE 'Europe/Berlin') AS DATE))"#,
     )
-    .bind(D22)
-    .bind(D22 + Duration::minutes(15))
+    .bind(crate::Pg(D22))
+    .bind(crate::Pg(D22 + SignedDuration::from_mins(15)))
     .execute(h.pool())
     .await;
 
@@ -232,7 +238,7 @@ async fn insert_fails_when_no_partition_covers_the_interval() {
 async fn detach_hides_rows_from_the_parent_but_keeps_them_readable() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 8).await;
@@ -272,7 +278,7 @@ async fn a_scan_reaching_below_what_was_reclaimed_says_so() {
     // that the store remembers dropping this one.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 8).await;
@@ -307,7 +313,7 @@ async fn a_scan_above_what_was_reclaimed_is_untouched() {
     // for nothing the tier gave away.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D22, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D22, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D21, 8).await;
@@ -340,7 +346,7 @@ async fn detaching_an_already_detached_partition_is_a_no_op() {
     // the window it started.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 8).await;
@@ -381,7 +387,7 @@ async fn a_partition_being_archived_is_still_readable_through_the_query_path() {
     // nothing reporting it.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 8).await;
@@ -418,7 +424,7 @@ async fn a_detached_window_the_scan_does_not_ask_for_is_not_read_twice() {
     // that is still waiting to be dropped.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D22, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D22, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 8).await;
@@ -510,7 +516,7 @@ async fn detached_partition_survives_as_an_orphan() {
     // The crash window between the cold commit and the drop.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 4).await;
@@ -576,7 +582,7 @@ async fn creating_a_partition_does_not_block_on_a_reader() {
         .await
         .expect("postgres");
     let database = meterstore::Database::connect(&url).await.expect("database");
-    let hot = PostgresHot::new(database).ddl_lock_timeout(Duration::seconds(2));
+    let hot = PostgresHot::new(database).ddl_lock_timeout(SignedDuration::from_secs(2));
     hot.create_table(TABLE).await.expect("create table");
 
     let reader = HoldingAccessShare::on(&url, TABLE).await;
@@ -586,7 +592,7 @@ async fn creating_a_partition_does_not_block_on_a_reader() {
     // two-second DDL lock timeout and come back `LockTimeout` — the reader is not
     // released until afterwards, so there is no third outcome to be lucky about.
     let made = hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .expect("a reader must not be able to block partition creation");
     assert_eq!(made.len(), 1);
@@ -637,9 +643,9 @@ async fn a_detach_that_cannot_get_its_lock_reports_a_lock_timeout() {
         .await
         .expect("postgres");
     let database = meterstore::Database::connect(&url).await.expect("database");
-    let hot = PostgresHot::new(database).ddl_lock_timeout(Duration::milliseconds(250));
+    let hot = PostgresHot::new(database).ddl_lock_timeout(SignedDuration::from_millis(250));
     hot.create_table(TABLE).await.expect("create table");
-    hot.ensure_partitions(TABLE, D20, D21, Duration::DAY)
+    hot.ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -673,10 +679,10 @@ async fn a_created_partition_carries_its_bounds_and_no_redundant_check() {
     // remains.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
-    let name = PartitionId::new(TABLE, D20).relation_name().unwrap();
+    let name = PartitionId::new(TABLE, D20).relation_name();
 
     let bound: Option<String> = sqlx::query_scalar(
         "SELECT pg_get_expr(c.relpartbound, c.oid)
@@ -738,7 +744,7 @@ async fn a_created_partition_carries_its_bounds_and_no_redundant_check() {
 async fn attached_partitions_are_not_reported_as_orphans() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D22, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D22, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -749,7 +755,7 @@ async fn attached_partitions_are_not_reported_as_orphans() {
 async fn scan_returns_the_storage_schema_in_merge_key_order() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 3).await;
@@ -790,7 +796,7 @@ async fn scan_returns_the_storage_schema_in_merge_key_order() {
 async fn scanning_an_empty_partition_yields_no_batches() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -815,7 +821,7 @@ async fn purge_creates_no_dead_tuples() {
     // data would leave one dead tuple per row for autovacuum to clean up.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 96).await;
@@ -842,7 +848,7 @@ async fn purge_creates_no_dead_tuples() {
 async fn drop_is_idempotent() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -861,7 +867,7 @@ async fn a_pinned_reader_keeps_its_partition_and_the_boundary_stays_put() {
     // against must not move either.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 96).await;
@@ -871,7 +877,7 @@ async fn a_pinned_reader_keeps_its_partition_and_the_boundary_stays_put() {
 
     let pin = h
         .hot
-        .pin_reader(TABLE, D20, OffsetDateTime::now_utc() + Duration::HOUR)
+        .pin_reader(TABLE, D20, Timestamp::now() + SignedDuration::from_hours(1))
         .await
         .unwrap()
         .expect("PostgreSQL pins");
@@ -905,14 +911,14 @@ async fn a_pin_at_or_above_the_window_does_not_keep_it() {
     // for, reached by a different road.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
     let partition = PartitionId::new(TABLE, D20);
     h.hot.detach_partition(&partition).await.unwrap();
     h.hot
-        .pin_reader(TABLE, D21, OffsetDateTime::now_utc() + Duration::HOUR)
+        .pin_reader(TABLE, D21, Timestamp::now() + SignedDuration::from_hours(1))
         .await
         .unwrap()
         .expect("PostgreSQL pins");
@@ -933,14 +939,14 @@ async fn an_expired_pin_stops_holding_the_floor() {
     // in the transaction that needs the answer.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
     let partition = PartitionId::new(TABLE, D20);
     h.hot.detach_partition(&partition).await.unwrap();
     h.hot
-        .pin_reader(TABLE, D20, OffsetDateTime::now_utc() - Duration::seconds(1))
+        .pin_reader(TABLE, D20, Timestamp::now() - SignedDuration::from_secs(1))
         .await
         .unwrap()
         .expect("PostgreSQL pins");
@@ -964,7 +970,7 @@ async fn a_non_canonical_obis_code_is_rejected_at_the_write() {
     // silent resolution failure into an immediate write failure.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -977,8 +983,8 @@ async fn a_non_canonical_obis_code_is_rejected_at_the_write() {
                        '9900000000003:2026-07',$2,CAST(($2 AT TIME ZONE 'Europe/Berlin') AS DATE))"#,
         )
         .bind(bad)
-        .bind(D20)
-        .bind(D20 + Duration::minutes(15))
+        .bind(crate::Pg(D20))
+        .bind(crate::Pg(D20 + SignedDuration::from_mins(15)))
         .execute(h.pool())
         .await;
 
@@ -992,7 +998,7 @@ async fn a_storage_group_that_carries_information_is_accepted() {
     // historical billing period, say — and must survive.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -1003,8 +1009,8 @@ async fn a_storage_group_that_carries_information_is_accepted() {
            VALUES ('1','1-0:1.8.0*1','STROM',$1,$2,1.0,'KWH','MEASURED','MSCONS',1,
                    '9900000000003:2026-07',$1,CAST(($1 AT TIME ZONE 'Europe/Berlin') AS DATE))"#,
     )
-    .bind(D20)
-    .bind(D20 + Duration::minutes(15))
+    .bind(crate::Pg(D20))
+    .bind(crate::Pg(D20 + SignedDuration::from_mins(15)))
     .execute(h.pool())
     .await
     .expect("a meaningful storage group must be storable");
@@ -1016,7 +1022,7 @@ async fn quality_is_stored_as_its_stable_code_not_an_integer() {
     // Parquet sees SUBSTITUTED, not an opaque 2 whose meaning lives in our code.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 1).await;
@@ -1041,17 +1047,17 @@ fn default_key() -> Vec<String> {
 }
 
 /// A batch of quarter-hour readings in the storage schema.
-fn batch(start: OffsetDateTime, count: usize, kwh: i64, version: i64) -> RecordBatch {
+fn batch(start: Timestamp, count: usize, kwh: i64, version: i64) -> RecordBatch {
     use meterstore::arrow::array::{Decimal128Array, StringArray, TimestampMicrosecondArray};
     use meterstore::encode::schema;
     use std::sync::Arc;
 
     let schema_ref = schema::storage_schema(&[]);
-    let micros = |t: OffsetDateTime| (t.unix_timestamp_nanos() / 1_000) as i64;
+    let micros = |t: Timestamp| (t.as_nanosecond() / 1_000) as i64;
     let obis = meterstore::canonical_obis("1-0:1.8.0").unwrap();
 
     let froms: Vec<i64> = (0..count)
-        .map(|i| micros(start + Duration::minutes(15 * i as i64)))
+        .map(|i| micros(start + SignedDuration::from_mins(15 * i as i64)))
         .collect();
     let tos: Vec<i64> = froms.iter().map(|f| f + 15 * 60 * 1_000_000).collect();
 
@@ -1085,13 +1091,13 @@ fn batch(start: OffsetDateTime, count: usize, kwh: i64, version: i64) -> RecordB
         Arc::new(meterstore::arrow::array::Date32Array::from(
             (0..count)
                 .map(|i| {
-                    let at = start + Duration::minutes(15 * i as i64);
+                    let at = start + SignedDuration::from_mins(15 * i as i64);
                     let day = meterstore::planner::balancing_day(
                         at,
                         metering::series::interval::Sparte::Strom,
                     )
                     .unwrap();
-                    (day - time::Date::from_ordinal_date(1970, 1).unwrap()).whole_days() as i32
+                    (day.duration_since(jiff::civil::date(1970, 1, 1)).as_hours() / 24) as i32
                 })
                 .collect::<Vec<i32>>(),
         )),
@@ -1106,7 +1112,7 @@ async fn a_redelivered_batch_is_idempotent() {
     // not exceptional, and a store that errors on it cannot be driven by one.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -1134,7 +1140,7 @@ async fn the_same_version_may_not_carry_a_different_value() {
     // means a producer is wrong, and silently keeping either would bury it.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -1179,7 +1185,7 @@ async fn a_range_scan_streams_in_bounded_chunks() {
 
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 25).await;
@@ -1226,7 +1232,7 @@ async fn a_streamed_scan_resumes_at_the_right_place() {
 
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 30).await;
@@ -1267,7 +1273,7 @@ async fn a_streamed_scan_resumes_at_the_right_place() {
 async fn invariant_violations_counts_rows_below_the_watermark() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D22, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D22, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 5).await;
@@ -1296,7 +1302,7 @@ async fn corrections_coexist_with_the_values_they_supersede() {
     // primary key must permit both.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 1).await;
@@ -1309,9 +1315,9 @@ async fn corrections_coexist_with_the_values_they_supersede() {
                    20260728000002,'9900000000003:2026-07',$3,
                    CAST(($1 AT TIME ZONE 'Europe/Berlin') AS DATE))"#,
     )
-    .bind(D20)
-    .bind(D20 + Duration::minutes(15))
-    .bind(datetime!(2026-07-28 06:00 UTC))
+    .bind(crate::Pg(D20))
+    .bind(crate::Pg(D20 + SignedDuration::from_mins(15)))
+    .bind(crate::Pg(ts("2026-07-28T06:00Z")))
     .execute(h.pool())
     .await
     .expect("correction must be insertable alongside the original");
@@ -1319,7 +1325,7 @@ async fn corrections_coexist_with_the_values_they_supersede() {
     assert_eq!(h.row_count().await, 2);
 
     let rows = sqlx::query(r#"SELECT version FROM readings WHERE "from" = $1 ORDER BY version"#)
-        .bind(D20)
+        .bind(crate::Pg(D20))
         .fetch_all(h.pool())
         .await
         .unwrap();
@@ -1338,7 +1344,7 @@ async fn a_chunk_boundary_inside_a_tie_does_not_drop_rows() {
     // table is big enough for the boundary to fall in the wrong place.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -1366,11 +1372,11 @@ async fn a_chunk_boundary_inside_a_tie_does_not_drop_rows() {
             )
             .bind("12345678905")
             .bind(meterstore::canonical_obis(obis).unwrap())
-            .bind(D20)
-            .bind(D20 + Duration::minutes(15))
+            .bind(crate::Pg(D20))
+            .bind(crate::Pg(D20 + SignedDuration::from_mins(15)))
             .bind(detail.as_str())
             .bind(rust_decimal::Decimal::new(version, 0))
-            .bind(D20)
+            .bind(crate::Pg(D20))
             .execute(h.pool())
             .await
             .expect("insert");
@@ -1402,7 +1408,7 @@ async fn a_chunked_scan_returns_rows_in_the_declared_sort_order() {
     // order to uniqueness rather than replacing it.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert_readings(D20, 20).await;
@@ -1458,11 +1464,11 @@ async fn overlapping_intervals_in_one_version_are_refused() {
     // channel.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
-    let insert = |from: OffsetDateTime, to: OffsetDateTime, version: i64| {
+    let insert = |from: Timestamp, to: Timestamp, version: i64| {
         sqlx::query(
             r#"INSERT INTO readings
                (malo_id, obis_code, sparte, "from", "to", value, unit, quality,
@@ -1471,19 +1477,19 @@ async fn overlapping_intervals_in_one_version_are_refused() {
                        'MSCONS',$3,'9900000000003:2026-07',$1,
                        CAST(($1 AT TIME ZONE 'Europe/Berlin') AS DATE))"#,
         )
-        .bind(from)
-        .bind(to)
+        .bind(crate::Pg(from))
+        .bind(crate::Pg(to))
         .bind(rust_decimal::Decimal::new(version, 0))
         .execute(h.pool())
     };
 
-    insert(D20, D20 + Duration::hours(1), 20_260_720_000_001)
+    insert(D20, D20 + SignedDuration::from_hours(1), 20_260_720_000_001)
         .await
         .expect("the first delivery is fine");
 
     let clash = insert(
-        D20 + Duration::minutes(15),
-        D20 + Duration::minutes(30),
+        D20 + SignedDuration::from_mins(15),
+        D20 + SignedDuration::from_mins(30),
         20_260_720_000_001,
     )
     .await;
@@ -1499,8 +1505,8 @@ async fn overlapping_intervals_in_one_version_are_refused() {
     // A correction covering the same span is a *higher* version and is exactly
     // how MSCONS corrects a value. It must still be storable.
     insert(
-        D20 + Duration::minutes(15),
-        D20 + Duration::minutes(30),
+        D20 + SignedDuration::from_mins(15),
+        D20 + SignedDuration::from_mins(30),
         20_260_728_000_002,
     )
     .await
@@ -1516,7 +1522,7 @@ async fn a_malformed_version_scope_is_refused_by_the_table() {
     // weaken the guard rather than fail.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -1528,8 +1534,8 @@ async fn a_malformed_version_scope_is_refused_by_the_table() {
                VALUES ('12345678905','1-0:1.8.0','STROM',$1,$2,1.0,'KWH','MEASURED',
                        'MSCONS',1,$3,$1,CAST(($1 AT TIME ZONE 'Europe/Berlin') AS DATE))"#,
         )
-        .bind(D20)
-        .bind(D20 + Duration::minutes(15))
+        .bind(crate::Pg(D20))
+        .bind(crate::Pg(D20 + SignedDuration::from_mins(15)))
         .bind(scope)
         .execute(h.pool())
     };
@@ -1562,10 +1568,10 @@ async fn concurrent_hot_appends_report_the_committed_order() {
     use meterstore::session::Effect;
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D20, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
-    for (slot, versions) in [(D20, [1, 1]), (D20 + Duration::HOUR, [1, 2])] {
+    for (slot, versions) in [(D20, [1, 1]), (D20 + SignedDuration::from_hours(1), [1, 2])] {
         let mut barrier = h.pool().begin().await.unwrap();
         sqlx::query("LOCK TABLE readings IN SHARE MODE")
             .execute(&mut *barrier)
@@ -1620,5 +1626,56 @@ async fn concurrent_hot_appends_report_the_committed_order() {
                 "{effects:?}"
             );
         }
+    }
+}
+
+/// The store's own `timestamptz` codec agrees with PostgreSQL's: an instant
+/// either side of 2000-01-01, the protocol's epoch, written by the store reads
+/// back as the instant PostgreSQL prints, and one PostgreSQL holds decodes to
+/// itself. An epoch off by a day or a unit off by a thousand would move every
+/// reading into another slot without an error anywhere.
+#[tokio::test]
+async fn instants_either_side_of_the_postgres_epoch_cross_the_wire_unchanged() {
+    let h = Harness::start().await;
+    for (instant, printed) in [
+        ("1999-12-31T23:59:59.999999Z", "1999-12-31 23:59:59.999999"),
+        ("2000-01-01T00:00:00Z", "2000-01-01 00:00:00"),
+        ("1969-12-31T23:59:59.5Z", "1969-12-31 23:59:59.5"),
+        ("2026-07-20T00:00:00.000001Z", "2026-07-20 00:00:00.000001"),
+    ] {
+        let at = ts(instant);
+        // Encoded by the store.
+        let pin = h
+            .hot
+            .pin_reader(TABLE, at, at)
+            .await
+            .unwrap()
+            .expect("the PostgreSQL store registers pins");
+        let text: String = sqlx::query_scalar(
+            "SELECT (watermark AT TIME ZONE 'UTC')::text FROM meterstore_pins WHERE pin = $1",
+        )
+        .bind(pin.id())
+        .fetch_one(h.pool())
+        .await
+        .unwrap();
+        assert_eq!(text, printed, "{instant} as PostgreSQL stores it");
+        h.hot.release_pin(pin).await.unwrap();
+
+        // Decoded by the store, from a value PostgreSQL parsed itself.
+        sqlx::query(
+            r#"INSERT INTO meterstore_reclaimed ("table", reclaimed_below)
+               VALUES ($1, ($2 || '+00')::timestamptz)
+               ON CONFLICT ("table") DO UPDATE SET reclaimed_below = EXCLUDED.reclaimed_below"#,
+        )
+        .bind(TABLE)
+        .bind(printed)
+        .execute(h.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            h.hot.reclaimed_below(TABLE).await.unwrap(),
+            Some(at),
+            "{instant}"
+        );
     }
 }

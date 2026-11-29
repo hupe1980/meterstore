@@ -33,15 +33,15 @@
 
 #![cfg(all(feature = "testkit", feature = "flight"))]
 
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::serve::FlightSqlServer;
 use meterstore::testkit::{MeteringWorkload, Oracle, TestHarness};
 use testcontainers::core::{Host, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// Printed last by every script, so waiting on it is deterministic.
 const SENTINEL: &str = "__meterstore_done__";
@@ -152,7 +152,7 @@ async fn split_store() -> (TestHarness, meterstore::MeterStore, Oracle) {
 
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(from, to + Duration::days(1))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -165,12 +165,12 @@ async fn split_store() -> (TestHarness, meterstore::MeterStore, Oracle) {
 
     store
         .admin()
-        .archive(from + Duration::days(3), 2)
+        .archive(from + SignedDuration::from_hours(24 * 3), 2)
         .await
         .expect("archive");
     assert_eq!(
         store.watermark().await.unwrap().get(),
-        from + Duration::days(2),
+        from + SignedDuration::from_hours(24 * 2),
         "the fixture must actually straddle the watermark"
     );
 
@@ -185,7 +185,7 @@ async fn an_adbc_client_opens_a_connection_and_reads_across_the_watermark() {
     // exists because the server unified two tiers — an ADBC client with the
     // object store and the Iceberg catalogue could not compute it.
     let (_h, store, oracle) = split_store().await;
-    let expected = oracle.row_count(START, START + Duration::days(3));
+    let expected = oracle.row_count(START, START + SignedDuration::from_hours(24 * 3));
     let served = serve(store).await;
 
     let out = adbc(

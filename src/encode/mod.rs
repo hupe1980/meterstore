@@ -16,12 +16,12 @@ use crate::arrow::array::{
 use crate::arrow::datatypes::Field;
 use crate::delivery::{MeasurementSeries, MeasurementSource, ProvenanceEntry};
 use datafusion::common::ScalarValue;
+use jiff::Timestamp;
 use metering::Resolution;
 use metering::ids::obis::ObisCode;
 use metering::ids::{MaloId, MeloId};
 use metering::series::interval::{MeterInterval, Sparte, Unit};
 use rust_decimal::Decimal;
-use time::OffsetDateTime;
 
 use crate::error::{Error, Result};
 use crate::version::{ScopedVersion, Version, VersionScope};
@@ -51,7 +51,7 @@ pub struct StoredSeries {
     /// MSCONS correction version and the scope it is comparable within.
     pub version: ScopedVersion,
     /// Transaction time — when this delivery was recorded.
-    pub recorded_at: OffsetDateTime,
+    pub recorded_at: Timestamp,
     /// Values for the deployment's declared extra columns, keyed by name.
     ///
     /// Non-nullable columns must be present — an identity column that is missing
@@ -68,11 +68,7 @@ impl StoredSeries {
     /// reached through [`of`](Self::of), and a caller who sets the Sparte but
     /// forgets the unit is caught at write time rather than storing a volume
     /// labelled as energy.
-    pub fn new(
-        series: MeasurementSeries,
-        version: ScopedVersion,
-        recorded_at: OffsetDateTime,
-    ) -> Self {
+    pub fn new(series: MeasurementSeries, version: ScopedVersion, recorded_at: Timestamp) -> Self {
         Self::of(Sparte::Strom, series, version, recorded_at)
     }
 
@@ -87,7 +83,7 @@ impl StoredSeries {
         sparte: Sparte,
         series: MeasurementSeries,
         version: ScopedVersion,
-        recorded_at: OffsetDateTime,
+        recorded_at: Timestamp,
     ) -> Self {
         Self {
             series,
@@ -162,7 +158,7 @@ pub struct StoredReadings {
     /// MSCONS correction version and the scope it is comparable within.
     pub version: ScopedVersion,
     /// Transaction time — when this delivery was recorded.
-    pub recorded_at: OffsetDateTime,
+    pub recorded_at: Timestamp,
     /// Values for the deployment's declared extra columns, keyed by name.
     pub extra: BTreeMap<String, ScalarValue>,
 }
@@ -179,7 +175,7 @@ impl StoredReadings {
         readings: Vec<metering::series::reading::MeterReading>,
         source: MeasurementSource,
         version: ScopedVersion,
-        recorded_at: OffsetDateTime,
+        recorded_at: Timestamp,
     ) -> Self {
         Self {
             malo_id,
@@ -423,9 +419,8 @@ fn encode_source(source: &MeasurementSource) -> Result<(String, String)> {
 ///
 /// [`ProvenanceEntry`]'s own `serde`, like [`encode_source`], so the stored
 /// vocabulary has one spelling. The instant lands as RFC 3339 because
-/// [`delivery`](crate::delivery) formats it — `time`'s own impl is
-/// feature-conditional, which would leave the on-disk shape of a decades-long
-/// audit trail to Cargo feature unification.
+/// [`delivery`](crate::delivery) formats it rather than leaving a decades-long
+/// audit trail to a dependency's feature-gated impl.
 fn encode_provenance(trail: &[ProvenanceEntry]) -> Result<String> {
     serde_json::to_string(trail).map_err(|e| Error::encode(col::PROVENANCE, e.to_string()))
 }
@@ -474,7 +469,7 @@ fn decode_source(kind: &str, detail: Option<&str>) -> Result<MeasurementSource> 
 /// `None` from the calendar means an instant outside the years it has rules
 /// for. Storing a guessed day would put the row in a `GROUP BY` bucket nothing
 /// can correct later, so the write refuses instead.
-fn balancing_day(at: OffsetDateTime, sparte: Sparte) -> Result<time::Date> {
+fn balancing_day(at: Timestamp, sparte: Sparte) -> Result<jiff::civil::Date> {
     crate::planner::balancing_day(at, sparte).ok_or_else(|| {
         Error::encode(
             col::BALANCING_DAY,
@@ -761,7 +756,7 @@ pub(crate) fn check_declared_value(field: &Field, value: ScalarValue) -> Result<
 /// for gas: a value at 02:00 on 1 March belongs to February's gas scope, and
 /// checking it against the calendar month refused the correctly-scoped delivery
 /// and accepted the wrong one.
-fn check_scope(version: &ScopedVersion, at: OffsetDateTime, sparte: Sparte) -> Result<()> {
+fn check_scope(version: &ScopedVersion, at: Timestamp, sparte: Sparte) -> Result<()> {
     if version.scope().covers(at, sparte) {
         return Ok(());
     }
@@ -1433,9 +1428,9 @@ mod tests {
     use super::*;
     use crate::arrow::datatypes::DataType;
     use crate::config::ValueCheck;
+    use crate::ts;
     use metering::QualityFlag;
     use metering::Resolution;
-    use time::macros::datetime;
 
     /// A batch whose `malo_id` column carries the given values.
     fn batch_with_malos(ids: &[&str]) -> RecordBatch {
@@ -1523,10 +1518,10 @@ mod tests {
         assert_eq!(distinct_malo_ids(&[]), 0);
     }
 
-    const INGESTED_AT: OffsetDateTime = datetime!(2026-07-27 06:00 UTC);
+    const INGESTED_AT: Timestamp = Timestamp::constant(1785132000, 0); // 2026-07-27T06:00Z
 
     /// The scope an interval belongs to — always derived, never guessed.
-    fn scope_for(interval: OffsetDateTime) -> VersionScope {
+    fn scope_for(interval: Timestamp) -> VersionScope {
         VersionScope::for_interval("9900000000003", interval, Sparte::Strom).unwrap()
     }
 
@@ -1568,7 +1563,7 @@ mod tests {
                 scope_for(first_start),
                 Version::new(20_260_727_000_001).unwrap(),
             ),
-            recorded_at: datetime!(2026-07-27 10:00 UTC),
+            recorded_at: ts("2026-07-27T10:00Z"),
         }
     }
 
@@ -1580,7 +1575,7 @@ mod tests {
         use crate::arrow::array::Array;
 
         let s = series(vec![quarter(
-            datetime!(2026-07-20 00:00 UTC),
+            ts("2026-07-20T00:00Z"),
             "1.5",
             QualityFlag::Measured,
         )]);
@@ -1616,7 +1611,7 @@ mod tests {
         // Identity columns are validated non-nullable precisely so a missing
         // tenant cannot silently become a null that groups with everyone else.
         let s = series(vec![quarter(
-            datetime!(2026-07-20 00:00 UTC),
+            ts("2026-07-20T00:00Z"),
             "1.5",
             QualityFlag::Measured,
         )]);
@@ -1631,7 +1626,7 @@ mod tests {
         // Without the check this fails inside Arrow with a message that does not
         // say which column was at fault.
         let s = series(vec![quarter(
-            datetime!(2026-07-20 00:00 UTC),
+            ts("2026-07-20T00:00Z"),
             "1.5",
             QualityFlag::Measured,
         )])
@@ -1649,7 +1644,7 @@ mod tests {
         // delivery that carried the code is in hand, and a settlement run a
         // month later can only name the row.
         let s = series(vec![quarter(
-            datetime!(2026-07-20 00:00 UTC),
+            ts("2026-07-20T00:00Z"),
             "1.5",
             QualityFlag::Measured,
         )])
@@ -1679,7 +1674,7 @@ mod tests {
         // typo or a transposition upstream produces. A plain string column
         // would have stored it.
         let s = series(vec![quarter(
-            datetime!(2026-07-20 00:00 UTC),
+            ts("2026-07-20T00:00Z"),
             "1.5",
             QualityFlag::Measured,
         )])
@@ -1713,7 +1708,7 @@ mod tests {
             (ValueCheck::Bdew, "99009876543"),
         ] {
             let s = series(vec![quarter(
-                datetime!(2026-07-20 00:00 UTC),
+                ts("2026-07-20T00:00Z"),
                 "1.5",
                 QualityFlag::Measured,
             )])
@@ -1735,7 +1730,7 @@ mod tests {
         // Nullable means "may be absent", and absent is not "the empty string is
         // not an EIC".
         let s = series(vec![quarter(
-            datetime!(2026-07-20 00:00 UTC),
+            ts("2026-07-20T00:00Z"),
             "1.5",
             QualityFlag::Measured,
         )]);
@@ -1750,7 +1745,7 @@ mod tests {
         // the declaration exists to rule out — so an unrecognised declaration
         // fails the write rather than degrading to a plain string column.
         let s = series(vec![quarter(
-            datetime!(2026-07-20 00:00 UTC),
+            ts("2026-07-20T00:00Z"),
             "1.5",
             QualityFlag::Measured,
         )])
@@ -1771,7 +1766,7 @@ mod tests {
         // And a delivery that leaves the column null must not slip past it: the
         // declaration is wrong whatever this particular row holds.
         let absent = series(vec![quarter(
-            datetime!(2026-07-20 00:00 UTC),
+            ts("2026-07-20T00:00Z"),
             "1.5",
             QualityFlag::Measured,
         )]);
@@ -1781,10 +1776,10 @@ mod tests {
         );
     }
 
-    fn quarter(from: OffsetDateTime, kwh: &str, q: QualityFlag) -> MeterInterval {
+    fn quarter(from: Timestamp, kwh: &str, q: QualityFlag) -> MeterInterval {
         MeterInterval::new(
             from,
-            from + time::Duration::minutes(15),
+            from + jiff::SignedDuration::from_mins(15),
             kwh.parse().unwrap(),
             q,
         )
@@ -1794,29 +1789,30 @@ mod tests {
 
     #[test]
     fn interval_must_span_at_least_one_stored_microsecond() {
-        let start = datetime!(2026-07-20 00:00 UTC);
+        let start = ts("2026-07-20T00:00Z");
         let interval = |end| {
             series(vec![
                 MeterInterval::new(start, end, Decimal::ONE, QualityFlag::Measured).unwrap(),
             ])
         };
-        let error =
-            to_record_batch(&[interval(start + time::Duration::nanoseconds(999))]).unwrap_err();
+        let error = to_record_batch(&[interval(start + jiff::SignedDuration::from_nanos(999))])
+            .unwrap_err();
         assert!(matches!(error, Error::Encode { what, .. } if what == col::TO));
-        let batch = to_record_batch(&[interval(start + time::Duration::MICROSECOND)]).unwrap();
+        let batch =
+            to_record_batch(&[interval(start + jiff::SignedDuration::from_micros(1))]).unwrap();
         assert_eq!(
             from_record_batch(&batch).unwrap()[0].series.intervals[0].to(),
-            start + time::Duration::MICROSECOND
+            start + jiff::SignedDuration::from_micros(1)
         );
     }
 
     #[test]
     fn round_trip_preserves_a_simple_series() {
-        let base = datetime!(2026-03-01 00:00 UTC);
+        let base = ts("2026-03-01T00:00Z");
         let input = series(vec![
             quarter(base, "1.234567", QualityFlag::Measured),
             quarter(
-                base + time::Duration::minutes(15),
+                base + jiff::SignedDuration::from_mins(15),
                 "0.5",
                 QualityFlag::Estimated,
             ),
@@ -1854,7 +1850,7 @@ mod tests {
         // keyed on the canonical form — would never supersede. The hot tier's
         // `CHECK` refuses them; Iceberg has no constraints, so this is its half.
         let input = series(vec![quarter(
-            datetime!(2026-03-01 00:00 UTC),
+            ts("2026-03-01T00:00Z"),
             "1.5",
             QualityFlag::Measured,
         )]);
@@ -1878,7 +1874,7 @@ mod tests {
     #[test]
     fn round_trip_preserves_decimal_precision_exactly() {
         // No f64 anywhere in the path.
-        let base = datetime!(2026-03-01 00:00 UTC);
+        let base = ts("2026-03-01T00:00Z");
         for raw in ["0.000001", "123456789012.345678", "-0.000001", "0"] {
             let input = series(vec![quarter(base, raw, QualityFlag::Measured)]);
             let batch = to_record_batch(std::slice::from_ref(&input)).unwrap();
@@ -1914,7 +1910,7 @@ mod tests {
     #[test]
     fn encoding_rejects_values_needing_more_precision_than_it_can_hold() {
         // Truncating silently would be the worst possible failure here.
-        let base = datetime!(2026-03-01 00:00 UTC);
+        let base = ts("2026-03-01T00:00Z");
         let input = series(vec![quarter(base, "0.0000001", QualityFlag::Measured)]);
         assert!(matches!(
             to_record_batch(&[input]),
@@ -1925,7 +1921,7 @@ mod tests {
     #[test]
     fn round_trip_preserves_every_quality_flag() {
         // Substitute must never become Measured.
-        let base = datetime!(2026-03-01 00:00 UTC);
+        let base = ts("2026-03-01T00:00Z");
         let flags = [
             QualityFlag::Measured,
             QualityFlag::Estimated,
@@ -1939,7 +1935,13 @@ mod tests {
         let intervals: Vec<_> = flags
             .iter()
             .enumerate()
-            .map(|(i, &q)| quarter(base + time::Duration::minutes(15 * i as i64), "1.0", q))
+            .map(|(i, &q)| {
+                quarter(
+                    base + jiff::SignedDuration::from_mins(15 * i as i64),
+                    "1.0",
+                    q,
+                )
+            })
             .collect();
 
         let batch = to_record_batch(&[series(intervals)]).unwrap();
@@ -1959,11 +1961,11 @@ mod tests {
         // A 100-interval autumn day survives with its irregular
         // boundaries intact, because `to` is stored rather than recomputed as
         // `from + resolution`.
-        let dst_back = datetime!(2026-10-25 00:00 UTC);
+        let dst_back = ts("2026-10-25T00:00Z");
         // Deliberately not 15 minutes.
         let odd = MeterInterval::new(
             dst_back,
-            dst_back + time::Duration::minutes(37),
+            dst_back + jiff::SignedDuration::from_mins(37),
             "2.5".parse().unwrap(),
             QualityFlag::Measured,
         )
@@ -1977,7 +1979,7 @@ mod tests {
         assert_eq!(out[0].series.intervals[0].to(), odd.to());
         assert_eq!(
             out[0].series.intervals[0].to() - out[0].series.intervals[0].from(),
-            time::Duration::minutes(37)
+            jiff::SignedDuration::from_mins(37)
         );
     }
 
@@ -1986,7 +1988,7 @@ mod tests {
         // The failure this prevents is silent: two versions of one reading in
         // different scopes cannot resolve against each other, so both survive
         // and every sum over them is inflated.
-        let january = datetime!(2026-01-15 00:00 UTC);
+        let january = ts("2026-01-15T00:00Z");
         let mut input = series(vec![quarter(january, "1.0", QualityFlag::Measured)]);
 
         // Force the mistake this guards against: a scope keyed to the month the
@@ -2012,7 +2014,7 @@ mod tests {
     fn a_correction_derives_the_same_scope_as_the_value_it_corrects() {
         // Delivered later, but scoped to the interval — so the two are
         // comparable and the correction can win.
-        let interval = datetime!(2026-03-01 00:00 UTC);
+        let interval = ts("2026-03-01T00:00Z");
         let scope = VersionScope::for_interval("9900000000003", interval, Sparte::Strom).unwrap();
 
         let original = ScopedVersion::new(scope.clone(), Version::new(20_260_301_000_001).unwrap());
@@ -2026,15 +2028,15 @@ mod tests {
         // The encoder has no check of its own: `MeterInterval::new` refuses an
         // empty or inverted span, so one cannot be built to hand it. Pinned here
         // because the encoder relies on it.
-        let base = datetime!(2026-03-01 00:00 UTC);
-        for to in [base, base - time::Duration::minutes(15)] {
+        let base = ts("2026-03-01T00:00Z");
+        for to in [base, base - jiff::SignedDuration::from_mins(15)] {
             assert!(MeterInterval::new(base, to, Decimal::ONE, QualityFlag::Measured).is_err());
         }
     }
 
     #[test]
     fn round_trip_preserves_source_variant_payload() {
-        let base = datetime!(2026-03-01 00:00 UTC);
+        let base = ts("2026-03-01T00:00Z");
         let mut input = series(vec![quarter(base, "1.0", QualityFlag::Measured)]);
         input.series.source = MeasurementSource::SmgwDirectPush {
             device_id: "SMGW-42".to_string(),
@@ -2063,7 +2065,7 @@ mod tests {
         // one from the gateway — folded into a single series carrying whichever
         // source sorted first, for *all* the intervals. The numbers stayed right
         // and the audit trail lied, which is the harder failure to find.
-        let base = datetime!(2026-03-01 00:00 UTC);
+        let base = ts("2026-03-01T00:00Z");
 
         let mut mscons = series(vec![quarter(base, "1.0", QualityFlag::Measured)]);
         mscons.series.source = MeasurementSource::Mscons {
@@ -2073,7 +2075,7 @@ mod tests {
         };
 
         let mut gateway = series(vec![quarter(
-            base + time::Duration::minutes(15),
+            base + jiff::SignedDuration::from_mins(15),
             "2.0",
             QualityFlag::Measured,
         )]);
@@ -2104,7 +2106,7 @@ mod tests {
         // The MSCONS handbook defines a time series as one named series per OBIS
         // code. A run spanning two channels would put both under one series-level
         // `obis_code`, which claims a channel for values that are not on it.
-        let base = datetime!(2026-03-01 00:00 UTC);
+        let base = ts("2026-03-01T00:00Z");
         let mut a = series(vec![quarter(base, "1.0", QualityFlag::Measured)]);
         a.series.obis_code = "1-0:1.8.0".parse().ok();
         a.series.intervals[0] = a.series.intervals[0]
@@ -2140,7 +2142,7 @@ mod tests {
         // domain's. A hand-written `match` here produced "mscons" while the
         // payload in the next column said "MSCONS", so an external engine
         // filtering on the only spelling it could see matched nothing.
-        let base = datetime!(2026-03-01 00:00 UTC);
+        let base = ts("2026-03-01T00:00Z");
         let input = series(vec![quarter(base, "1.0", QualityFlag::Measured)]);
         let batch = to_record_batch(&[input]).unwrap();
 
@@ -2177,9 +2179,8 @@ mod tests {
         //
         // Nothing else here would catch that. Every other test round-trips
         // through the *current* serde impl, so a retagged or renamed variant —
-        // here or in a nested `metering` code — or a `time` feature flipped on by
-        // some unrelated crate in the
-        // graph would pass all of them and break every stored row. This is the
+        // here or in a nested `metering` code — or a date-time feature flipped on
+        // by some unrelated crate in the graph would pass all of them and break every stored row. This is the
         // one that fails instead, here, with the reason attached.
         let (kind, detail) = encode_source(&source()).unwrap();
         assert_eq!(kind, "MSCONS");
@@ -2212,12 +2213,10 @@ mod tests {
              source_kind still reads VIRTUAL_METER, so nothing else reports it"
         );
 
-        // The audit trail, and its timestamp above all. `time`'s own serde impl
-        // is feature-conditional — `occurred_at` lands as
-        // `[2026,60,0,0,0,0,0,0,0]` wherever `serde-human-readable` is off — so
-        // this pins `delivery`'s decision to write RFC 3339 instead.
+        // The audit trail, and its timestamp above all: this pins `delivery`'s
+        // own RFC 3339 spelling, which no dependency's serde impl decides.
         let entry = ProvenanceEntry {
-            occurred_at: datetime!(2026-03-01 00:00 UTC),
+            occurred_at: ts("2026-03-01T00:00Z"),
             event_type: crate::delivery::ProvenanceEventType::Ingested,
             actor: "MSCONS".to_string(),
             note: None,
@@ -2248,7 +2247,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, event_type)| ProvenanceEntry {
-                occurred_at: datetime!(2026-03-01 00:00 UTC) + time::Duration::seconds(i as i64),
+                occurred_at: ts("2026-03-01T00:00Z") + jiff::SignedDuration::from_secs(i as i64),
                 event_type: *event_type,
                 actor: format!("actor-{i}"),
                 note: (i % 2 == 0).then(|| format!("note {i}")),
@@ -2486,7 +2485,7 @@ mod tests {
         let trail: Vec<ProvenanceEntry> = crate::delivery::ProvenanceEventType::ALL
             .iter()
             .map(|event_type| ProvenanceEntry {
-                occurred_at: datetime!(2026-03-01 00:00 UTC),
+                occurred_at: ts("2026-03-01T00:00Z"),
                 event_type: *event_type,
                 actor: "a".to_string(),
                 note: Some("n".to_string()),
@@ -2604,13 +2603,13 @@ mod tests {
 
     #[test]
     fn multiple_series_group_back_correctly() {
-        let base = datetime!(2026-03-01 00:00 UTC);
+        let base = ts("2026-03-01T00:00Z");
         let mut a = series(vec![quarter(base, "1.0", QualityFlag::Measured)]);
         a.series.malo_id = malo("11111111115");
         let mut b = series(vec![
             quarter(base, "2.0", QualityFlag::Measured),
             quarter(
-                base + time::Duration::minutes(15),
+                base + jiff::SignedDuration::from_mins(15),
                 "3.0",
                 QualityFlag::Measured,
             ),
@@ -2631,7 +2630,7 @@ mod tests {
     #[test]
     fn corrections_stay_separate_rows_rather_than_being_merged() {
         // Encoding must not resolve versions — that is the planner's job.
-        let base = datetime!(2026-03-01 00:00 UTC);
+        let base = ts("2026-03-01T00:00Z");
         let mut v1 = series(vec![quarter(base, "1.0", QualityFlag::Measured)]);
         v1.version = ScopedVersion::new(scope_for(base), Version::new(20_260_701_000_001).unwrap());
         let mut v2 = series(vec![quarter(base, "9.0", QualityFlag::Corrected)]);
@@ -2655,7 +2654,7 @@ mod tests {
         // in a store that claims regulatory audit value.
         use crate::delivery::ProvenanceEventType;
 
-        let base = datetime!(2026-03-01 00:00 UTC);
+        let base = ts("2026-03-01T00:00Z");
         let mut input = series(vec![quarter(base, "1.0", QualityFlag::Measured)]);
         input
             .series
@@ -2675,11 +2674,11 @@ mod tests {
     fn worst_quality_is_derived_not_stored() {
         // `metering` computes this from the intervals on demand. Persisting it
         // would create a second source of truth that can disagree with them.
-        let base = datetime!(2026-03-01 00:00 UTC);
+        let base = ts("2026-03-01T00:00Z");
         let input = series(vec![
             quarter(base, "1.0", QualityFlag::Measured),
             quarter(
-                base + time::Duration::minutes(15),
+                base + jiff::SignedDuration::from_mins(15),
                 "1.0",
                 QualityFlag::Faulty,
             ),
@@ -2722,7 +2721,7 @@ mod tests {
 
     #[test]
     fn the_encoder_always_writes_the_canonical_form() {
-        let base = datetime!(2026-03-01 00:00 UTC);
+        let base = ts("2026-03-01T00:00Z");
         let input = series(vec![quarter(base, "1.0", QualityFlag::Measured)]);
         let batch = to_record_batch(&[input]).unwrap();
 
@@ -2737,7 +2736,7 @@ mod tests {
     }
 
     /// The `balancing_day` column of a batch, as dates.
-    fn stored_days(batch: &RecordBatch) -> Vec<time::Date> {
+    fn stored_days(batch: &RecordBatch) -> Vec<jiff::civil::Date> {
         let column = batch
             .column_by_name(col::BALANCING_DAY)
             .unwrap()
@@ -2756,11 +2755,11 @@ mod tests {
         // as this holds, so the property is asserted rather than argued —
         // against `metering`'s calendar, over every commodity, across a whole
         // DST weekend at quarter-hour grain.
-        let mut at = datetime!(2026-10-24 00:00 UTC);
+        let mut at = ts("2026-10-24T00:00Z");
         let mut intervals = Vec::new();
-        while at < datetime!(2026-10-26 00:00 UTC) {
+        while at < ts("2026-10-26T00:00Z") {
             intervals.push(quarter(at, "1.0", QualityFlag::Measured));
-            at += time::Duration::minutes(15);
+            at += jiff::SignedDuration::from_mins(15);
         }
 
         for sparte in [Sparte::Strom, Sparte::Gas, Sparte::Waerme, Sparte::Wasser] {
@@ -2792,8 +2791,8 @@ mod tests {
         // The column is per row, not per series — which is why it belongs to the
         // interval columns. A gas delivery spanning the 06:00 boundary carries
         // two Gastage, and a series-level value would book half of it wrongly.
-        let before = datetime!(2026-07-15 03:45 UTC); // 05:45 local
-        let after = datetime!(2026-07-15 04:00 UTC); // 06:00 local
+        let before = ts("2026-07-15T03:45Z"); // 05:45 local
+        let after = ts("2026-07-15T04:00Z"); // 06:00 local
 
         let mut s = series(vec![
             quarter(before, "1.0", QualityFlag::Measured),
@@ -2806,8 +2805,8 @@ mod tests {
         assert_eq!(
             stored_days(&batch),
             vec![
-                time::macros::date!(2026 - 07 - 14),
-                time::macros::date!(2026 - 07 - 15)
+                jiff::civil::date(2026, 7, 14),
+                jiff::civil::date(2026, 7, 15)
             ],
             "the Gastag turns over at 06:00 local, mid-series"
         );

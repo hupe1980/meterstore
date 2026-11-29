@@ -30,21 +30,22 @@ use meterstore::tiering::Archiver;
 use meterstore::tiering::store::{ColdStore, HotStore, WriteHints, stream_of};
 use meterstore::watermark::{ArchivalWindow, Tier};
 
+use crate::ts;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent};
 use iceberg_catalog_sql::{
     SQL_CATALOG_PROP_BIND_STYLE, SQL_CATALOG_PROP_URI, SQL_CATALOG_PROP_WAREHOUSE, SqlBindStyle,
     SqlCatalogBuilder,
 };
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::delivery::MeasurementSource;
 use sqlx::PgPool;
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
 const TABLE: &str = "readings_versions";
-const D18: OffsetDateTime = datetime!(2026-07-18 00:00 UTC);
-const D19: OffsetDateTime = datetime!(2026-07-19 00:00 UTC);
-const D20: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
-const D21: OffsetDateTime = datetime!(2026-07-21 00:00 UTC);
+const D18: Timestamp = Timestamp::constant(1784332800, 0); // 2026-07-18T00:00Z
+const D19: Timestamp = Timestamp::constant(1784419200, 0); // 2026-07-19T00:00Z
+const D20: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
+const D21: Timestamp = Timestamp::constant(1784592000, 0); // 2026-07-21T00:00Z
 
 /// The version a first delivery carries, and the one a correction carries.
 const V1: i64 = 20_260_701_000_001;
@@ -109,7 +110,7 @@ impl Harness {
         }
     }
 
-    async fn insert(&self, malo: &str, start: OffsetDateTime, count: i64, kwh: i64, version: i64) {
+    async fn insert(&self, malo: &str, start: Timestamp, count: i64, kwh: i64, version: i64) {
         self.insert_with(malo, start, count, kwh, version, "MEASURED", "PT15M")
             .await
     }
@@ -118,7 +119,7 @@ impl Harness {
     async fn insert_with(
         &self,
         malo: &str,
-        start: OffsetDateTime,
+        start: Timestamp,
         count: i64,
         kwh: i64,
         version: i64,
@@ -133,8 +134,8 @@ impl Harness {
         .unwrap();
 
         let step = match resolution {
-            "PT15M" => Duration::minutes(15),
-            "PT1H" => Duration::hours(1),
+            "PT15M" => SignedDuration::from_mins(15),
+            "PT1H" => SignedDuration::from_hours(1),
             other => panic!("unhandled resolution {other}"),
         };
 
@@ -151,12 +152,12 @@ impl Harness {
             )))
             .bind(malo)
             .bind(meterstore::canonical_obis("1-0:1.8.0").unwrap())
-            .bind(from)
-            .bind(from + step)
+            .bind(crate::Pg(from))
+            .bind(crate::Pg(from + step))
             .bind(rust_decimal::Decimal::new(kwh, 0))
             .bind(detail.as_str())
             .bind(rust_decimal::Decimal::new(version, 0))
-            .bind(datetime!(2026-07-27 06:00 UTC))
+            .bind(crate::Pg(ts("2026-07-27T06:00Z")))
             .bind(quality)
             .bind(resolution)
             .execute(&self.pool)
@@ -167,20 +168,20 @@ impl Harness {
 
     fn config(&self) -> meterstore::ValidatedTableConfig {
         TableConfig::new(TABLE)
-            .settlement_lag(Duration::days(1))
+            .settlement_lag(SignedDuration::from_hours(24))
             .build()
             .unwrap()
     }
 
     /// Archive every window closed as of `now`, leaving the rest hot.
-    async fn archive_through(&self, now: OffsetDateTime) {
+    async fn archive_through(&self, now: Timestamp) {
         self.cold
             .append_and_commit(
                 TABLE,
                 stream_of(Vec::new()),
                 WriteHints::default(),
-                ArchivalWindow::new(D18 - Duration::DAY, D18).unwrap(),
-                Duration::DAY,
+                ArchivalWindow::new(D18 - SignedDuration::from_hours(24), D18).unwrap(),
+                SignedDuration::from_hours(24),
                 D18,
             )
             .await
@@ -227,7 +228,7 @@ async fn every_result_carries_the_boundary_it_was_computed_against() {
     // read the same rows from different tiers, and a bare number cannot say so.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert("11111111115", D18, 96, 1, V1).await;
@@ -252,7 +253,7 @@ async fn a_reporting_query_can_prove_it_never_touched_postgres() {
     // tier must not appear in the plan at all — not merely return no rows.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert("11111111115", D18, 96, 1, V1).await;
@@ -278,7 +279,7 @@ async fn a_pinned_snapshot_reproduces_what_was_known_then() {
     // must return the settlement's inputs, not the store's current knowledge.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -333,7 +334,7 @@ async fn a_version_ceiling_pins_the_domain_axis_independently() {
     // the second, independent bound.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert("11111111115", D18, 96, 10, V1).await;
@@ -394,7 +395,7 @@ async fn a_reproducible_read_never_touches_the_mutable_tier() {
     // which is the opposite of reproducible.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert("11111111115", D18, 96, 10, V1).await;
@@ -437,7 +438,7 @@ async fn a_pinned_session_refuses_to_be_written_through() {
     // crate refuses everywhere else.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert("11111111115", D18, 96, 10, V1).await;
@@ -488,10 +489,7 @@ async fn an_instant_before_the_table_existed_has_nothing_to_reproduce() {
     let store = h.store(ReadMode::Unified).await;
 
     let err = store
-        .as_of(
-            SnapshotSelector::Timestamp(datetime!(2000-01-01 00:00 UTC)),
-            None,
-        )
+        .as_of(SnapshotSelector::Timestamp(ts("2000-01-01T00:00Z")), None)
         .await
         .unwrap_err()
         .to_string();
@@ -506,7 +504,7 @@ async fn completeness_reports_a_gap_across_both_tiers() {
     // the calendar's rather than a hardcoded 96.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -534,7 +532,7 @@ async fn completeness_reports_a_gap_across_both_tiers() {
     // day 2026-07-19 — 22:30Z to 24:00Z — which in Berlin is 00:30 to 02:00 on
     // the *20th*. A completeness report grouped on UTC days would name the 19th
     // and send an operator looking at the wrong day's delivery.
-    assert_eq!(row.first_gap, Some(time::macros::date!(2026 - 07 - 20)));
+    assert_eq!(row.first_gap, Some(jiff::civil::date(2026, 7, 20)));
 }
 
 #[tokio::test]
@@ -543,7 +541,7 @@ async fn completeness_uses_each_series_own_resolution() {
     // one series' resolution to another reports a full day of phantom gaps.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -570,7 +568,7 @@ async fn completeness_counts_a_corrected_interval_once() {
     // holding more intervals than the calendar allows.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
 
@@ -594,7 +592,7 @@ async fn completeness_is_reachable_from_sql() {
     // The operator asking this question has a SQL client, not a compiler.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert("11111111115", D18, 90, 1, V1).await;
@@ -620,7 +618,7 @@ async fn completeness_is_reachable_from_sql() {
 async fn the_typed_read_returns_the_domain_type_across_both_tiers() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert("11111111115", D18, 96, 3, V1).await;
@@ -661,7 +659,7 @@ async fn the_typed_read_returns_the_domain_type_across_both_tiers() {
 async fn the_typed_read_returns_the_corrected_value() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert("11111111115", D18, 96, 10, V1).await;
@@ -711,7 +709,7 @@ async fn a_malo_id_from_a_message_never_reaches_the_sql_text() {
     // asserted here.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert("11111111115", D18, 96, 1, V1).await;
@@ -781,7 +779,7 @@ async fn only_one_archiver_may_hold_a_table_at_a_time() {
 async fn a_contended_archiver_does_nothing_rather_than_racing() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert("11111111115", D18, 96, 1, V1).await;
@@ -790,8 +788,8 @@ async fn a_contended_archiver_does_nothing_rather_than_racing() {
             TABLE,
             stream_of(Vec::new()),
             WriteHints::default(),
-            ArchivalWindow::new(D18 - Duration::DAY, D18).unwrap(),
-            Duration::DAY,
+            ArchivalWindow::new(D18 - SignedDuration::from_hours(24), D18).unwrap(),
+            SignedDuration::from_hours(24),
             D18,
         )
         .await
@@ -915,7 +913,7 @@ async fn the_balancing_day_column_is_reachable_from_a_sql_client() {
 async fn system_snapshots_lists_what_a_reproducible_read_can_pin() {
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert("11111111115", D18, 96, 1, V1).await;
@@ -977,7 +975,7 @@ async fn declaring_a_new_identity_column_quarantines_rather_than_corrupting() {
         )
         .table(
             TableConfig::new(TABLE)
-                .settlement_lag(Duration::days(1))
+                .settlement_lag(SignedDuration::from_hours(24))
                 .identity_column(datafusion::arrow::datatypes::Field::new(
                     "tenant",
                     datafusion::arrow::datatypes::DataType::Utf8,
@@ -1047,7 +1045,7 @@ async fn a_store_can_be_built_before_its_tables_exist() {
         )
         .table(
             TableConfig::new(TABLE)
-                .settlement_lag(Duration::days(1))
+                .settlement_lag(SignedDuration::from_hours(24))
                 .build()
                 .unwrap(),
         )
@@ -1107,10 +1105,10 @@ async fn corrected_batch(h: &Harness) -> datafusion::arrow::array::RecordBatch {
 
     let intervals: Vec<MeterInterval> = (0..96)
         .map(|i| {
-            let from = D18 + Duration::minutes(15 * i);
+            let from = D18 + SignedDuration::from_mins(15 * i);
             MeterInterval::new(
                 from,
-                from + Duration::minutes(15),
+                from + SignedDuration::from_mins(15),
                 rust_decimal::Decimal::new(40, 0),
                 QualityFlag::Corrected,
             )
@@ -1128,7 +1126,7 @@ async fn corrected_batch(h: &Harness) -> datafusion::arrow::array::RecordBatch {
             message_ref: None,
             sender_mp_id: "9900000000003".parse().expect("a valid Marktpartner-ID"),
         },
-        datetime!(2026-08-01 06:00 UTC),
+        ts("2026-08-01T06:00Z"),
     );
     series.resolution = Some(metering::Resolution::QUARTER_HOUR);
 
@@ -1138,7 +1136,7 @@ async fn corrected_batch(h: &Harness) -> datafusion::arrow::array::RecordBatch {
             VersionScope::for_interval("9900000000003", D18, Sparte::Strom).unwrap(),
             Version::new(V2 as u128).unwrap(),
         ),
-        datetime!(2026-08-01 06:00 UTC),
+        ts("2026-08-01T06:00Z"),
     );
 
     let _ = h;
@@ -1160,7 +1158,7 @@ async fn two_archivers_racing_produce_one_archival_and_no_lost_rows() {
     // detach it, and one would commit rows the other had already taken.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert("11111111115", D18, 96, 1, V1).await;
@@ -1171,8 +1169,8 @@ async fn two_archivers_racing_produce_one_archival_and_no_lost_rows() {
             TABLE,
             stream_of(Vec::new()),
             WriteHints::default(),
-            ArchivalWindow::new(D18 - Duration::DAY, D18).unwrap(),
-            Duration::DAY,
+            ArchivalWindow::new(D18 - SignedDuration::from_hours(24), D18).unwrap(),
+            SignedDuration::from_hours(24),
             D18,
         )
         .await
@@ -1228,7 +1226,7 @@ async fn writes_during_archival_are_never_stranded_below_the_watermark() {
     // is readable either way, which is the property that actually matters.
     let h = Harness::start().await;
     h.hot
-        .ensure_partitions(TABLE, D18, D21, Duration::DAY)
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
         .await
         .unwrap();
     h.insert("11111111115", D18, 96, 10, V1).await;
@@ -1237,8 +1235,8 @@ async fn writes_during_archival_are_never_stranded_below_the_watermark() {
             TABLE,
             stream_of(Vec::new()),
             WriteHints::default(),
-            ArchivalWindow::new(D18 - Duration::DAY, D18).unwrap(),
-            Duration::DAY,
+            ArchivalWindow::new(D18 - SignedDuration::from_hours(24), D18).unwrap(),
+            SignedDuration::from_hours(24),
             D18,
         )
         .await
@@ -1286,10 +1284,10 @@ fn corrected_series() -> meterstore::encode::StoredSeries {
 
     let intervals: Vec<MeterInterval> = (0..96)
         .map(|i| {
-            let from = D18 + Duration::minutes(15 * i);
+            let from = D18 + SignedDuration::from_mins(15 * i);
             MeterInterval::new(
                 from,
-                from + Duration::minutes(15),
+                from + SignedDuration::from_mins(15),
                 rust_decimal::Decimal::new(40, 0),
                 QualityFlag::Corrected,
             )
@@ -1307,7 +1305,7 @@ fn corrected_series() -> meterstore::encode::StoredSeries {
             message_ref: None,
             sender_mp_id: "9900000000003".parse().expect("a valid Marktpartner-ID"),
         },
-        datetime!(2026-08-01 06:00 UTC),
+        ts("2026-08-01T06:00Z"),
     );
     series.resolution = Some(metering::Resolution::QUARTER_HOUR);
 
@@ -1317,7 +1315,7 @@ fn corrected_series() -> meterstore::encode::StoredSeries {
             VersionScope::for_interval("9900000000003", D18, Sparte::Strom).unwrap(),
             Version::new(V2 as u128).unwrap(),
         ),
-        datetime!(2026-08-01 06:00 UTC),
+        ts("2026-08-01T06:00Z"),
     )
 }
 
@@ -1328,9 +1326,9 @@ async fn an_as_of_by_instant_reads_one_snapshot_for_its_whole_life() {
     // a timestamp at or before the instant — here a late correction inside the
     // range it reports — while still reporting the boundary it started on.
     use meterstore::testkit::{MeteringWorkload, TestHarness};
-    let start = datetime!(2026-07-20 00:00 UTC);
+    let start = ts("2026-07-20T00:00Z");
     let h = TestHarness::start().await.expect("harness");
-    h.ensure_partitions(start, start + Duration::days(4))
+    h.ensure_partitions(start, start + SignedDuration::from_hours(24 * 4))
         .await
         .expect("partitions");
     h.seed_watermark(start).await.expect("watermark");
@@ -1349,15 +1347,12 @@ async fn an_as_of_by_instant_reads_one_snapshot_for_its_whole_life() {
         .expect("ingest");
     store
         .admin()
-        .archive(start + Duration::days(2), 1)
+        .archive(start + SignedDuration::from_hours(24 * 2), 1)
         .await
         .expect("the day, archived");
 
     let pinned = store
-        .as_of(
-            SnapshotSelector::Timestamp(datetime!(2100-01-01 00:00 UTC)),
-            None,
-        )
+        .as_of(SnapshotSelector::Timestamp(ts("2100-01-01T00:00Z")), None)
         .await
         .expect("pin");
     let sum = |s: &meterstore::MeterStore| {
@@ -1395,10 +1390,7 @@ async fn an_as_of_by_instant_reads_one_snapshot_for_its_whole_life() {
     store.append(&corrected).await.expect("a late correction");
     assert_ne!(
         sum(&store
-            .as_of(
-                SnapshotSelector::Timestamp(datetime!(2100-01-01 00:00 UTC)),
-                None
-            )
+            .as_of(SnapshotSelector::Timestamp(ts("2100-01-01T00:00Z")), None)
             .await
             .unwrap())
         .await,

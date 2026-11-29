@@ -31,9 +31,11 @@
 //! location outlives its occupants, so keying by measuring point alone would
 //! erase a previous tenant's data along with the requester's.
 
+use jiff::Timestamp;
 use metering::series::interval::Sparte;
 use sqlx::PgPool;
-use time::OffsetDateTime;
+
+use crate::pgtime::PgTimestamp;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
@@ -336,7 +338,7 @@ pub struct OrphanedSuppressions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuppressionLift {
     /// When the suppression was lifted.
-    pub at: OffsetDateTime,
+    pub at: Timestamp,
     /// Who lifted it.
     pub actor: String,
     /// Why — the ticket that authorised reversing a compliance action.
@@ -359,7 +361,7 @@ pub struct ErasureRecord {
     /// behind is the suppression tombstone that keeps the identifier out.
     pub subject: Option<SubjectRef>,
     /// When it happened.
-    pub erased_at: OffsetDateTime,
+    pub erased_at: Timestamp,
     /// Why — a request identifier or ticket, not a person's details.
     pub reason: String,
     /// Who performed it.
@@ -397,7 +399,7 @@ pub struct SubjectRegistration {
     /// The retention epoch it may attribute — see [`retention_epoch`].
     pub epoch: i32,
     /// When the mapping was created. Not when the values were collected.
-    pub registered_at: OffsetDateTime,
+    pub registered_at: Timestamp,
 }
 
 /// The mapping between natural identifiers and pseudonymous references.
@@ -1017,7 +1019,7 @@ impl SubjectRegistry {
     pub async fn register(
         &self,
         natural_id: &str,
-        at: OffsetDateTime,
+        at: Timestamp,
         sparte: Sparte,
     ) -> Result<SubjectRef> {
         self.register_in_epoch(natural_id, retention_epoch(at, sparte))
@@ -1098,7 +1100,7 @@ impl SubjectRegistry {
     pub async fn lookup(
         &self,
         natural_id: &str,
-        at: OffsetDateTime,
+        at: Timestamp,
         sparte: Sparte,
     ) -> Result<Option<SubjectRef>> {
         self.lookup_in_epoch(natural_id, retention_epoch(at, sparte))
@@ -1126,7 +1128,7 @@ impl SubjectRegistry {
     /// makes this the live picture rather than a history. The history is
     /// [`erasures`](Self::erasures).
     pub async fn registrations(&self, natural_id: &str) -> Result<Vec<SubjectRegistration>> {
-        let rows = sqlx::query_as::<_, (String, i32, OffsetDateTime)>(
+        let rows = sqlx::query_as::<_, (String, i32, PgTimestamp)>(
             "SELECT subject_ref, epoch, registered_at FROM meterstore_subject_map \
              WHERE natural_id = $1 ORDER BY epoch",
         )
@@ -1140,7 +1142,7 @@ impl SubjectRegistry {
                 Ok(SubjectRegistration {
                     subject: SubjectRef::new(reference)?,
                     epoch,
-                    registered_at,
+                    registered_at: registered_at.0,
                 })
             })
             .collect()
@@ -1243,7 +1245,7 @@ impl SubjectRegistry {
         subject: &SubjectRef,
         reason: &str,
         actor: &str,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<Vec<ErasureRecord>> {
         self.erase_triggered_by(
             Subject::Reference(subject),
@@ -1277,7 +1279,7 @@ impl SubjectRegistry {
         natural_id: &str,
         reason: &str,
         actor: &str,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<Vec<ErasureRecord>> {
         self.erase_triggered_by(
             Subject::Natural(natural_id),
@@ -1304,7 +1306,7 @@ impl SubjectRegistry {
         subject: Subject<'_>,
         reason: &str,
         actor: &str,
-        now: OffsetDateTime,
+        now: Timestamp,
         trigger: ErasureTrigger,
     ) -> Result<Vec<ErasureRecord>> {
         let mut tx = self.pool.begin().await.map_err(pg)?;
@@ -1333,7 +1335,7 @@ impl SubjectRegistry {
         subject: Subject<'_>,
         reason: &str,
         actor: &str,
-        now: OffsetDateTime,
+        now: Timestamp,
         trigger: ErasureTrigger,
     ) -> Result<(Vec<ErasureRecord>, bool)> {
         if reason.trim().is_empty() {
@@ -1414,7 +1416,7 @@ impl SubjectRegistry {
         if targets.is_empty()
             && let Subject::Reference(reference) = subject
         {
-            let expired = sqlx::query_scalar::<_, OffsetDateTime>(
+            let expired = sqlx::query_scalar::<_, PgTimestamp>(
                 "SELECT erased_at FROM meterstore_erasures \
                   WHERE subject_ref = $1 AND trigger = $2",
             )
@@ -1426,7 +1428,7 @@ impl SubjectRegistry {
             if let Some(expired_at) = expired {
                 return Err(Error::SubjectUnresolvable {
                     reference: reference.as_str().to_string(),
-                    expired_at,
+                    expired_at: expired_at.0,
                 });
             }
             targets.push(reference.clone());
@@ -1473,11 +1475,11 @@ impl SubjectRegistry {
                 lifted_by,
                 lift_reason,
             ): (
-                OffsetDateTime,
+                PgTimestamp,
                 String,
                 String,
                 String,
-                Option<OffsetDateTime>,
+                Option<PgTimestamp>,
                 Option<String>,
                 Option<String>,
             ) = sqlx::query_as(
@@ -1494,7 +1496,7 @@ impl SubjectRegistry {
                              lifted_at, lifted_by, lift_reason"#,
             )
             .bind(target.as_str())
-            .bind(now)
+            .bind(PgTimestamp(now))
             .bind(reason)
             .bind(actor)
             .bind(trigger.as_str())
@@ -1506,12 +1508,12 @@ impl SubjectRegistry {
 
             records.push(ErasureRecord {
                 subject: Some(target),
-                erased_at,
+                erased_at: erased_at.0,
                 reason: stored_reason,
                 actor: stored_actor,
                 trigger: stored_trigger.parse()?,
                 lifted: lifted_at.map(|at| SuppressionLift {
-                    at,
+                    at: at.0,
                     actor: lifted_by.unwrap_or_default(),
                     reason: lift_reason.unwrap_or_default(),
                 }),
@@ -1534,7 +1536,7 @@ impl SubjectRegistry {
                                       SELECT 1 FROM meterstore_erasures
                                        WHERE natural_id_hmac = ANY($6))"#,
                     )
-                    .bind(now)
+                    .bind(PgTimestamp(now))
                     .bind(reason)
                     .bind(actor)
                     .bind(trigger.as_str())
@@ -1625,10 +1627,10 @@ impl SubjectRegistry {
     /// deliberately no longer needs.
     pub async fn expire_epochs_before(
         &self,
-        cutoff: OffsetDateTime,
+        cutoff: Timestamp,
         reason: &str,
         actor: &str,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<SweepOutcome> {
         if reason.trim().is_empty() {
             return Err(Error::config("erasure needs a reason for the audit trail"));
@@ -1689,7 +1691,7 @@ impl SubjectRegistry {
                    ON CONFLICT (subject_ref) DO NOTHING"#,
             )
             .bind(&refs)
-            .bind(now)
+            .bind(PgTimestamp(now))
             .bind(reason)
             .bind(actor)
             .execute(&mut *tx)
@@ -1767,7 +1769,7 @@ impl SubjectRegistry {
         natural_id: &str,
         reason: &str,
         actor: &str,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> Result<bool> {
         if reason.trim().is_empty() {
             return Err(Error::config(
@@ -1792,7 +1794,7 @@ impl SubjectRegistry {
                 WHERE natural_id_hmac = ANY($1)"#,
         )
         .bind(&tombstones)
-        .bind(now)
+        .bind(PgTimestamp(now))
         .bind(actor)
         .bind(reason)
         .execute(&self.pool)
@@ -1833,11 +1835,11 @@ impl SubjectRegistry {
             _,
             (
                 Option<String>,
-                OffsetDateTime,
+                PgTimestamp,
                 String,
                 String,
                 String,
-                Option<OffsetDateTime>,
+                Option<PgTimestamp>,
                 Option<String>,
                 Option<String>,
             ),
@@ -1851,8 +1853,8 @@ impl SubjectRegistry {
                 ORDER BY erased_at DESC, id DESC
                 LIMIT $4"#,
         )
-        .bind(query.since)
-        .bind(query.until)
+        .bind(query.since.map(PgTimestamp))
+        .bind(query.until.map(PgTimestamp))
         .bind(query.trigger.map(ErasureTrigger::as_str))
         .bind(query.limit)
         .fetch_all(&self.pool)
@@ -1873,7 +1875,7 @@ impl SubjectRegistry {
                 )| {
                     Ok(ErasureRecord {
                         subject: subject.map(SubjectRef::new).transpose()?,
-                        erased_at,
+                        erased_at: erased_at.0,
                         reason,
                         actor,
                         trigger: trigger.parse()?,
@@ -1881,7 +1883,7 @@ impl SubjectRegistry {
                         // constraint says so — so one being present is enough
                         // to read the other two.
                         lifted: lifted_at.map(|at| SuppressionLift {
-                            at,
+                            at: at.0,
                             actor: lifted_by.unwrap_or_default(),
                             reason: lift_reason.unwrap_or_default(),
                         }),
@@ -1900,20 +1902,20 @@ impl SubjectRegistry {
 ///
 /// ```rust
 /// use meterstore::{ErasureQuery, ErasureTrigger};
-/// use time::macros::datetime;
+/// # fn ts(s: &str) -> jiff::Timestamp { s.parse().unwrap() }
 ///
 /// // "Prove the retention sweep ran in the third quarter."
 /// let q3 = ErasureQuery::new()
-///     .since(datetime!(2026-07-01 0:00 UTC))
-///     .until(datetime!(2026-10-01 0:00 UTC))
+///     .since(ts("2026-07-01T00:00Z"))
+///     .until(ts("2026-10-01T00:00Z"))
 ///     .trigger(ErasureTrigger::Retention)
 ///     .limit(1_000);
 /// assert_eq!(q3.limit_value(), 1_000);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ErasureQuery {
-    since: Option<OffsetDateTime>,
-    until: Option<OffsetDateTime>,
+    since: Option<Timestamp>,
+    until: Option<Timestamp>,
     trigger: Option<ErasureTrigger>,
     limit: i64,
 }
@@ -1953,7 +1955,7 @@ pub struct SweepOutcome {
     /// batches already committed durably swept, and re-running finishes the job.
     pub batches: usize,
     /// The `now` the caller passed, which is what the audit rows carry.
-    pub swept_at: OffsetDateTime,
+    pub swept_at: Timestamp,
 }
 
 impl SweepOutcome {
@@ -1992,7 +1994,7 @@ impl ErasureQuery {
 
     /// Only erasures at or after this instant.
     #[must_use]
-    pub const fn since(mut self, since: OffsetDateTime) -> Self {
+    pub const fn since(mut self, since: Timestamp) -> Self {
         self.since = Some(since);
         self
     }
@@ -2002,7 +2004,7 @@ impl ErasureQuery {
     /// Half-open, like every other range in this crate, so consecutive periods
     /// tile without double-counting the row on the boundary.
     #[must_use]
-    pub const fn until(mut self, until: OffsetDateTime) -> Self {
+    pub const fn until(mut self, until: Timestamp) -> Self {
         self.until = Some(until);
         self
     }
@@ -2100,12 +2102,13 @@ pub enum Retention {
     ///
     /// ```rust
     /// use meterstore::Retention;
-    /// use time::{Duration, macros::datetime};
+    /// use jiff::SignedDuration;
+    /// # fn ts(s: &str) -> jiff::Timestamp { s.parse().unwrap() }
     ///
     /// // Thirty days, swept on 15 January 2028. Only epochs before 2027 go:
     /// // a value collected on 2 January 2027 is a year old and is kept.
-    /// let cutoff = Retention::Rolling(Duration::days(30)).cutoff(datetime!(2028-01-15 00:00 UTC));
-    /// assert_eq!(cutoff, datetime!(2027-12-16 00:00 UTC));
+    /// let cutoff = Retention::Rolling(SignedDuration::from_hours(24 * 30)).cutoff(ts("2028-01-15T00:00Z"));
+    /// assert_eq!(cutoff, ts("2027-12-16T00:00Z"));
     /// ```
     ///
     /// The error is always in the direction that **keeps** data — nothing is ever
@@ -2120,7 +2123,7 @@ pub enum Retention {
     /// instead.
     ///
     /// [`SubjectRegistry::erase`]: crate::erasure::SubjectRegistry::erase
-    Rolling(time::Duration),
+    Rolling(jiff::SignedDuration),
 }
 
 impl Retention {
@@ -2129,12 +2132,12 @@ impl Retention {
     ///
     /// ```rust
     /// use meterstore::Retention;
-    /// use time::macros::datetime;
+    /// # fn ts(s: &str) -> jiff::Timestamp { s.parse().unwrap() }
     ///
     /// // Values collected in 2024 come due at the end of 2027, so a sweep any
     /// // time in 2028 covers them — and leaves 2025's alone until 2029.
-    /// let cutoff = Retention::CalendarYears(3).cutoff(datetime!(2028-06-01 00:00 UTC));
-    /// assert_eq!(cutoff, datetime!(2024-12-31 23:00 UTC)); // 2025-01-01 Berlin
+    /// let cutoff = Retention::CalendarYears(3).cutoff(ts("2028-06-01T00:00Z"));
+    /// assert_eq!(cutoff, ts("2024-12-31T23:00Z")); // 2025-01-01 Berlin
     /// ```
     /// # Both arms saturate towards *nothing is due*
     ///
@@ -2144,15 +2147,15 @@ impl Retention {
     ///
     /// ```rust
     /// use meterstore::Retention;
-    /// use time::macros::datetime;
+    /// # fn ts(s: &str) -> jiff::Timestamp { s.parse().unwrap() }
     ///
-    /// let now = datetime!(2028-06-01 00:00 UTC);
+    /// let now = ts("2028-06-01T00:00Z");
     /// // A period nothing can be older than: nothing comes due.
-    /// assert!(Retention::CalendarYears(u32::MAX).cutoff(now) < datetime!(1970-01-01 00:00 UTC));
-    /// assert!(Retention::Rolling(time::Duration::MAX).cutoff(now) < now);
+    /// assert!(Retention::CalendarYears(u32::MAX).cutoff(now) < ts("1970-01-01T00:00Z"));
+    /// assert!(Retention::Rolling(jiff::SignedDuration::MAX).cutoff(now) < now);
     /// ```
     #[must_use]
-    pub fn cutoff(self, now: OffsetDateTime) -> OffsetDateTime {
+    pub fn cutoff(self, now: Timestamp) -> Timestamp {
         match self {
             Self::CalendarYears(years) => {
                 // Saturating in the direction that keeps data, and clamped to a
@@ -2166,7 +2169,7 @@ impl Retention {
             // arms of an unrepresentable period give the same answer.
             Self::Rolling(window) => now
                 .checked_sub(window)
-                .unwrap_or_else(|| berlin_year_start(EARLIEST_CUTOFF_YEAR)),
+                .unwrap_or_else(|_| berlin_year_start(EARLIEST_CUTOFF_YEAR)),
         }
     }
 }
@@ -2174,7 +2177,7 @@ impl Retention {
 /// The earliest year [`Retention::cutoff`] will name: the first the calendar
 /// has rules for, and far enough before any metering value that a cutoff here
 /// means nothing is due.
-const EARLIEST_CUTOFF_YEAR: i32 = metering::time::calendar::FIRST_YEAR;
+const EARLIEST_CUTOFF_YEAR: i32 = metering::time::calendar::FIRST_YEAR as i32;
 
 /// The Berlin calendar year of `at`, clamped into the years the calendar covers.
 ///
@@ -2182,20 +2185,20 @@ const EARLIEST_CUTOFF_YEAR: i32 = metering::time::calendar::FIRST_YEAR;
 /// caller's instant, and an instant past either end means "everything" or
 /// "nothing" is due — which the clamp answers in the direction that keeps data
 /// at the low end and is unreachable at the high one.
-fn berlin_year(at: OffsetDateTime) -> i32 {
+fn berlin_year(at: Timestamp) -> i32 {
     use metering::time::calendar::{FIRST_YEAR, LAST_YEAR};
     match metering::DayBoundary::Strom.day_of(at) {
-        Some(day) => day.year(),
-        None if at.year() < FIRST_YEAR => FIRST_YEAR,
-        None => LAST_YEAR,
+        Some(day) => i32::from(day.year()),
+        None if utc_year(at) < i32::from(FIRST_YEAR) => i32::from(FIRST_YEAR),
+        None => i32::from(LAST_YEAR),
     }
 }
 
 /// Berlin midnight on 1 January of `year`, clamped into the calendar's years.
-fn berlin_year_start(year: i32) -> OffsetDateTime {
+fn berlin_year_start(year: i32) -> Timestamp {
     use metering::time::calendar::{FIRST_YEAR, LAST_YEAR};
     metering::DayBoundary::Strom
-        .year(year.clamp(FIRST_YEAR, LAST_YEAR))
+        .year(year.clamp(i32::from(FIRST_YEAR), i32::from(LAST_YEAR)) as i16)
         .expect("a year inside the calendar's range has a start")
         .start()
 }
@@ -2229,19 +2232,24 @@ fn berlin_year_start(year: i32) -> OffsetDateTime {
 /// ```rust
 /// use meterstore::erasure::retention_epoch;
 /// use metering::series::interval::Sparte;
-/// use time::macros::datetime;
+/// # fn ts(s: &str) -> jiff::Timestamp { s.parse().unwrap() }
 ///
 /// // 01:00 Berlin on New Year's Day: 2026 on the calendar, and still the
 /// // Gastag — and so the epoch — of 2025.
-/// let at = datetime!(2026-01-01 0:00 UTC);
+/// let at = ts("2026-01-01T00:00Z");
 /// assert_eq!(retention_epoch(at, Sparte::Strom), 2026);
 /// assert_eq!(retention_epoch(at, Sparte::Gas), 2025);
 /// ```
 #[must_use]
-pub fn retention_epoch(at: OffsetDateTime, sparte: Sparte) -> i32 {
+pub fn retention_epoch(at: Timestamp, sparte: Sparte) -> i32 {
     // Outside the calendar's years there is no tz rule to shift by, and no
     // metering value; the instant's own year is the only answer left.
-    crate::planner::balancing_day(at, sparte).map_or(at.year(), |day| day.year())
+    crate::planner::balancing_day(at, sparte).map_or(utc_year(at), |day| i32::from(day.year()))
+}
+
+/// The UTC calendar year of an instant.
+fn utc_year(at: Timestamp) -> i32 {
+    i32::from(jiff::tz::Offset::UTC.to_datetime(at).year())
 }
 
 /// The first epoch a sweep at `cutoff` must still keep: everything strictly
@@ -2257,7 +2265,7 @@ pub fn retention_epoch(at: OffsetDateTime, sparte: Sparte) -> i32 {
 /// collected in. Reading the cutoff on the gas boundary instead would push
 /// *every* epoch — electricity included — a whole year later, which is the
 /// direction that keeps personal data past its ceiling.
-fn sweep_boundary(cutoff: OffsetDateTime) -> i32 {
+fn sweep_boundary(cutoff: Timestamp) -> i32 {
     berlin_year(cutoff)
 }
 
@@ -2373,7 +2381,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn pg(e: sqlx::Error) -> Error {
-    Error::Storage(e.to_string())
+    crate::pgtime::decode_failure(&e).unwrap_or_else(|| Error::Storage(e.to_string()))
 }
 
 #[cfg(test)]
@@ -2489,7 +2497,7 @@ mod tests {
 
     #[test]
     fn an_erasure_query_that_selects_nothing_is_refused_rather_than_empty() {
-        use time::macros::datetime;
+        use crate::ts;
 
         // Both mistakes read as "nothing was erased", which is the one answer an
         // audit query must never give by accident.
@@ -2497,23 +2505,23 @@ mod tests {
         assert!(ErasureQuery::new().limit(-1).validate().is_err());
         assert!(
             ErasureQuery::new()
-                .since(datetime!(2026-10-01 0:00 UTC))
-                .until(datetime!(2026-07-01 0:00 UTC))
+                .since(ts("2026-10-01T00:00Z"))
+                .until(ts("2026-07-01T00:00Z"))
                 .validate()
                 .is_err()
         );
         // An empty period is the same mistake spelled with one instant.
         assert!(
             ErasureQuery::new()
-                .since(datetime!(2026-07-01 0:00 UTC))
-                .until(datetime!(2026-07-01 0:00 UTC))
+                .since(ts("2026-07-01T00:00Z"))
+                .until(ts("2026-07-01T00:00Z"))
                 .validate()
                 .is_err()
         );
         assert!(
             ErasureQuery::new()
-                .since(datetime!(2026-07-01 0:00 UTC))
-                .until(datetime!(2026-10-01 0:00 UTC))
+                .since(ts("2026-07-01T00:00Z"))
+                .until(ts("2026-10-01T00:00Z"))
                 .validate()
                 .is_ok()
         );
@@ -2581,24 +2589,21 @@ mod tests {
 
     #[test]
     fn the_retention_epoch_is_the_berlin_year() {
-        use time::macros::datetime;
+        use crate::ts;
         // 23:00 UTC on New Year's Eve is already next year in Berlin, and the
         // statute counts German calendar years.
         for sparte in [Sparte::Strom, Sparte::Gas] {
-            assert_eq!(
-                retention_epoch(datetime!(2026-12-31 22:59 UTC), sparte),
-                2026
-            );
+            assert_eq!(retention_epoch(ts("2026-12-31T22:59Z"), sparte), 2026);
         }
         assert_eq!(
-            retention_epoch(datetime!(2026-12-31 23:00 UTC), Sparte::Strom),
+            retention_epoch(ts("2026-12-31T23:00Z"), Sparte::Strom),
             2027
         );
     }
 
     #[test]
     fn a_gas_reading_inside_the_gastag_boundary_belongs_to_the_year_it_is_balanced_in() {
-        use time::macros::datetime;
+        use crate::ts;
 
         // The six hours a year the two calendars disagree. `2026-01-01T00:00Z`
         // is 01:00 on 1 January in Berlin — 2026 on the wall clock, and still
@@ -2608,30 +2613,31 @@ mod tests {
         // local year and check against the balancing one, and the only
         // reference the public API can produce for such a reading is one the
         // write refuses — a gas reading in that window is then unstorable.
-        let at = datetime!(2026-01-01 0:00 UTC);
+        let at = ts("2026-01-01T00:00Z");
         assert_eq!(retention_epoch(at, Sparte::Gas), 2025);
         assert_eq!(retention_epoch(at, Sparte::Strom), 2026);
 
         // After 06:00 local the Gastag and the calendar agree again.
-        let later = datetime!(2026-01-01 6:00 UTC); // 07:00 Berlin
+        let later = ts("2026-01-01T06:00Z"); // 07:00 Berlin
         assert_eq!(retention_epoch(later, Sparte::Gas), 2026);
         assert_eq!(retention_epoch(later, Sparte::Strom), 2026);
     }
 
     #[test]
     fn a_rolling_window_expires_whole_years_and_never_erases_early() {
-        use time::macros::datetime;
+        use crate::ts;
 
         // `Rolling` reads as "delete anything older than this"; what it can do is
         // expire the calendar years that ended more than the window ago, because
         // the mapping row carries a year and nothing finer.
         for (now, window_days, due_before) in [
-            (datetime!(2028-06-01 00:00 UTC), 90i64, 2028),
-            (datetime!(2028-02-01 00:00 UTC), 90, 2027),
-            (datetime!(2028-01-15 00:00 UTC), 30, 2027),
-            (datetime!(2028-06-01 00:00 UTC), 400, 2027),
+            (ts("2028-06-01T00:00Z"), 90i64, 2028),
+            (ts("2028-02-01T00:00Z"), 90, 2027),
+            (ts("2028-01-15T00:00Z"), 30, 2027),
+            (ts("2028-06-01T00:00Z"), 400, 2027),
         ] {
-            let cutoff = Retention::Rolling(time::Duration::days(window_days)).cutoff(now);
+            let cutoff =
+                Retention::Rolling(jiff::SignedDuration::from_hours(24 * window_days)).cutoff(now);
             assert_eq!(
                 sweep_boundary(cutoff),
                 due_before,
@@ -2644,8 +2650,9 @@ mod tests {
         // swept epoch is 31 December of `due_before - 1`, which must precede the
         // cutoff.
         for window_days in [1i64, 30, 90, 365, 400, 1_000] {
-            let now = datetime!(2028-06-15 12:00 UTC);
-            let cutoff = Retention::Rolling(time::Duration::days(window_days)).cutoff(now);
+            let now = ts("2028-06-15T12:00Z");
+            let cutoff =
+                Retention::Rolling(jiff::SignedDuration::from_hours(24 * window_days)).cutoff(now);
             let newest_swept = berlin_year_start(sweep_boundary(cutoff));
             assert!(
                 newest_swept <= cutoff,
@@ -2656,33 +2663,34 @@ mod tests {
 
     #[test]
     fn the_sweep_boundary_is_the_calendar_year_of_the_cutoff() {
-        use time::macros::datetime;
+        use crate::ts;
 
         // The registry's `epoch` column is one integer shared by every
         // commodity, so the sweep has no `sparte` to ask with — and must not
         // borrow the gas boundary, which would push every epoch a year later.
-        assert_eq!(sweep_boundary(datetime!(2026-01-01 0:00 UTC)), 2026);
-        assert_eq!(sweep_boundary(datetime!(2025-12-31 23:00 UTC)), 2026);
-        assert_eq!(sweep_boundary(datetime!(2025-12-31 22:59 UTC)), 2025);
+        assert_eq!(sweep_boundary(ts("2026-01-01T00:00Z")), 2026);
+        assert_eq!(sweep_boundary(ts("2025-12-31T23:00Z")), 2026);
+        assert_eq!(sweep_boundary(ts("2025-12-31T22:59Z")), 2025);
     }
 
     #[test]
     fn a_whole_gastag_shares_one_epoch_even_across_new_year() {
-        use time::{Duration, macros::datetime};
+        use crate::ts;
+        use jiff::SignedDuration;
 
         // A Gastag is the unit an MSCONS Lastgang is delivered in, and one
         // reference is stored per delivery. Gastag 2025-12-31 runs to 06:00 on
         // 1 January, so on the calendar rule its intervals would straddle two
         // epochs and the delivery could not be written at all.
-        let start = datetime!(2025-12-31 5:00 UTC); // 06:00 Berlin
+        let start = ts("2025-12-31T05:00Z"); // 06:00 Berlin
         let mut at = start;
-        while at < start + Duration::hours(24) {
+        while at < start + SignedDuration::from_hours(24) {
             assert_eq!(
                 retention_epoch(at, Sparte::Gas),
                 2025,
                 "{at} left the epoch its Gastag is balanced in"
             );
-            at += Duration::minutes(15);
+            at += SignedDuration::from_mins(15);
         }
     }
 
@@ -2746,7 +2754,7 @@ mod tests {
 
     #[test]
     fn the_statutory_ceiling_starts_at_the_end_of_the_collection_year() {
-        use time::macros::datetime;
+        use crate::ts;
 
         // § 60 Abs. 6 MsbG: three years *ab dem Schluss des Kalenderjahres*. A
         // value collected on 2 January 2025 comes due on 31 December 2028, not
@@ -2756,44 +2764,44 @@ mod tests {
         // Berlin's year boundary, so a UTC instant in the last hour of the year
         // is already the next one locally.
         assert_eq!(
-            policy.cutoff(datetime!(2028-01-02 00:00 UTC)),
-            datetime!(2024-12-31 23:00 UTC)
+            policy.cutoff(ts("2028-01-02T00:00Z")),
+            ts("2024-12-31T23:00Z")
         );
         assert_eq!(
-            policy.cutoff(datetime!(2028-12-31 23:00 UTC)),
-            datetime!(2025-12-31 23:00 UTC)
+            policy.cutoff(ts("2028-12-31T23:00Z")),
+            ts("2025-12-31T23:00Z")
         );
 
         // The cutoff does not move within a year, so a daily sweep is stable —
         // and a value's own year is either wholly due or wholly not.
         assert_eq!(
-            policy.cutoff(datetime!(2028-03-01 00:00 UTC)),
-            policy.cutoff(datetime!(2028-11-30 00:00 UTC)),
+            policy.cutoff(ts("2028-03-01T00:00Z")),
+            policy.cutoff(ts("2028-11-30T00:00Z")),
         );
     }
 
     #[test]
     fn a_rolling_window_is_measured_from_the_sweep() {
-        use time::macros::datetime;
+        use crate::ts;
 
-        let now = datetime!(2028-06-01 00:00 UTC);
+        let now = ts("2028-06-01T00:00Z");
         assert_eq!(
-            Retention::Rolling(time::Duration::days(90)).cutoff(now),
-            now - time::Duration::days(90)
+            Retention::Rolling(jiff::SignedDuration::from_hours(24 * 90)).cutoff(now),
+            now - jiff::SignedDuration::from_hours(24 * 90)
         );
     }
 
     #[test]
     fn a_period_the_calendar_cannot_express_keeps_everything() {
-        use time::macros::datetime;
+        use crate::ts;
 
         // The one arithmetic mistake here that cannot be undone. A retention
         // period too wide to represent has a safe reading — "keep everything" —
         // and a catastrophic one: fall back to subtracting nothing and the cutoff
         // becomes *this* year, so every subject in the store is due at once and
         // every linkage is destroyed. Both arms saturate towards keeping.
-        let now = datetime!(2028-06-01 00:00 UTC);
-        let epoch = datetime!(1970-01-01 00:00 UTC);
+        let now = ts("2028-06-01T00:00Z");
+        let epoch = ts("1970-01-01T00:00Z");
 
         for years in [u32::MAX, i32::MAX as u32, 100_000, 12_030, 10_000] {
             let cutoff = Retention::CalendarYears(years).cutoff(now);
@@ -2803,12 +2811,12 @@ mod tests {
                  readings due that are nowhere near the ceiling"
             );
         }
-        assert!(Retention::Rolling(time::Duration::MAX).cutoff(now) < epoch);
+        assert!(Retention::Rolling(jiff::SignedDuration::MAX).cutoff(now) < epoch);
 
         // And an ordinary period still works, so the guard has not swallowed it.
         assert_eq!(
             Retention::CalendarYears(3).cutoff(now),
-            datetime!(2024-12-31 23:00 UTC)
+            ts("2024-12-31T23:00Z")
         );
     }
 
@@ -2826,7 +2834,7 @@ mod tests {
         // survive the erasure it documents.
         let record = ErasureRecord {
             subject: Some(SubjectRef::mint(2026)),
-            erased_at: OffsetDateTime::UNIX_EPOCH,
+            erased_at: Timestamp::UNIX_EPOCH,
             reason: "DSAR-2026-0042".to_string(),
             actor: "privacy-team".to_string(),
             trigger: ErasureTrigger::Request,

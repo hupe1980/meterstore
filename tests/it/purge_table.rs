@@ -12,19 +12,19 @@
 
 #![cfg(feature = "testkit")]
 
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::HotStore;
 use meterstore::config::TableConfig;
 use meterstore::testkit::{MeteringWorkload, TestHarness};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 /// A store with data in both tiers.
 async fn populated() -> (TestHarness, meterstore::MeterStore) {
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(START, START + Duration::days(4))
+        .ensure_partitions(START, START + SignedDuration::from_hours(24 * 4))
         .await
         .expect("partitions");
     harness.seed_watermark(START).await.expect("watermark");
@@ -41,7 +41,7 @@ async fn populated() -> (TestHarness, meterstore::MeterStore) {
     // Archive part of it, so both tiers genuinely hold rows.
     store
         .admin()
-        .archive(START + Duration::days(2), 1)
+        .archive(START + SignedDuration::from_hours(24 * 2), 1)
         .await
         .expect("archive");
 
@@ -110,15 +110,17 @@ async fn a_detached_orphan_does_not_survive_the_purge() {
     // to every query, and to the orphan check, which needs the parent to find it.
     let (harness, store) = populated().await;
 
-    let partition =
-        meterstore::tiering::store::PartitionId::new(TestHarness::TABLE, START + Duration::days(2));
+    let partition = meterstore::tiering::store::PartitionId::new(
+        TestHarness::TABLE,
+        START + SignedDuration::from_hours(24 * 2),
+    );
     harness
         .hot()
         .detach_partition(&partition)
         .await
         .expect("simulate an interrupted run");
 
-    let name = partition.relation_name().expect("name");
+    let name = partition.relation_name();
     let exists: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = $1)")
             .bind(&name)
@@ -175,11 +177,11 @@ async fn purging_one_table_leaves_another_intact() {
     let harness = TestHarness::start().await.expect("harness");
 
     let keep = TableConfig::new("keep_versions")
-        .settlement_lag(Duration::days(1))
+        .settlement_lag(SignedDuration::from_hours(24))
         .build()
         .expect("config");
     let leaving = TableConfig::new("leaving_versions")
-        .settlement_lag(Duration::days(1))
+        .settlement_lag(SignedDuration::from_hours(24))
         .build()
         .expect("config");
 
@@ -198,13 +200,13 @@ async fn purging_one_table_leaves_another_intact() {
             .ensure_partitions(
                 store.config().name(),
                 START,
-                START + Duration::days(3),
-                Duration::DAY,
+                START + SignedDuration::from_hours(24 * 3),
+                SignedDuration::from_hours(24),
             )
             .await
             .expect("partitions");
         harness
-            .seed_watermark_for(store.config().name(), START, Duration::DAY)
+            .seed_watermark_for(store.config().name(), START, SignedDuration::from_hours(24))
             .await
             .expect("watermark");
         store
@@ -254,7 +256,7 @@ async fn a_purged_table_leaves_no_reclaimed_mark_for_its_successor() {
            ON CONFLICT ("table") DO UPDATE SET reclaimed_below = EXCLUDED.reclaimed_below"#,
     )
     .bind(TestHarness::TABLE)
-    .bind(START + Duration::days(2))
+    .bind(crate::Pg(START + SignedDuration::from_hours(24 * 2)))
     .execute(&crate::fixture_pool(harness.url()))
     .await
     .expect("mark");
@@ -278,7 +280,7 @@ async fn a_purged_table_leaves_no_reclaimed_mark_for_its_successor() {
     let fresh = harness.store().await.expect("store");
     fresh.admin().create_tables().await.expect("recreate");
     harness
-        .ensure_partitions(START, START + Duration::days(4))
+        .ensure_partitions(START, START + SignedDuration::from_hours(24 * 4))
         .await
         .expect("partitions");
     harness.seed_watermark(START).await.expect("watermark");
@@ -296,7 +298,7 @@ async fn a_write_into_a_window_being_archived_is_a_retryable_boundary_move() {
     // once the boundary is published, so the caller must be told to retry —
     // not that the delivery was refused.
     let (harness, store) = populated().await;
-    let window = START + Duration::days(3);
+    let window = START + SignedDuration::from_hours(24 * 3);
     let partition = meterstore::tiering::store::PartitionId::new(TestHarness::TABLE, window);
     harness
         .hot()
@@ -339,7 +341,12 @@ async fn a_write_that_loses_the_race_to_archival_lands_in_the_cold_tier_once() {
 
     let archiving = {
         let store = store.clone();
-        tokio::spawn(async move { store.admin().archive(window + Duration::days(2), 1).await })
+        tokio::spawn(async move {
+            store
+                .admin()
+                .archive(window + SignedDuration::from_hours(24 * 2), 1)
+                .await
+        })
     };
 
     let correction = MeteringWorkload::new(window)
@@ -359,7 +366,7 @@ async fn a_write_that_loses_the_race_to_archival_lands_in_the_cold_tier_once() {
 
     assert_eq!(
         store.watermark().await.unwrap().get(),
-        window + Duration::DAY,
+        window + SignedDuration::from_hours(24),
         "the window was archived"
     );
     assert_eq!(
@@ -382,7 +389,7 @@ async fn a_purge_interrupted_or_repeated_finishes_the_job() {
            ON CONFLICT ("table") DO UPDATE SET reclaimed_below = EXCLUDED.reclaimed_below"#,
     )
     .bind(TestHarness::TABLE)
-    .bind(START + Duration::days(1))
+    .bind(crate::Pg(START + SignedDuration::from_hours(24)))
     .execute(&crate::fixture_pool(harness.url()))
     .await
     .expect("mark");

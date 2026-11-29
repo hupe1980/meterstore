@@ -8,7 +8,7 @@
 //! inclusive and rows are counted twice, too exclusive and they vanish. The
 //! split is therefore computed in one place and exhaustively tested.
 
-use time::OffsetDateTime;
+use jiff::Timestamp;
 
 use crate::watermark::TieringWatermark;
 
@@ -18,8 +18,8 @@ use crate::watermark::TieringWatermark;
 /// is `TimeRange::unbounded()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeRange {
-    start: Option<OffsetDateTime>,
-    end: Option<OffsetDateTime>,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
 }
 
 impl TimeRange {
@@ -28,7 +28,7 @@ impl TimeRange {
     /// Bounds that cross produce an empty range rather than an error: a query
     /// like `from >= '2026-02-01' AND from < '2026-01-01'` is legal SQL that
     /// simply matches nothing.
-    pub fn new(start: Option<OffsetDateTime>, end: Option<OffsetDateTime>) -> Self {
+    pub fn new(start: Option<Timestamp>, end: Option<Timestamp>) -> Self {
         Self { start, end }
     }
 
@@ -41,17 +41,17 @@ impl TimeRange {
     }
 
     /// A closed range.
-    pub fn between(start: OffsetDateTime, end: OffsetDateTime) -> Self {
+    pub fn between(start: Timestamp, end: Timestamp) -> Self {
         Self::new(Some(start), Some(end))
     }
 
     /// Inclusive lower bound, if any.
-    pub const fn start(self) -> Option<OffsetDateTime> {
+    pub const fn start(self) -> Option<Timestamp> {
         self.start
     }
 
     /// Exclusive upper bound, if any.
-    pub const fn end(self) -> Option<OffsetDateTime> {
+    pub const fn end(self) -> Option<Timestamp> {
         self.end
     }
 
@@ -66,7 +66,7 @@ impl TimeRange {
     }
 
     /// Narrow this range to end no later than `limit`.
-    fn capped_at(self, limit: OffsetDateTime) -> Self {
+    fn capped_at(self, limit: Timestamp) -> Self {
         let end = match self.end {
             Some(e) => Some(e.min(limit)),
             None => Some(limit),
@@ -78,7 +78,7 @@ impl TimeRange {
     }
 
     /// Narrow this range to start no earlier than `limit`.
-    fn floored_at(self, limit: OffsetDateTime) -> Self {
+    fn floored_at(self, limit: Timestamp) -> Self {
         let start = match self.start {
             Some(s) => Some(s.max(limit)),
             None => Some(limit),
@@ -170,9 +170,9 @@ pub fn split(range: TimeRange, watermark: TieringWatermark) -> TierSplit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use time::macros::datetime;
+    use crate::ts;
 
-    const BOUNDARY: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+    const BOUNDARY: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
     fn watermark() -> TieringWatermark {
         TieringWatermark::new(BOUNDARY)
@@ -180,10 +180,7 @@ mod tests {
 
     #[test]
     fn a_range_entirely_below_the_watermark_is_cold_only() {
-        let r = TimeRange::between(
-            datetime!(2026-07-01 00:00 UTC),
-            datetime!(2026-07-10 00:00 UTC),
-        );
+        let r = TimeRange::between(ts("2026-07-01T00:00Z"), ts("2026-07-10T00:00Z"));
         let s = split(r, watermark());
 
         assert_eq!(s.cold, Some(r));
@@ -194,10 +191,7 @@ mod tests {
 
     #[test]
     fn a_range_entirely_at_or_above_the_watermark_is_hot_only() {
-        let r = TimeRange::between(
-            datetime!(2026-07-25 00:00 UTC),
-            datetime!(2026-07-30 00:00 UTC),
-        );
+        let r = TimeRange::between(ts("2026-07-25T00:00Z"), ts("2026-07-30T00:00Z"));
         let s = split(r, watermark());
 
         assert_eq!(s.hot, Some(r));
@@ -207,8 +201,8 @@ mod tests {
 
     #[test]
     fn a_range_spanning_the_watermark_is_cut_at_it() {
-        let start = datetime!(2026-07-10 00:00 UTC);
-        let end = datetime!(2026-07-30 00:00 UTC);
+        let start = ts("2026-07-10T00:00Z");
+        let end = ts("2026-07-30T00:00Z");
         let s = split(TimeRange::between(start, end), watermark());
 
         assert!(s.spans_tiers());
@@ -220,8 +214,8 @@ mod tests {
     fn the_halves_are_disjoint_and_gapless() {
         // The property that makes UNION ALL correct: cold ends exactly where
         // hot begins, and neither includes the other's rows.
-        let start = datetime!(2026-07-10 00:00 UTC);
-        let end = datetime!(2026-07-30 00:00 UTC);
+        let start = ts("2026-07-10T00:00Z");
+        let end = ts("2026-07-30T00:00Z");
         let s = split(TimeRange::between(start, end), watermark());
 
         let cold = s.cold.unwrap();
@@ -236,7 +230,7 @@ mod tests {
         // `from >= watermark` is hot. A range starting exactly at the boundary
         // must not read cold at all, or the same row is fetched twice.
         let s = split(
-            TimeRange::between(BOUNDARY, datetime!(2026-07-25 00:00 UTC)),
+            TimeRange::between(BOUNDARY, ts("2026-07-25T00:00Z")),
             watermark(),
         );
         assert_eq!(s.cold, None);
@@ -247,7 +241,7 @@ mod tests {
     fn a_range_ending_exactly_at_the_boundary_is_cold_only() {
         // Exclusive upper bound: `from < watermark` is entirely cold.
         let s = split(
-            TimeRange::between(datetime!(2026-07-10 00:00 UTC), BOUNDARY),
+            TimeRange::between(ts("2026-07-10T00:00Z"), BOUNDARY),
             watermark(),
         );
         assert!(s.is_cold_only());
@@ -267,11 +261,11 @@ mod tests {
 
     #[test]
     fn a_half_open_range_keeps_its_open_side() {
-        let after = TimeRange::new(Some(datetime!(2026-07-10 00:00 UTC)), None);
+        let after = TimeRange::new(Some(ts("2026-07-10T00:00Z")), None);
         let s = split(after, watermark());
         assert_eq!(s.hot.unwrap().end(), None);
 
-        let before = TimeRange::new(None, Some(datetime!(2026-07-25 00:00 UTC)));
+        let before = TimeRange::new(None, Some(ts("2026-07-25T00:00Z")));
         let s = split(before, watermark());
         assert_eq!(s.cold.unwrap().start(), None);
     }
@@ -279,10 +273,7 @@ mod tests {
     #[test]
     fn an_empty_range_reads_nothing() {
         // Legal SQL that matches nothing must not be turned into a full scan.
-        let inverted = TimeRange::between(
-            datetime!(2026-02-01 00:00 UTC),
-            datetime!(2026-01-01 00:00 UTC),
-        );
+        let inverted = TimeRange::between(ts("2026-02-01T00:00Z"), ts("2026-01-01T00:00Z"));
         assert!(inverted.is_empty());
 
         let s = split(inverted, watermark());
@@ -292,7 +283,7 @@ mod tests {
 
     #[test]
     fn a_zero_width_range_reads_nothing() {
-        let t = datetime!(2026-07-15 00:00 UTC);
+        let t = ts("2026-07-15T00:00Z");
         assert!(split(TimeRange::between(t, t), watermark()).is_empty());
     }
 
@@ -300,10 +291,7 @@ mod tests {
     fn an_empty_watermark_sends_everything_to_the_hot_tier() {
         // Nothing archived yet: there is no cold data to read.
         let s = split(
-            TimeRange::between(
-                datetime!(2026-07-01 00:00 UTC),
-                datetime!(2026-07-30 00:00 UTC),
-            ),
+            TimeRange::between(ts("2026-07-01T00:00Z"), ts("2026-07-30T00:00Z")),
             TieringWatermark::empty(),
         );
         assert_eq!(s.cold, None);
@@ -322,8 +310,8 @@ mod tests {
     #[test]
     fn every_instant_in_the_query_lands_in_exactly_one_tier() {
         // Exhaustive check of the property the whole design rests on.
-        let start = datetime!(2026-07-18 00:00 UTC);
-        let end = datetime!(2026-07-22 00:00 UTC);
+        let start = ts("2026-07-18T00:00Z");
+        let end = ts("2026-07-22T00:00Z");
         let s = split(TimeRange::between(start, end), watermark());
 
         let mut probe = start;
@@ -340,7 +328,7 @@ mod tests {
                 "{probe} landed in {} tiers, expected exactly 1",
                 u8::from(in_cold) + u8::from(in_hot)
             );
-            probe += time::Duration::hours(1);
+            probe += jiff::SignedDuration::from_hours(1);
         }
     }
 }
@@ -357,13 +345,13 @@ mod properties {
     use super::*;
     use proptest::prelude::*;
 
-    fn at(seconds: i64) -> OffsetDateTime {
-        OffsetDateTime::from_unix_timestamp(seconds).expect("in range")
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::from_second(seconds).expect("in range")
     }
 
     const WINDOW: std::ops::Range<i64> = 0..40;
 
-    fn covers(range: TimeRange, t: OffsetDateTime) -> bool {
+    fn covers(range: TimeRange, t: Timestamp) -> bool {
         range.start().is_none_or(|s| t >= s) && range.end().is_none_or(|e| t < e)
     }
 

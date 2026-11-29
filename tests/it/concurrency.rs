@@ -35,14 +35,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::MeterStore;
 use meterstore::config::TableConfig;
 use meterstore::testkit::{MeteringWorkload, TestHarness};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
 /// The instant the workload starts from.
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 /// Days written up front, and therefore the range every reader counts over.
 const DAYS: i64 = 6;
 /// Measuring points, one channel each.
@@ -74,8 +74,8 @@ const EXPECTED_ROWS: u64 = (DAYS as u64) * 96 * (METERS as u64);
 async fn seeded() -> (TestHarness, Arc<MeterStore>) {
     let harness = TestHarness::with_config(
         TableConfig::new(TestHarness::TABLE)
-            .settlement_lag(Duration::DAY)
-            .reader_grace(Duration::HOUR)
+            .settlement_lag(SignedDuration::from_hours(24))
+            .reader_grace(SignedDuration::from_hours(1))
             .build()
             .expect("config"),
     )
@@ -88,7 +88,7 @@ async fn seeded() -> (TestHarness, Arc<MeterStore>) {
     let (from, to) = workload.range();
 
     harness
-        .ensure_partitions(from, to + Duration::days(2))
+        .ensure_partitions(from, to + SignedDuration::from_hours(24 * 2))
         .await
         .expect("partitions");
     harness.seed_watermark(from).await.expect("watermark");
@@ -151,7 +151,7 @@ async fn a_count_is_exact_while_archival_moves_the_data_under_it() {
         tokio::spawn(async move {
             // A one-day settlement lag, so `START + n + 1` closes the nth window.
             for day in 1..=DAYS {
-                let now = START + Duration::days(day + 1);
+                let now = START + SignedDuration::from_hours(24 * (day + 1));
                 store.admin().archive(now, 4).await.expect("archive");
                 tokio::task::yield_now().await;
             }
@@ -209,12 +209,8 @@ async fn ingest_archival_and_reads_together_leave_the_written_range_exact() {
     let counted = format!(
         r#"SELECT count(*) AS n FROM "{}" WHERE "from" >= '{}' AND "from" < '{}'"#,
         store.resolved_table(),
-        START
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap(),
-        (START + Duration::days(DAYS))
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap(),
+        START,
+        START + SignedDuration::from_hours(24 * DAYS),
     );
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -252,12 +248,13 @@ async fn ingest_archival_and_reads_together_leave_the_written_range_exact() {
         let store = Arc::clone(&store);
         tokio::spawn(async move {
             for day in 0..3i64 {
-                let ahead = MeteringWorkload::new(START + Duration::days(DAYS + day))
-                    .seed(0xA11CE)
-                    .malo_ids(METERS)
-                    .days(1)
-                    .generate()
-                    .expect("workload");
+                let ahead =
+                    MeteringWorkload::new(START + SignedDuration::from_hours(24 * (DAYS + day)))
+                        .seed(0xA11CE)
+                        .malo_ids(METERS)
+                        .days(1)
+                        .generate()
+                        .expect("workload");
                 for delivery in &ahead {
                     store
                         .append(std::slice::from_ref(delivery))
@@ -276,7 +273,7 @@ async fn ingest_archival_and_reads_together_leave_the_written_range_exact() {
             for day in 1..=DAYS {
                 store
                     .admin()
-                    .archive(START + Duration::days(day + 1), 4)
+                    .archive(START + SignedDuration::from_hours(24 * (day + 1)), 4)
                     .await
                     .expect("archive");
                 tokio::task::yield_now().await;
@@ -318,11 +315,11 @@ async fn corrections_landing_during_a_scan_are_never_double_counted() {
     // every read is a cold-only scan — the elision path.
     store
         .admin()
-        .archive(START + Duration::days(DAYS + 2), 16)
+        .archive(START + SignedDuration::from_hours(24 * (DAYS + 2)), 16)
         .await
         .expect("archive");
     assert!(
-        store.watermark().await.unwrap().get() >= START + Duration::days(DAYS),
+        store.watermark().await.unwrap().get() >= START + SignedDuration::from_hours(24 * DAYS),
         "the range must be entirely cold for this to exercise elision"
     );
     assert_eq!(resolved_count(&store).await, EXPECTED_ROWS, "archived");
@@ -565,7 +562,7 @@ async fn two_replicas_racing_to_archive_leave_the_range_exact() {
     let mut archived = 0usize;
 
     for day in 1..=DAYS + 1 {
-        let now = START + Duration::days(day + 1);
+        let now = START + SignedDuration::from_hours(24 * (day + 1));
         let (ra, rb) = tokio::join!(a.run_once(now), b.run_once(now));
         let (ra, rb) = (ra.expect("replica a"), rb.expect("replica b"));
 

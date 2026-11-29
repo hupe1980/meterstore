@@ -33,12 +33,12 @@
 //! and mean nothing at all.
 
 use crate::delivery::{MeasurementSource, ProvenanceEntry};
+use jiff::Timestamp;
 use metering::QualityFlag;
 use metering::Resolution;
 use metering::ids::obis::ObisCode;
 use metering::ids::{MaloId, MeloId};
 use metering::series::reading::MeterReading;
-use time::OffsetDateTime;
 
 use std::collections::BTreeMap;
 
@@ -57,8 +57,8 @@ pub struct ReadingsQuery<'a> {
     malo_id: MaloId,
     melo_id: Option<MeloId>,
     obis_code: Option<String>,
-    from: Option<OffsetDateTime>,
-    to: Option<OffsetDateTime>,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
     filters: Vec<(String, ScalarValue)>,
     quality: Vec<QualityFlag>,
     latest_only: bool,
@@ -150,7 +150,7 @@ impl<'a> ReadingsQuery<'a> {
     /// Zählerstandsgang is stored at the Lastgang's own cadence, so an unbounded
     /// read is a decade of quarter-hours.
     #[must_use]
-    pub fn range(mut self, from: OffsetDateTime, to: OffsetDateTime) -> Self {
+    pub fn range(mut self, from: Timestamp, to: Timestamp) -> Self {
         self.from = Some(from);
         self.to = Some(to);
         self
@@ -158,14 +158,14 @@ impl<'a> ReadingsQuery<'a> {
 
     /// Read from `from` onwards.
     #[must_use]
-    pub fn since(mut self, from: OffsetDateTime) -> Self {
+    pub fn since(mut self, from: Timestamp) -> Self {
         self.from = Some(from);
         self
     }
 
     /// Read up to, but excluding, `to`.
     #[must_use]
-    pub fn until(mut self, to: OffsetDateTime) -> Self {
+    pub fn until(mut self, to: Timestamp) -> Self {
         self.to = Some(to);
         self
     }
@@ -571,7 +571,7 @@ fn merge(
     let mut cadence: Option<Resolution> = None;
     let mut provenance: Vec<ProvenanceEntry> = Vec::new();
     let mut source: Option<MeasurementSource> = None;
-    let mut recorded_at: Option<OffsetDateTime> = None;
+    let mut recorded_at: Option<Timestamp> = None;
     let mut sparte = None;
     let mut unit = None;
     let mut version = None;
@@ -721,11 +721,11 @@ fn render(values: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ts;
     use crate::version::{ScopedVersion, Version, VersionScope};
     use metering::series::interval::Sparte;
     use metering::series::reading::MeterReading;
     use rust_decimal::Decimal;
-    use time::macros::datetime;
 
     fn malo() -> MaloId {
         "12345678905".parse().expect("a valid MaLo-ID")
@@ -745,7 +745,7 @@ mod tests {
     /// is exactly what makes a fold meaningless — differencing the result gives
     /// advances that alternate between two registers.
     fn one_reading(obis: &str) -> StoredReadings {
-        let at = datetime!(2026-07-20 00:00 UTC);
+        let at = ts("2026-07-20T00:00Z");
         let code = obis.parse().expect("a valid OBIS code");
         StoredReadings::new(
             malo(),
@@ -778,7 +778,7 @@ mod tests {
         // everything it looks at.
         let mut second = one_reading("1-0:1.8.0");
         second.readings[0].value = Decimal::new(9_999, 0);
-        second.recorded_at += time::Duration::hours(1);
+        second.recorded_at += jiff::SignedDuration::from_hours(1);
 
         let err = merge(malo(), None, &[], vec![one_reading("1-0:1.8.0"), second]).unwrap_err();
 
@@ -797,9 +797,9 @@ mod tests {
         // twice, which is the whole of a Zählerstandsgang.
         let first = one_reading("1-0:1.8.0");
         let mut later = one_reading("1-0:1.8.0");
-        later.readings[0].at += time::Duration::minutes(15);
+        later.readings[0].at += jiff::SignedDuration::from_mins(15);
         later.readings[0].value = Decimal::new(1_240, 0);
-        later.recorded_at += time::Duration::hours(1);
+        later.recorded_at += jiff::SignedDuration::from_hours(1);
 
         let folded = merge(malo(), None, &[], vec![first, later])
             .unwrap()

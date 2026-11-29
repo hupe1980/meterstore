@@ -21,14 +21,15 @@ use meterstore::hot::PostgresHot;
 use meterstore::tiering::store::{ColdStore, HotStore};
 use meterstore::{MeterStore, ScopedVersion, SubjectRegistry, Version, VersionScope};
 
+use crate::ts;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent};
 use iceberg_catalog_sql::{
     SQL_CATALOG_PROP_BIND_STYLE, SQL_CATALOG_PROP_URI, SQL_CATALOG_PROP_WAREHOUSE, SqlBindStyle,
     SqlCatalogBuilder,
 };
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::delivery::{MeasurementSeries, MeasurementSource};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
 /// The deployment's subject registry, reached through the one table handle these
 /// tests hold.
@@ -42,13 +43,13 @@ fn subjects(store: &meterstore::MeterStore) -> &meterstore::SubjectRegistry {
 }
 
 const TABLE: &str = "readings_versions";
-const D20: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
-const D21: OffsetDateTime = datetime!(2026-07-21 00:00 UTC);
+const D20: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
+const D21: Timestamp = Timestamp::constant(1784592000, 0); // 2026-07-21T00:00Z
 const SECRET: &[u8] = b"test-suppression-key-32-bytes!!!";
 /// A second subject-bearing stream, the shape every EDM deployment has.
 const SECOND_TABLE: &str = "esa_typ2_versions";
 /// An interval well past any retention ceiling the sweep tests use.
-const OLD: OffsetDateTime = datetime!(2022-07-20 00:00 UTC);
+const OLD: Timestamp = Timestamp::constant(1658275200, 0); // 2022-07-20T00:00Z
 
 /// A store whose readings carry a pseudonymous subject reference.
 async fn store_with_subjects() -> (MeterStore, tempfile::TempDir) {
@@ -85,7 +86,7 @@ async fn store_with_subjects() -> (MeterStore, tempfile::TempDir) {
     ));
 
     let config = TableConfig::new(TABLE)
-        .settlement_lag(Duration::days(1))
+        .settlement_lag(SignedDuration::from_hours(24))
         .subject_column("subject_ref")
         .build()
         .expect("config");
@@ -95,7 +96,7 @@ async fn store_with_subjects() -> (MeterStore, tempfile::TempDir) {
     // The provider is resolved at build time, so both tiers must exist first.
     hot_dyn.create_tables(&config).await.expect("hot table");
     cold_dyn.create_tables(&config).await.expect("cold table");
-    hot.ensure_partitions(TABLE, D20, D21, Duration::DAY)
+    hot.ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
         .await
         .expect("partitions");
 
@@ -165,7 +166,7 @@ async fn catalog_with_subjects() -> (meterstore::MeterCatalog, tempfile::TempDir
     let mut builder = meterstore::MeterCatalog::builder();
     for name in [TABLE, SECOND_TABLE] {
         let config = TableConfig::new(name)
-            .settlement_lag(Duration::days(1))
+            .settlement_lag(SignedDuration::from_hours(24))
             .subject_column("subject_ref")
             .build()
             .expect("config");
@@ -174,9 +175,14 @@ async fn catalog_with_subjects() -> (meterstore::MeterCatalog, tempfile::TempDir
         let cold_dyn: Arc<dyn ColdStore> = cold.clone();
         hot_dyn.create_tables(&config).await.expect("hot table");
         cold_dyn.create_tables(&config).await.expect("cold table");
-        hot.ensure_partitions(name, D20, OLD + Duration::days(400), Duration::DAY)
-            .await
-            .expect("partitions");
+        hot.ensure_partitions(
+            name,
+            D20,
+            OLD + SignedDuration::from_hours(24 * 400),
+            SignedDuration::from_hours(24),
+        )
+        .await
+        .expect("partitions");
 
         builder = builder.table(
             MeterStore::builder()
@@ -197,10 +203,10 @@ fn reading(subject: Option<&str>) -> StoredSeries {
 
 /// The same, at a chosen interval start — for the retention sweep, whose whole
 /// question is how old a subject's readings are.
-fn reading_at(from: OffsetDateTime, subject: Option<&str>) -> StoredSeries {
+fn reading_at(from: Timestamp, subject: Option<&str>) -> StoredSeries {
     let interval = metering::series::interval::MeterInterval::new(
         from,
-        from + Duration::minutes(15),
+        from + SignedDuration::from_mins(15),
         rust_decimal::Decimal::new(42, 0),
         metering::QualityFlag::Measured,
     )
@@ -214,7 +220,7 @@ fn reading_at(from: OffsetDateTime, subject: Option<&str>) -> StoredSeries {
             operator_id: "test".to_string(),
             reason: "fixture".to_string(),
         },
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     );
 
     let stored = StoredSeries::new(
@@ -225,7 +231,7 @@ fn reading_at(from: OffsetDateTime, subject: Option<&str>) -> StoredSeries {
             VersionScope::for_interval("9900000000003", from, Sparte::Strom).unwrap(),
             Version::new(1).unwrap(),
         ),
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     );
 
     match subject {
@@ -286,7 +292,7 @@ async fn a_replay_after_erasure_cannot_rebuild_the_link() {
             &subject,
             "DSAR-2026-0042",
             "privacy-team",
-            datetime!(2026-07-27 12:00 UTC),
+            ts("2026-07-27T12:00Z"),
         )
         .await
         .unwrap();
@@ -328,7 +334,7 @@ async fn the_readings_survive_erasure_and_stop_being_attributable() {
             &subject,
             "DSAR-2026-0042",
             "privacy-team",
-            datetime!(2026-07-27 12:00 UTC),
+            ts("2026-07-27T12:00Z"),
         )
         .await
         .unwrap();
@@ -364,7 +370,7 @@ async fn the_retention_sweep_anonymises_only_subjects_past_the_ceiling() {
     // request for it — it comes due on its own.
     let (store, _w) = store_with_subjects().await;
 
-    let long_ago = datetime!(2021-03-01 00:00 UTC);
+    let long_ago = ts("2021-03-01T00:00Z");
     let old = subjects(&store)
         .register("customer-moved-out", long_ago, Sparte::Strom)
         .await
@@ -383,7 +389,7 @@ async fn the_retention_sweep_anonymises_only_subjects_past_the_ceiling() {
         .await
         .expect("current reading");
 
-    let cutoff = datetime!(2023-01-01 00:00 UTC);
+    let cutoff = ts("2023-01-01T00:00Z");
     let erased = subjects(&store)
         .expire_epochs_before(cutoff, "§ 60 Abs. 6 MsbG", "retention-job", D21)
         .await
@@ -541,7 +547,7 @@ async fn a_sweep_expires_one_year_of_a_subject_and_leaves_the_rest() {
         .await
         .expect("current reading");
 
-    let cutoff = datetime!(2023-01-01 00:00 UTC);
+    let cutoff = ts("2023-01-01T00:00Z");
     let erased = catalog
         .anonymise_before(cutoff, "§ 60 Abs. 6 MsbG", "retention-job", D21)
         .await
@@ -655,7 +661,7 @@ async fn declaring_a_subject_column_without_a_registry_fails_at_build() {
     // Otherwise the failure surfaces at the first erasure request, which is the
     // worst possible moment to learn the column was decoration.
     let config = TableConfig::new(TABLE)
-        .settlement_lag(Duration::days(1))
+        .settlement_lag(SignedDuration::from_hours(24))
         .subject_column("subject_ref")
         .build()
         .expect("config");
@@ -694,7 +700,7 @@ async fn a_sweep_needs_no_session_at_all_so_a_restricted_view_cannot_skew_it() {
 
     // A cutoff far in the future: under the old rule every restricted mode would
     // have found this subject due and erased it.
-    let cutoff = datetime!(2030-01-01 00:00 UTC);
+    let cutoff = ts("2030-01-01T00:00Z");
 
     for mode in [
         meterstore::ReadMode::Historical,
@@ -702,12 +708,7 @@ async fn a_sweep_needs_no_session_at_all_so_a_restricted_view_cannot_skew_it() {
     ] {
         let restricted = store.in_read_mode(mode).await.expect("derived session");
         let erased = subjects(&restricted)
-            .expire_epochs_before(
-                datetime!(2023-01-01 00:00 UTC),
-                "§ 60 Abs. 6 MsbG",
-                "job",
-                D21,
-            )
+            .expire_epochs_before(ts("2023-01-01T00:00Z"), "§ 60 Abs. 6 MsbG", "job", D21)
             .await
             .expect("a sweep decides from the calendar, not from what it can see");
         assert!(erased.is_empty(), "{mode:?} erased {erased:?}");
@@ -746,10 +747,10 @@ async fn a_sweep_needs_no_session_at_all_so_a_restricted_view_cannot_skew_it() {
 ///
 /// Gas is the only commodity whose balancing day is not the calendar day, so it
 /// is the only one where the epoch and the wall-clock year can disagree.
-fn gas_reading_at(from: OffsetDateTime, subject: Option<&str>) -> StoredSeries {
+fn gas_reading_at(from: Timestamp, subject: Option<&str>) -> StoredSeries {
     let interval = metering::series::interval::MeterInterval::new(
         from,
-        from + Duration::minutes(15),
+        from + SignedDuration::from_mins(15),
         rust_decimal::Decimal::new(42, 0),
         metering::QualityFlag::Measured,
     )
@@ -763,7 +764,7 @@ fn gas_reading_at(from: OffsetDateTime, subject: Option<&str>) -> StoredSeries {
             operator_id: "test".to_string(),
             reason: "fixture".to_string(),
         },
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     );
 
     let stored = StoredSeries::of(
@@ -773,7 +774,7 @@ fn gas_reading_at(from: OffsetDateTime, subject: Option<&str>) -> StoredSeries {
             VersionScope::for_interval("9900000000003", from, Sparte::Gas).unwrap(),
             Version::new(1).unwrap(),
         ),
-        datetime!(2026-07-27 06:00 UTC),
+        ts("2026-07-27T06:00Z"),
     );
 
     match subject {
@@ -794,7 +795,7 @@ async fn a_gas_reading_in_the_first_hours_of_the_year_is_storable() {
     // and the error would prescribe the very call that cannot satisfy it. Six
     // hours of gas a year, unstorable.
     let (store, _w) = store_with_subjects().await;
-    let at = datetime!(2026-01-01 0:00 UTC);
+    let at = ts("2026-01-01T00:00Z");
 
     let subject = subjects(&store)
         .register("customer-4821", at, Sparte::Gas)
@@ -819,7 +820,7 @@ async fn the_same_instant_is_a_different_epoch_for_electricity() {
     // the same instant is 2026 — and the reference minted for gas must not be
     // accepted on it, because the two come due a year apart.
     let (store, _w) = store_with_subjects().await;
-    let at = datetime!(2026-01-01 0:00 UTC);
+    let at = ts("2026-01-01T00:00Z");
 
     let gas = subjects(&store)
         .register("customer-4821", at, Sparte::Gas)
@@ -1029,10 +1030,10 @@ async fn the_sweep_runs_for_a_deployment_that_no_longer_declares_a_subject_colum
 
     let swept = catalog
         .anonymise_before(
-            datetime!(2023-01-01 00:00 UTC),
+            ts("2023-01-01T00:00Z"),
             "§ 60 Abs. 6 MsbG",
             "retention-job",
-            datetime!(2026-07-01 00:00 UTC),
+            ts("2026-07-01T00:00Z"),
         )
         .await
         .expect("the sweep runs without a subject column");

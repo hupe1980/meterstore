@@ -78,7 +78,7 @@ pub const VERSION_SCALE: i8 = 0;
 /// Timestamps are microsecond-precision UTC throughout.
 ///
 /// Nanoseconds would be absurd for 15-minute intervals, and milliseconds would
-/// not round-trip `time::OffsetDateTime` values that carry sub-millisecond
+/// not round-trip `jiff::Timestamp` values that carry sub-millisecond
 /// components from upstream systems.
 pub const TS_UNIT: TimeUnit = TimeUnit::Microsecond;
 
@@ -172,22 +172,20 @@ pub fn timestamp_type() -> DataType {
 ///
 /// # Infallible, and what makes it so
 ///
-/// `time` without the `large-dates` feature bounds `OffsetDateTime` at ±9999
-/// years — ±3.2 × 10^17 microseconds, comfortably inside `i64` — so every value
-/// that can be constructed converts, and a `Result` here would be an error arm no
-/// caller could produce and every caller would have to handle.
+/// A `jiff::Timestamp` spans ±9999 years, fixed by the type rather than by a
+/// feature — ±3.2 × 10^17 microseconds, comfortably inside `i64` — so every
+/// value that can be constructed converts, and a `Result` here would be an error
+/// arm no caller could produce.
 ///
-/// That is an assumption about a *dependency's* feature set, and feature
-/// unification means something else in the graph could enable `large-dates`
-/// without a line changing here. It is therefore asserted rather than assumed:
-/// `the_storage_encoding_holds_every_representable_instant` fails at this crate's
-/// boundary rather than as a wrapped timestamp inside a committed Parquet file.
+/// The conversion **floors**: an instant a few nanoseconds before 1970 belongs to
+/// the microsecond that contains it, not to the one after. `jiff`'s own
+/// `as_microsecond` truncates toward zero, which would round exactly that
+/// instant up into a slot it does not belong to.
 #[must_use]
-pub fn micros(instant: time::OffsetDateTime) -> i64 {
-    // The saturating fallback is unreachable while the test below passes; it is
-    // here so that a graph which does enable `large-dates` clamps to a wrong-but-
-    // bounded instant instead of wrapping to a plausible one in the far past.
-    i64::try_from(instant.unix_timestamp_nanos().div_euclid(1_000)).unwrap_or(i64::MAX)
+pub fn micros(instant: jiff::Timestamp) -> i64 {
+    // ±9999 years of nanoseconds is ±3.2 × 10^20, inside `i128`, and divided
+    // by a thousand inside `i64`.
+    instant.as_nanosecond().div_euclid(1_000) as i64
 }
 
 /// The inverse of [`micros`].
@@ -196,23 +194,24 @@ pub fn micros(instant: time::OffsetDateTime) -> i64 {
 /// here is a number read back out of storage, which a file this crate did not
 /// write may set to anything at all. Failing beats panicking, and beats an
 /// instant in the year 300 000.
-pub fn instant(micros: i64) -> Result<time::OffsetDateTime> {
-    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1_000)
+pub fn instant(micros: i64) -> Result<jiff::Timestamp> {
+    jiff::Timestamp::from_microsecond(micros)
         .map_err(|e| Error::decode("timestamp", format!("{micros}: {e}")))
 }
 
 /// A local date in the `Date32` encoding — days since the Unix epoch.
 #[must_use]
-pub fn date32(date: time::Date) -> i32 {
-    (date - EPOCH).whole_days() as i32
+pub fn date32(date: jiff::civil::Date) -> i32 {
+    // ±9999 years is about 3.7 million days.
+    (date.duration_since(EPOCH).as_secs() / 86_400) as i32
 }
 
 /// The inverse of [`date32`], failing rather than panicking on a value out of
 /// range — for the reason [`instant`] gives.
-pub fn date_of(days: i32) -> Result<time::Date> {
+pub fn date_of(days: i32) -> Result<jiff::civil::Date> {
     EPOCH
-        .checked_add(time::Duration::days(i64::from(days)))
-        .ok_or_else(|| Error::decode(col::BALANCING_DAY, format!("{days} is out of range")))
+        .checked_add(jiff::SignedDuration::from_hours(24 * i64::from(days)))
+        .map_err(|_| Error::decode(col::BALANCING_DAY, format!("{days} is out of range")))
 }
 
 /// A timestamp literal in the exact type the storage schema declares.
@@ -221,12 +220,12 @@ pub fn date_of(days: i32) -> Result<time::Date> {
 /// than coercing, and the `"UTC"` zone spelling, which has to be the schema's own
 /// or a comparison against the column carries a cast.
 #[must_use]
-pub fn timestamp_scalar(instant: time::OffsetDateTime) -> datafusion::common::ScalarValue {
+pub fn timestamp_scalar(instant: jiff::Timestamp) -> datafusion::common::ScalarValue {
     datafusion::common::ScalarValue::TimestampMicrosecond(Some(micros(instant)), Some("UTC".into()))
 }
 
 /// The Unix epoch as a date — the origin `Date32` counts from.
-const EPOCH: time::Date = time::macros::date!(1970 - 01 - 01);
+const EPOCH: jiff::civil::Date = jiff::civil::date(1970, 1, 1);
 
 /// Build the storage schema.
 ///
@@ -323,64 +322,55 @@ pub const SORT_COLUMNS: [&str; 2] = [col::MALO_ID, col::FROM];
 mod tests {
     use super::*;
 
+    use crate::ts;
+    use jiff::Timestamp;
+
     #[test]
     fn the_storage_encoding_holds_every_representable_instant() {
-        // What makes `micros` infallible. `time` without `large-dates` bounds
-        // `OffsetDateTime` at ±9999 years, which fits `i64` microseconds with
-        // three orders of magnitude to spare — so there is no error arm a caller
-        // could ever produce.
-        //
-        // That is an assumption about a *dependency's feature set*, and feature
-        // unification means something else in the graph can enable `large-dates`
-        // without a line changing here. This is where that stops being silent:
-        // the alternative is a timestamp saturating or wrapping inside a
-        // committed Parquet file, discovered by whoever reconciles it.
-        use time::{Date, OffsetDateTime, PrimitiveDateTime, Time};
-
-        for date in [Date::MIN, Date::MAX] {
-            for at in [Time::MIDNIGHT, Time::MAX] {
-                let instant = PrimitiveDateTime::new(date, at).assume_utc();
-                let nanos = instant.unix_timestamp_nanos().div_euclid(1_000);
-                assert!(
-                    i64::try_from(nanos).is_ok(),
-                    "{instant} does not fit the storage encoding — has `large-dates` \
-                     been enabled somewhere in the graph?"
-                );
-                assert_eq!(micros(instant), nanos as i64);
-            }
+        // What makes `micros` infallible: `jiff::Timestamp`'s range is fixed at
+        // ±9999 years by the type, which fits `i64` microseconds with three
+        // orders of magnitude to spare.
+        for edge in [Timestamp::MIN, Timestamp::MAX] {
+            let nanos = edge.as_nanosecond().div_euclid(1_000);
+            assert!(i64::try_from(nanos).is_ok(), "{edge} does not fit");
+            assert_eq!(micros(edge), nanos as i64);
+            assert_eq!(
+                instant(micros(edge)).unwrap().as_microsecond(),
+                micros(edge)
+            );
         }
 
         // Encoding keeps the instant in its microsecond on both sides of the epoch.
         assert_eq!(
-            micros(OffsetDateTime::UNIX_EPOCH - time::Duration::NANOSECOND),
+            micros(Timestamp::UNIX_EPOCH - jiff::SignedDuration::from_nanos(1)),
             -1
         );
 
         // And the inverse round-trips over the range the store actually holds.
-        let mut at = time::macros::datetime!(1970-01-01 00:00 UTC);
-        while at < time::macros::datetime!(2100-01-01 00:00 UTC) {
+        let mut at = ts("1970-01-01T00:00Z");
+        while at < ts("2100-01-01T00:00Z") {
             assert_eq!(instant(micros(at)).unwrap(), at);
-            at += time::Duration::days(97);
+            at += jiff::SignedDuration::from_hours(24 * 97);
         }
         assert_eq!(
-            instant(micros(OffsetDateTime::UNIX_EPOCH)).unwrap(),
-            OffsetDateTime::UNIX_EPOCH
+            instant(micros(Timestamp::UNIX_EPOCH)).unwrap(),
+            Timestamp::UNIX_EPOCH
         );
     }
 
     #[test]
     fn a_date_round_trips_through_the_date32_encoding() {
-        use time::macros::date;
+        use jiff::civil::date;
 
         for d in [
-            date!(1970 - 01 - 01),
-            date!(2026 - 03 - 29),
-            date!(2026 - 10 - 25),
-            date!(2100 - 12 - 31),
+            date(1970, 1, 1),
+            date(2026, 3, 29),
+            date(2026, 10, 25),
+            date(2100, 12, 31),
         ] {
             assert_eq!(date_of(date32(d)).unwrap(), d);
         }
-        assert_eq!(date32(date!(1970 - 01 - 01)), 0);
+        assert_eq!(date32(date(1970, 1, 1)), 0);
         // Read back from storage, so a value a file this crate did not write may
         // set to anything must fail rather than panic.
         assert!(date_of(i32::MAX).is_err());
@@ -393,7 +383,7 @@ mod tests {
         // Both halves were got wrong independently before this was one function:
         // the unit, so the engine compares like for like, and the zone spelling,
         // which has to be the schema's own or the comparison carries a cast.
-        let scalar = timestamp_scalar(time::macros::datetime!(2026-07-20 00:00 UTC));
+        let scalar = timestamp_scalar(ts("2026-07-20T00:00Z"));
         assert_eq!(
             scalar.data_type(),
             *storage_schema(&[])

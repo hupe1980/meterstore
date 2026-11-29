@@ -6,18 +6,18 @@
 
 #![cfg(feature = "testkit")]
 
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use meterstore::testkit::{MeteringWorkload, TestHarness};
 use meterstore::tiering::store::{HotStore, PartitionId};
-use time::macros::datetime;
-use time::{Duration, OffsetDateTime};
 
-const START: OffsetDateTime = datetime!(2026-07-20 00:00 UTC);
+const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
 #[tokio::test]
 async fn a_scan_short_a_reclaimed_window_is_a_retryable_boundary_move_through_sql() {
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(START, START + Duration::days(3))
+        .ensure_partitions(START, START + SignedDuration::from_hours(24 * 3))
         .await
         .expect("partitions");
     harness.seed_watermark(START).await.expect("watermark");
@@ -33,7 +33,7 @@ async fn a_scan_short_a_reclaimed_window_is_a_retryable_boundary_move_through_sq
     let hot = store.admin().hot_store();
     let first = PartitionId::new(TestHarness::TABLE, START);
     hot.detach_partition(&first).await.expect("detach");
-    hot.drop_partition(&first, START + Duration::DAY)
+    hot.drop_partition(&first, START + SignedDuration::from_hours(24))
         .await
         .expect("drop");
 
@@ -52,7 +52,7 @@ async fn a_scan_short_a_reclaimed_window_is_a_retryable_boundary_move_through_sq
 async fn two_days() -> (TestHarness, meterstore::MeterStore) {
     let harness = TestHarness::start().await.expect("harness");
     harness
-        .ensure_partitions(START, START + Duration::days(3))
+        .ensure_partitions(START, START + SignedDuration::from_hours(24 * 3))
         .await
         .expect("partitions");
     harness.seed_watermark(START).await.expect("watermark");
@@ -91,7 +91,7 @@ async fn a_hot_writer_overtaken_by_archival_recovers_on_retry() {
 
     store
         .admin()
-        .archive(START + Duration::days(2), 1)
+        .archive(START + SignedDuration::from_hours(24 * 2), 1)
         .await
         .expect("archive the first day");
 
@@ -112,7 +112,10 @@ async fn a_hot_writer_overtaken_by_archival_recovers_on_retry() {
             && refused.to_string().contains("cold tier"),
         "the retry names the tier the rows belong to: {refused:?}"
     );
-    assert_eq!(writer.watermark().get(), START + Duration::DAY);
+    assert_eq!(
+        writer.watermark().get(),
+        START + SignedDuration::from_hours(24)
+    );
 }
 
 #[tokio::test]
@@ -123,12 +126,12 @@ async fn a_reclaimed_window_is_never_created_again() {
     let first = PartitionId::new(TestHarness::TABLE, START);
     h.hot().detach_partition(&first).await.expect("detach");
     h.hot()
-        .drop_partition(&first, START + Duration::DAY)
+        .drop_partition(&first, START + SignedDuration::from_hours(24))
         .await
         .expect("drop");
 
     let err = h
-        .ensure_partitions(START, START + Duration::days(2))
+        .ensure_partitions(START, START + SignedDuration::from_hours(24 * 2))
         .await
         .expect_err("the first window was reclaimed");
     assert!(
