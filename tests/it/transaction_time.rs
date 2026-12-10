@@ -32,6 +32,26 @@ fn stored(
     version: u128,
     recorded_at: Timestamp,
 ) -> meterstore::encode::StoredSeries {
+    stored_from(
+        from,
+        kwh,
+        version,
+        recorded_at,
+        MeasurementSource::Mscons {
+            pid: 13_005,
+            message_ref: None,
+            sender_mp_id: "9900000000003".parse().expect("a valid Marktpartner-ID"),
+        },
+    )
+}
+
+fn stored_from(
+    from: Timestamp,
+    kwh: impl Into<Decimal>,
+    version: u128,
+    recorded_at: Timestamp,
+    source: MeasurementSource,
+) -> meterstore::encode::StoredSeries {
     let series = MeasurementSeries::new(
         "12345678905".parse().unwrap(),
         "1-0:1.8.0".parse().ok(),
@@ -45,11 +65,7 @@ fn stored(
             .expect("a non-empty interval")
             .with_obis("1-0:1.8.0".parse().unwrap()),
         ],
-        MeasurementSource::Mscons {
-            pid: 13_005,
-            message_ref: None,
-            sender_mp_id: "9900000000003".parse().expect("a valid Marktpartner-ID"),
-        },
+        source,
         recorded_at,
     );
     meterstore::encode::StoredSeries::new(
@@ -155,18 +171,54 @@ async fn as_known_at_excludes_an_interval_first_stored_later() {
 
 #[tokio::test]
 async fn as_known_at_reads_the_same_after_archival_to_cold() {
-    // The reproducibility claim: archival only moves a row (with its recorded_at)
-    // from hot to cold, so a transaction-time read returns the same value whether
-    // the row is served hot or cold.
     let (_h, store) = store().await;
+    let agreement = |revision: &str| MeasurementSource::EnergySharing {
+        agreement_ref: "pool-7".into(),
+        agreement_version: revision.into(),
+    };
     store
-        .append(&[stored(START, 10, 20_260_726_060_000, T1)])
+        .append(&[stored_from(
+            START,
+            10,
+            20_260_726_060_000,
+            T1,
+            agreement("v1"),
+        )])
         .await
         .expect("append original");
     store
-        .append(&[stored(START, 42, 20_260_727_060_000, T2)])
+        .append(&[stored_from(
+            START,
+            42,
+            20_260_727_060_000,
+            T2,
+            agreement("v2"),
+        )])
         .await
         .expect("append correction");
+
+    async fn assert_share(
+        store: &meterstore::MeterStore,
+        at: Timestamp,
+        kwh: i64,
+        source: MeasurementSource,
+    ) {
+        let series = store
+            .as_known_at(at)
+            .await
+            .unwrap()
+            .series("12345678905")
+            .unwrap()
+            .range(START, START + SignedDuration::from_mins(15))
+            .collect()
+            .await
+            .unwrap()
+            .expect("share");
+        assert_eq!(series.intervals[0].value(), Decimal::from(kwh));
+        assert_eq!(series.source, source);
+    }
+    assert_share(&store, T_MID, 10, agreement("v1")).await;
+    assert_share(&store, T2, 42, agreement("v2")).await;
 
     // Archive START's day into the cold tier.
     store
@@ -179,14 +231,8 @@ async fn as_known_at_reads_the_same_after_archival_to_cold() {
         "the interval's day must have moved into cold"
     );
 
-    let mid = store.as_known_at(T_MID).await.expect("as_known_at");
-    assert_eq!(
-        value_at(&mid, START).await,
-        Some(Decimal::new(10, 0)),
-        "the as-of value is the same read from cold"
-    );
-    let after = store.as_known_at(T2).await.expect("as_known_at");
-    assert_eq!(value_at(&after, START).await, Some(Decimal::new(42, 0)));
+    assert_share(&store, T_MID, 10, agreement("v1")).await;
+    assert_share(&store, T2, 42, agreement("v2")).await;
 }
 
 #[tokio::test]

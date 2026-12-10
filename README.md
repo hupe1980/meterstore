@@ -1,9 +1,6 @@
 # MeterStore
 
-**Hot/cold tiered storage for metering time series.** PostgreSQL holds the recent
-interval window at low latency; Apache Iceberg holds the history at analytical
-scale. A single explicit timestamp separates them, and one SQL statement spans
-both.
+MeterStore is a Rust library for German metering time series. Query recent readings in PostgreSQL and settled history in Apache Iceberg with one SQL statement.
 
 [![CI](https://github.com/hupe1980/meterstore/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/meterstore/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](#license)
@@ -16,8 +13,8 @@ both.
 
 ## 🧱 The problem
 
-An intelligent measuring system produces one value per measuring point, per OBIS
-code, per interval. Fifteen minutes is the German settlement grain:
+At one channel per measuring point and 15-minute intervals, each point produces
+96 rows per 24 hours.
 
 | Scale | Rows/day | Rows/year |
 |-------|----------|-----------|
@@ -38,24 +35,10 @@ years of history. MeterStore routes both workloads by interval start.
   epoch                       tiering_watermark            now
 ```
 
-A row's interval start alone decides its tier, so the tiers are disjoint by
-construction — no deduplication, no merge, no double-counting. Four decisions
-carry most of the weight:
-
-- 🔒 **The watermark lives inside the Iceberg snapshot.** Archival writes the tier
-  boundary into the snapshot summary in the same commit as the data. Iceberg
-  commits are a compare-and-swap, so rows and boundary become durable together or
-  not at all.
-- 🗑️ **Purge is `DROP TABLE`, never `DELETE` — and deferred.** An archived window
-  is exactly one partition: detached when it is read, dropped a cycle later once
-  no query planned against the old boundary can still need it. Deleting a day of
-  readings for 100 k meters row by row would leave ~9.6 M dead tuples for
-  autovacuum.
-- 🧾 **Corrections are versions, not overwrites.** MSCONS corrects a value by
-  *versioning* it, so the store needs only Iceberg's `append` — and a past
-  settlement stays reproducible.
-- 🌊 **Nothing on the archival path holds a window.** Peak memory is the chunk size,
-  not the ~9.6 M-row window.
+The interval start determines its tier. Archival commits the readings and the
+watermark in one Iceberg snapshot. PostgreSQL reclaims archived partitions
+after the reader checks pass. Corrections append a new version, so a settlement
+can be reproduced at the version or transaction time used for the original run.
 
 [How tiering works →](https://hupe1980.github.io/meterstore/docs/architecture/)
 
@@ -105,7 +88,7 @@ let result = store.query(r#"
 "#).await?;
 
 result.watermark();        // where cold ended and hot began
-result.touched_hot_tier(); // whether the answer is only valid for now
+result.touched_hot_tier(); // whether PostgreSQL contributed
 ```
 
 For settlement ingestion, `require_single_tier(true)` rejects a delivery across
@@ -120,13 +103,16 @@ An interrupted multi-round append reports confirmed effects through
 `Error::PartialAppend`.
 [Configure the settlement writer](https://hupe1980.github.io/meterstore/docs/writing/#settlement-ingestion).
 
+Energy-sharing deliveries carry the reference and revision of the agreement
+that produced each share. See [the stored representation](https://hupe1980.github.io/meterstore/docs/storage-model/#recording-an-energy-sharing-allocation).
+
 ## 📋 Requirements
 
 | | Version | Why |
 |---|---|---|
 | Rust | 1.95 | Minimum supported toolchain |
 | PostgreSQL | **15 or later** | Integration-tested on 15 and 18 |
-| `metering` | **0.29** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
+| `metering` | **0.36** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
 | Apache Iceberg | format v2 | [Deliberately not v3](https://hupe1980.github.io/meterstore/docs/architecture/#format-version) |
 
 The default features support SQL and REST Iceberg catalogs. Enable `s3tables`
@@ -139,16 +125,9 @@ PostgreSQL provisioning needs `CREATE` on the schema and permission to install
 
 ## 🔗 Relationship to `metering`
 
-```
-metering    → what a measurement is, and how to compute with it   (zero I/O, no async)
-meterstore  → where it lives, how it is tiered, how it is queried  (all I/O)
-```
-
-[`metering`](https://crates.io/crates/metering) owns intervals, units, quality
-flags, DST-correct calendars, the identifiers (`MaloId`, `MeloId`, `BdewCode`, `Eic`),
-validation, Ersatzwertbildung, gas conversion and aggregation. MeterStore adds
-exactly three things: **correction versioning**, the **transaction-time axis**,
-and the **tiering boundary**.
+[`metering`](https://crates.io/crates/metering) defines measurement types,
+calendars, units and validation. MeterStore persists those types and adds
+delivery provenance, correction versions, transaction-time reads and tiering.
 
 ## 📚 Documentation
 
@@ -164,12 +143,12 @@ and the **tiering boundary**.
 | 🔧 [Operations](https://hupe1980.github.io/meterstore/docs/operations/) | Scheduling, locks, system tables, metrics, failure matrix |
 | 💻 [The CLI](https://hupe1980.github.io/meterstore/docs/cli/) | `meterstore` — check, create, status, archive, maintain, query, serve, and the rest |
 | 🔌 [External engines](https://hupe1980.github.io/meterstore/docs/interop/) | Spark, Trino, DuckDB — and the trap to avoid |
-| 🛡️ [Privacy and retention](https://hupe1980.github.io/meterstore/docs/privacy/) | Pseudonymisation, and the three-year duty as a scheduled job |
+| 🛡️ [Privacy and retention](https://hupe1980.github.io/meterstore/docs/privacy/) | Pseudonymisation, and scheduled retention sweeps |
 | 📝 [Configuration](https://hupe1980.github.io/meterstore/docs/configuration/) | TOML over the same validated types |
 
 ## 📊 Status
 
-**1099 tests** — unit, property, doc and integration against real PostgreSQL 18 and
+**1100 tests** — unit, property, doc and integration against real PostgreSQL 18 and
 a real Iceberg warehouse, plus an independently implemented correctness oracle
 over generated workloads:
 

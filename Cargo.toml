@@ -1,9 +1,9 @@
 [package]
 name = "meterstore"
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 authors = ["hupe1980"]
-description = "Hot/cold tiered store for metering time series — PostgreSQL for the recent window, Apache Iceberg for history."
+description = "Tiered storage for German metering time series with PostgreSQL, Apache Iceberg, and one SQL interface."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/meterstore"
 homepage = "https://hupe1980.github.io/meterstore"
@@ -12,7 +12,7 @@ keywords = ["metering", "iceberg", "timeseries", "postgres"]
 categories = ["database", "data-structures"]
 readme = "README.md"
 # Set by the highest dependency floor (`iceberg` 0.11 wants 1.95), not by this
-# crate's own syntax or by `metering` 0.29, both of which need only 1.88.
+# crate's own syntax or by `metering` 0.36, both of which need only 1.88.
 rust-version = "1.95"
 
 # The crate documentation describes Flight SQL, the façade and the testkit, none
@@ -99,7 +99,7 @@ sqlx-postgres = { version = "0.9", default-features = false, features = ["rust_d
 # and identifier is its type, and this crate computes with none of them. A floor
 # rather than a preference — `ids::{BdewCode, Eic, MaloId, MeloId}` are what a
 # `check =` column parses with.
-metering = { version = "0.29.1", features = ["serde"] }
+metering = { version = "0.36.0", features = ["serde"] }
 
 # `metering`'s date-time stack, the copy it re-exports as `metering::jiff`;
 # `just deps` fails the build if the two diverge. Without `serde`: every field
@@ -130,8 +130,8 @@ async-stream = "0.3.6"
 # --- Everything else, unconditional ---
 thiserror = "2.0.19"
 tracing = "0.1.44"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 # A commit's id, so an unanswered commit can be looked for rather than guessed.
 uuid = { version = "1.26", default-features = false, features = ["v7"] }
 toml = "1.1"

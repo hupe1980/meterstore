@@ -38,7 +38,7 @@ unit:
 # Integration tests. Requires a running Docker daemon.
 integration:
     @just _require-docker
-    cargo test --test '*' --all-features
+    scripts/test-with-cleanup --test '*' --all-features
 
 # The whole suite.
 #
@@ -55,14 +55,14 @@ test:
     set -uo pipefail
     just _require-docker || exit 1
     if [ "{{test-threads}}" = "0" ]; then
-      cargo test --all-features
+      scripts/test-with-cleanup --all-features
     else
-      cargo test --all-features -- --test-threads={{test-threads}}
+      scripts/test-with-cleanup --all-features -- --test-threads={{test-threads}}
     fi
 
 # Run one test by name, with logs shown.
 test-one NAME:
-    RUST_LOG=meterstore=debug cargo test --all-features {{NAME}} -- --nocapture
+    RUST_LOG=meterstore=debug scripts/test-with-cleanup --all-features {{NAME}} -- --nocapture
 
 # Re-run tests on change.
 watch:

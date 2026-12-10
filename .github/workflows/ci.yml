@@ -47,7 +47,13 @@ jobs:
       # `tests/it/containers.rs`. Capping every test to throttle a dozen of them
       # slowed the other 228 for nothing.
       - name: Test
-        run: cargo test --all-features
+        run: scripts/test-with-cleanup --all-features
+
+      - name: Test containers are removed
+        if: always()
+        run: |
+          containers=$(docker ps -aq --filter label=org.testcontainers.managed-by=testcontainers)
+          test -z "$containers" || { echo "::error::test containers remain on the runner: $containers"; exit 1; }
 
       - name: Docs
         run: cargo doc --no-deps --all-features
@@ -89,7 +95,7 @@ jobs:
                   | grep -oE '[0-9]+$')
           test -n "$floor" || { echo "::error::no FLOOR in src/testkit/postgres.rs"; exit 1; }
           echo "running the integration suite against PostgreSQL $floor"
-          METERSTORE_POSTGRES_IMAGE_TAG="$floor-alpine" cargo test --all-features --test it
+          METERSTORE_POSTGRES_IMAGE_TAG="$floor-alpine" scripts/test-with-cleanup --all-features --test it
 
   # Two DataFusion majors in one graph give mutually incompatible
   # `TableProvider` types. This already happened once via

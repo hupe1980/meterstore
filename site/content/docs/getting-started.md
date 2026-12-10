@@ -10,7 +10,7 @@ weight = 1
 |---|---|---|
 | Rust | 1.95 | Minimum supported toolchain |
 | PostgreSQL | **15 or later** | Integration-tested on 15 and 18 |
-| `metering` | **0.29** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
+| `metering` | **0.36** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
 | Apache Iceberg | format v2 | Deliberately not v3 — see [Architecture](@/docs/architecture.md#format-version) |
 
 MeterStore needs no server configuration, no restart and no superuser — which is
@@ -232,3 +232,8 @@ just dev     # format + unit tests, no Docker
 just test    # the whole suite
 just check   # everything CI runs
 ```
+
+`just test` and `just integration` remove the shared PostgreSQL containers they
+start. When selecting tests with Cargo arguments, use
+`scripts/test-with-cleanup --all-features --test it transaction_time` for the
+same cleanup. Set `TESTCONTAINERS_COMMAND=keep` to retain fixtures for inspection.

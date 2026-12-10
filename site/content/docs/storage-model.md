@@ -70,6 +70,30 @@ variant. The discriminant is **read off the serialised payload**, so the two
 columns cannot disagree; renaming a variant moves both together, which is a
 stored-data break the [stored-form corpus](#json-columns) refuses.
 
+### Recording an energy-sharing allocation
+
+For a share computed by `metering::allocation::sharing::allocate`, pass
+`MeasurementSource::EnergySharing` to `MeasurementSeries::new`. SQL readers can
+filter on `source_kind = 'ENERGY_SHARING'` and read the agreement from `source_detail`:
+
+```json
+{"ENERGY_SHARING":{"agreement_ref":"pool-7","agreement_version":"v2"}}
+```
+
+Supply a nonblank, opaque identifier and revision. In the application, retain
+the immutable agreement revision with its plant order, member lists,
+distribution keys and rounding policy. If you also archive the settlement
+output, deserialize it as `metering::allocation::sharing::SharingAllocation`.
+Restoration checks quarter balances and rejects archived totals that disagree
+with the quarters. To reproduce the allocation itself, rerun `allocate` with
+the agreement and original input series.
+
+When a revised agreement changes a share, append a correction
+with the new revision. A read with `as_known_at` returns the agreement revision
+that accompanied the value at that instant, including after archival. For a
+range spanning several agreements, use `collect_deliveries()` to keep the
+source of each winning delivery.
+
 ### Two JSON columns {#json-columns}
 
 `source_detail` and `provenance` are the only columns holding serialised structure

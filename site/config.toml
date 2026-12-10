@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/meterstore"
 title = "MeterStore"
-description = "Hot/cold tiered storage for metering time series. PostgreSQL for the recent interval window, Apache Iceberg for the history, one SQL surface across both."
+description = "MeterStore is a Rust library for German metering time series. Query recent readings in PostgreSQL and settled history in Apache Iceberg with one SQL statement."
 default_language = "en"
 
 compile_sass = false
@@ -30,4 +30,4 @@ crate = "https://crates.io/crates/meterstore"
 api_docs = "https://docs.rs/meterstore"
 # Shown in the footer and in structured data.
 author = "Frank Hübner"
-tagline = "Metering time series at settlement scale, in an open format."
+tagline = "Tiered storage for German metering time series"

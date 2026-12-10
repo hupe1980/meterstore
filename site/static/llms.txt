@@ -1,0 +1,16 @@
+# MeterStore
+
+> Rust storage for German metering time series. A tiering watermark separates recent PostgreSQL intervals from settled Apache Iceberg history. One SQL query reads both tiers.
+
+## Operator guides
+
+- [Getting started](https://hupe1980.github.io/meterstore/docs/getting-started/): Install the library or CLI and configure a store.
+- [Storage model](https://hupe1980.github.io/meterstore/docs/storage-model/): Interpret interval identity, correction versions and energy-sharing provenance.
+- [Writing readings](https://hupe1980.github.io/meterstore/docs/writing/): Append deliveries, replay a batch and correct an interval.
+- [Querying](https://hupe1980.github.io/meterstore/docs/querying/): Read resolved measurements and inspect which tiers contributed.
+- [Reproducibility](https://hupe1980.github.io/meterstore/docs/reproducibility/): Reproduce a settlement using a snapshot, version ceiling or transaction-time cutoff.
+- [All guides](https://hupe1980.github.io/meterstore/docs/): Configuration, operations, external engines and retention.
+
+## API
+
+- [Rust API reference](https://docs.rs/meterstore/): Public types, methods and examples.

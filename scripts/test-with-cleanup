@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Each test binary registers the ID of its shared PostgreSQL server here.
+# Separate directories keep concurrent Cargo invocations independent.
+set -eu
+if [[ ${TESTCONTAINERS_COMMAND:-} == keep ]]; then
+  exec cargo test "$@"
+fi
+METERSTORE_TEST_CONTAINERS=$(mktemp -d)
+export METERSTORE_TEST_CONTAINERS
+cleanup() {
+  local status=$? marker
+  for marker in "$METERSTORE_TEST_CONTAINERS"/*; do
+    [[ -f "$marker" ]] || continue
+    docker rm -fv "${marker##*/}" >/dev/null || status=1
+    rm "$marker"
+  done
+  rmdir "$METERSTORE_TEST_CONTAINERS"
+  exit "$status"
+}
+trap cleanup EXIT
+cargo test "$@"

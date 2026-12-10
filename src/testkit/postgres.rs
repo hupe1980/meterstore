@@ -20,13 +20,13 @@
 //! touches, including its own Iceberg SQL catalog tables, so nothing about what
 //! the suites prove changes.
 //!
-//! # The container is never dropped
+//! # Shared container lifetime
 //!
-//! It lives in a process-wide `OnceCell` and outlives
-//! every test, which is the point — a shared fixture that could be dropped by
-//! whichever test finished first would be worse than no sharing at all.
-//! `testcontainers` starts a reaper alongside it that removes the container when
-//! the process exits, so nothing survives a run.
+//! Each process keeps its server in a static cell. The `just test` and
+//! `just integration` recipes remove their shared servers when Cargo
+//! exits. Direct Cargo runs leave the shared servers in Docker. After a run,
+//! list them with `docker ps -a --filter label=io.meterstore.test-pid` and
+//! remove its container by ID. An isolated server is owned by its guard.
 //!
 //! # Opting out
 //!
@@ -117,14 +117,20 @@ static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
 const MAX_CONNECTIONS: &str = "500";
 
 /// Start a PostgreSQL container and return its superuser URL.
-async fn start_container() -> Result<(String, testcontainers::ContainerAsync<Postgres>)> {
-    let container = Postgres::default()
-        .with_tag(image_tag())
-        .with_cmd([
-            "postgres",
-            "-c",
-            &format!("max_connections={MAX_CONNECTIONS}"),
-        ])
+async fn start_container(
+    shared: bool,
+) -> Result<(String, testcontainers::ContainerAsync<Postgres>)> {
+    let request = Postgres::default().with_tag(image_tag()).with_cmd([
+        "postgres",
+        "-c",
+        &format!("max_connections={MAX_CONNECTIONS}"),
+    ]);
+    let request = if shared {
+        request.with_label("io.meterstore.test-pid", std::process::id().to_string())
+    } else {
+        request
+    };
+    let container = request
         .start()
         .await
         .map_err(|e| Error::Storage(format!("starting postgres: {e}")))?;
@@ -177,11 +183,16 @@ async fn connect_ready(url: &str) -> Result<PgConnection> {
 pub async fn fresh_database() -> Result<String> {
     let shared = SHARED
         .get_or_try_init(|| async {
-            let (admin_url, container) = start_container().await?;
+            let (admin_url, container) = start_container(true).await?;
             // Fail here, once, rather than in whichever test drew the short
             // straw: a readiness problem is a fixture problem and should be
             // reported as one.
             connect_ready(&admin_url).await?.close().await.ok();
+            if let Some(dir) = std::env::var_os("METERSTORE_TEST_CONTAINERS") {
+                std::fs::write(std::path::Path::new(&dir).join(container.id()), []).map_err(
+                    |e| Error::Storage(format!("registering the shared test container: {e}")),
+                )?;
+            }
             Ok::<_, Error>(Shared {
                 admin_url,
                 _container: container,
@@ -232,7 +243,7 @@ pub struct IsolatedPostgres {
 
 /// Start a PostgreSQL container for one caller.
 pub async fn isolated_database() -> Result<IsolatedPostgres> {
-    let (url, container) = start_container().await?;
+    let (url, container) = start_container(false).await?;
     connect_ready(&url).await?.close().await.ok();
     Ok(IsolatedPostgres {
         url,

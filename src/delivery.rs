@@ -82,6 +82,15 @@ pub enum MeasurementSource {
         /// The MaLo-IDs it was computed from.
         source_ids: Vec<String>,
     },
+    /// A share computed with [`metering::allocation::sharing::allocate`].
+    /// The reference and revision identify the application's immutable agreement
+    /// record, including the plant order and the participating meters.
+    EnergySharing {
+        /// Nonblank, opaque identifier of the allocation agreement.
+        agreement_ref: String,
+        /// Nonblank revision of the agreement applied to these intervals.
+        agreement_version: String,
+    },
     /// Imported from Redispatch 2.0.
     RedispatchImport {
         /// The Prüfidentifikator of the carrying message.
@@ -124,6 +133,7 @@ impl MeasurementSource {
             Self::AutoSubstitute { .. } => "Automatischer Ersatzwert",
             Self::RetroactiveCorrection { .. } => "Nachträgliche Korrektur",
             Self::VirtualMeter { .. } => "Virtueller Zähler",
+            Self::EnergySharing { .. } => "Energy Sharing",
             Self::RedispatchImport { .. } => "Redispatch 2.0",
             Self::ChargeDetailRecord { .. } => "Ladevorgang (CDR)",
             Self::ClockAlignedMeterValue { .. } => "Ladepunkt-Zählwert",

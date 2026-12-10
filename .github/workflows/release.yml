@@ -74,7 +74,7 @@ jobs:
       # The same gate CI runs, verbatim. A tag must not be able to skip it.
       # Container concurrency is bounded inside the suite itself
       # (`tests/it/containers.rs`), so neither job needs a thread cap.
-      - run: cargo test --all-features
+      - run: scripts/test-with-cleanup --all-features
       - run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: --cfg docsrs -D warnings

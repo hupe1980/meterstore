@@ -392,6 +392,23 @@ pub(crate) fn decimal_at(values: &Decimal128Array, row: usize, name: &str) -> Re
 /// columns together and an added one needs no edit here. The vocabulary has one
 /// spelling, and it is the payload's.
 fn encode_source(source: &MeasurementSource) -> Result<(String, String)> {
+    if let MeasurementSource::EnergySharing {
+        agreement_ref,
+        agreement_version,
+    } = source
+    {
+        for (field, value) in [
+            ("agreement_ref", agreement_ref),
+            ("agreement_version", agreement_version),
+        ] {
+            if value.trim().is_empty() {
+                return Err(Error::encode(
+                    col::SOURCE_DETAIL,
+                    format!("{field} must have a value"),
+                ));
+            }
+        }
+    }
     let payload = serde_json::to_value(source)?;
     let kind = match &payload {
         // The ordinary case: an externally tagged data-carrying variant.
@@ -454,7 +471,8 @@ fn decode_source(kind: &str, detail: Option<&str>) -> Result<MeasurementSource> 
     })?;
     let source: MeasurementSource = serde_json::from_str(detail)
         .map_err(|e| Error::decode(col::SOURCE_DETAIL, format!("{detail:?}: {e}")))?;
-    let (round_tripped, _) = encode_source(&source)?;
+    let (round_tripped, _) =
+        encode_source(&source).map_err(|e| Error::decode(col::SOURCE_DETAIL, e.to_string()))?;
     if round_tripped != kind {
         return Err(Error::decode(
             col::SOURCE_KIND,
@@ -2320,6 +2338,10 @@ mod tests {
                 rule: VirtualMeterKind::PvSelfConsumption,
                 source_ids: vec!["12345678905".into()],
             },
+            MeasurementSource::EnergySharing {
+                agreement_ref: "pool-7".into(),
+                agreement_version: "v2".into(),
+            },
             MeasurementSource::RedispatchImport {
                 pid: 13_020,
                 activation_ref: Some("ACT-7".into()),
@@ -2352,6 +2374,7 @@ mod tests {
                 | MeasurementSource::AutoSubstitute { .. }
                 | MeasurementSource::RetroactiveCorrection { .. }
                 | MeasurementSource::VirtualMeter { .. }
+                | MeasurementSource::EnergySharing { .. }
                 | MeasurementSource::RedispatchImport { .. }
                 | MeasurementSource::ChargeDetailRecord { .. }
                 | MeasurementSource::ClockAlignedMeterValue { .. }
@@ -2359,6 +2382,24 @@ mod tests {
             }
         }
         all
+    }
+
+    #[test]
+    fn energy_sharing_requires_both_agreement_fields() {
+        for (reference, version, missing) in [
+            (" ", "v2", "agreement_ref"),
+            ("pool-7", "", "agreement_version"),
+        ] {
+            let source = MeasurementSource::EnergySharing {
+                agreement_ref: reference.into(),
+                agreement_version: version.into(),
+            };
+            let write = encode_source(&source).unwrap_err();
+            assert!(matches!(write, Error::Encode { ref reason, .. } if reason.contains(missing)));
+            let detail = serde_json::to_string(&source).unwrap();
+            let read = decode_source("ENERGY_SHARING", Some(&detail)).unwrap_err();
+            assert!(matches!(read, Error::Decode { ref reason, .. } if reason.contains(missing)));
+        }
     }
 
     #[test]
@@ -2391,6 +2432,7 @@ mod tests {
                 "AUTO_SUBSTITUTE",
                 "RETROACTIVE_CORRECTION",
                 "VIRTUAL_METER",
+                "ENERGY_SHARING",
                 "REDISPATCH_IMPORT",
                 "CHARGE_DETAIL_RECORD",
                 "CLOCK_ALIGNED_METER_VALUE",
@@ -2432,6 +2474,7 @@ mod tests {
                 r#"{"AUTO_SUBSTITUTE":{"method":"ZERO","reason":"COMMUNICATION_FAILURE"}}"#,
                 r#"{"RETROACTIVE_CORRECTION":{"corrected_by":"clearing","correction_ref":"COR-42"}}"#,
                 r#"{"VIRTUAL_METER":{"rule":"PV_SELF_CONSUMPTION","source_ids":["12345678905"]}}"#,
+                r#"{"ENERGY_SHARING":{"agreement_ref":"pool-7","agreement_version":"v2"}}"#,
                 r#"{"REDISPATCH_IMPORT":{"activation_ref":"ACT-7","pid":13020}}"#,
                 r#"{"CHARGE_DETAIL_RECORD":{"cdr_id":"CDR-1","evse_id":"DE*ABC*E1234*1"}}"#,
                 r#"{"CLOCK_ALIGNED_METER_VALUE":{"evse_id":null,"transaction_id":"TX-9"}}"#,

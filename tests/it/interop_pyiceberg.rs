@@ -4,12 +4,9 @@
 //! `iceberg-rust`-specific: a different language, a different Parquet reader, a
 //! different reading of the spec. So why a second foreign engine?
 //!
-//! Because PyIceberg is the one this design *tells operators to use*. Compaction
-//! and orphan-file cleanup are blocked on the upstream `iceberg` crate, and the
-//! documented workaround is to run them out of band with Spark or PyIceberg
-//! against the same standard table. A workaround nobody has demonstrated is a
-//! workaround nobody should rely on — and if PyIceberg could not open these
-//! tables, the maintenance story would be a sentence with nothing behind it.
+//! PyIceberg exposes the metadata an operator reads before expiring snapshots
+//! or identifying orphan files. Those operations depend on a foreign reader
+//! interpreting the table's snapshots, schemas and partition specs correctly.
 //!
 //! It is also the reference implementation of the Iceberg spec in the sense that
 //! matters here: it is maintained by the Iceberg project itself, so a

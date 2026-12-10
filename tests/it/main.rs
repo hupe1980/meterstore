@@ -60,6 +60,7 @@ mod zaehlerstandsgang;
 /// A connection pool of the test's own, for SQL the store does not issue —
 /// fixture setup and assertions about what PostgreSQL holds. The store opens
 /// its own through `meterstore::Database`; this one shares only the URL.
+#[cfg(feature = "testkit")]
 fn fixture_pool(url: &str) -> sqlx::PgPool {
     sqlx::PgPool::connect_lazy(url).expect("a well-formed URL")
 }

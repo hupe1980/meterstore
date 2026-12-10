@@ -103,6 +103,10 @@ fn every_source() -> Vec<MeasurementSource> {
             correction_ref: "COR-42".into(),
             corrected_by: "clearing".into(),
         },
+        MeasurementSource::EnergySharing {
+            agreement_ref: "pool-7".into(),
+            agreement_version: "v2".into(),
+        },
         MeasurementSource::RedispatchImport {
             pid: 13_020,
             activation_ref: Some("ACT-7".into()),
@@ -147,6 +151,7 @@ fn every_source() -> Vec<MeasurementSource> {
             | MeasurementSource::AutoSubstitute { .. }
             | MeasurementSource::RetroactiveCorrection { .. }
             | MeasurementSource::VirtualMeter { .. }
+            | MeasurementSource::EnergySharing { .. }
             | MeasurementSource::RedispatchImport { .. }
             | MeasurementSource::ChargeDetailRecord { .. }
             | MeasurementSource::ClockAlignedMeterValue { .. }

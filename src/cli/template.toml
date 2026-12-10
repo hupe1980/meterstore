@@ -16,12 +16,8 @@ ddl_lock_timeout = "3s"
 
 # --- The cold tier: Apache Iceberg holds the history. ---
 [cold]
-# "rest" for Polaris, Lakekeeper, Nessie or Gravitino — what every engine
-# already speaks, so an external reader needs nothing extra. "sql" for a
-# PostgreSQL-backed catalogue on the same database as the hot tier, which is one
-# fewer service to run and needs the JDBC catalogue implementation on the far
-# side. "s3tables" for an AWS S3 Tables bucket, where `warehouse` below is the
-# table bucket ARN and `uri` is unused.
+# "sql" uses a PostgreSQL-backed catalog. "rest" connects to an Iceberg REST
+# catalog. For "s3tables", set warehouse to the AWS table bucket ARN.
 catalog = "sql"
 # The same TLS rule as [hot] url.
 uri = "${DATABASE_URL}"
@@ -57,9 +53,6 @@ name = "readings_versions"
 # "interval" for a Lastgang — energy over [from, to). "point" for a
 # Zählerstandsgang — a cumulative register value at an instant.
 #
-# Never the same table: `value` means two different things, and summing the two
-# together gives a number with no meaning that looks exactly like a consumption
-# total.
 time_model = "interval"
 
 # Refuse deliveries spanning the watermark before writing either tier.

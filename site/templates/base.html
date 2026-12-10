@@ -4,10 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
-{#- Zola exposes `page` or `section`, never a bare `title`. Resolving them here
-    rather than in each template keeps every page's metadata in one place — and
-    a page that forgets a description falls back to the site's rather than
-    shipping an empty tag. -#}
 {%- if page -%}
   {%- set page_title = page.title -%}
   {%- set page_desc = page.description | default(value=config.description) -%}
@@ -41,14 +37,26 @@
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
+  {% if page %}
+  "@type": "TechArticle",
+  "headline": {{ page_title | json_encode | safe }},
+  "description": {{ page_desc | json_encode | safe }},
+  "url": {{ canonical | json_encode | safe }}
+  {% elif page_title %}
+  "@type": "CollectionPage",
+  "name": {{ page_title | json_encode | safe }},
+  "description": {{ page_desc | json_encode | safe }},
+  "url": {{ canonical | json_encode | safe }}
+  {% else %}
   "@type": "SoftwareSourceCode",
-  "name": "MeterStore",
+  "name": {{ config.title | json_encode | safe }},
   "description": {{ config.description | json_encode | safe }},
   "codeRepository": {{ config.extra.repository | json_encode | safe }},
   "programmingLanguage": "Rust",
-  "license": "https://spdx.org/licenses/MIT.html",
+  "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
   "author": { "@type": "Person", "name": {{ config.extra.author | json_encode | safe }} },
-  "url": {{ config.base_url | json_encode | safe }}
+  "url": {{ canonical | json_encode | safe }}
+  {% endif %}
 }
 </script>
 </head>

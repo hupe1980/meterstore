@@ -1,6 +1,6 @@
 +++
 title = "MeterStore"
-description = "Hot/cold tiered storage for metering time series. PostgreSQL for the recent interval window, Apache Iceberg for the history, one SQL surface across both — with MSCONS correction versioning and reproducible settlement reruns."
+description = "MeterStore is a Rust library for German metering time series. Query recent readings in PostgreSQL and settled history in Apache Iceberg with one SQL statement."
 template = "index.html"
 sort_by = "weight"
 +++
@@ -31,7 +31,7 @@ let result = store.query(r#"
 // Every result carries the boundary it was computed against.
 result.watermark();         // where cold ended and hot began
 result.tiers_scanned();     // [Cold, Hot]
-result.touched_hot_tier();  // whether the answer is only valid for now
+result.touched_hot_tier();  // whether PostgreSQL contributed
 ```
 
 The planner splits the range at the watermark. Use `meter_local_day` for local

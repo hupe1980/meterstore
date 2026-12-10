@@ -2,6 +2,17 @@
 
 MeterStore is pre-1.0. Releases can change the Rust API and SQL schema.
 
+## [0.22.0] — 2026-12-10
+
+- Consumers sharing measurement types with MeterStore must use `metering` 0.36.
+- `MeasurementSource::EnergySharing` records the agreement reference and revision
+  alongside a derived share. SQL readers filter on `ENERGY_SHARING` in either tier.
+- Require `serde_json` 1.0.157 for its JSON decoding fixes and resolve the
+  unyanked `serde` and `pin-project-lite` patch releases.
+- The test recipes clean up the PostgreSQL containers shared by each test binary.
+- The operator guide covers checked restoration of archived energy-sharing settlements.
+- 1100 tests pass (605 unit, 465 integration and 30 doc).
+
 ## [0.21.0] — 2026-11-29
 
 ### Added

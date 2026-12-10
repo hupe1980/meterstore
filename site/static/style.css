@@ -121,12 +121,6 @@ footer.site p { max-width: var(--prose); }
 }
 .landing > p, .landing > ul, .landing > ol, .landing > blockquote { max-width: var(--prose); }
 
-.band.closing {
-  max-width: var(--max); margin: 3.5rem auto 0;
-  padding: 2.5rem clamp(1rem, 4vw, 2.5rem); border-top: 1px solid var(--rule);
-}
-.band.closing h2 { margin-top: 0; }
-
 /* ── docs layout ────────────────────────────────────────────────────────── */
 
 .docs {
