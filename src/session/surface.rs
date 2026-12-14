@@ -46,9 +46,11 @@ pub trait SqlSurface: Send + Sync + 'static {
     ///
     /// The [`QueryDescription`] comes back **before** the first batch, because a
     /// caller putting the boundary on the wire needs it before it starts writing.
+    /// When supplied, use the shared execution memory pool and disable disk spill.
     async fn stream_sql(
         &self,
         sql: &str,
         params: Vec<ScalarValue>,
+        memory: Option<std::sync::Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     ) -> Result<(QueryDescription, SendableRecordBatchStream)>;
 }

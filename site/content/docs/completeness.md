@@ -1,6 +1,6 @@
 +++
 title = "Completeness"
-description = "A missing interval is information, not an empty set. DST-aware gap detection as a first-class query."
+description = "Find missing metering intervals and silent channels with expected counts that account for daylight saving time and gas days."
 weight = 7
 +++
 

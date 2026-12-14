@@ -22,23 +22,26 @@
 
 <meta property="og:type" content="{% if page %}article{% else %}website{% endif %}">
 <meta property="og:site_name" content="{{ config.title }}">
-<meta property="og:title" content="{% if page_title %}{{ page_title }}{% else %}{{ config.title }}{% endif %}">
+<meta property="og:title" content="{% if page_title %}{{ page_title }}{% else %}{{ config.title }} — {{ config.extra.tagline }}{% endif %}">
 <meta property="og:description" content="{{ page_desc }}">
 <meta property="og:url" content="{{ canonical | safe }}">
 <meta property="og:locale" content="en">
 <meta name="twitter:card" content="summary">
-<meta name="twitter:title" content="{% if page_title %}{{ page_title }}{% else %}{{ config.title }}{% endif %}">
+<meta name="twitter:title" content="{% if page_title %}{{ page_title }}{% else %}{{ config.title }} — {{ config.extra.tagline }}{% endif %}">
 <meta name="twitter:description" content="{{ page_desc }}">
 
 <link rel="icon" href="{{ get_url(path='favicon.svg') }}" type="image/svg+xml">
-<link rel="alternate" type="application/atom+xml" title="{{ config.title }}" href="{{ get_url(path='atom.xml') }}">
+<link rel="sitemap" type="application/xml" href="{{ get_url(path='sitemap.xml') }}">
 <link rel="stylesheet" href="{{ get_url(path='style.css') }}">
 
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
+  "inLanguage": "en",
   {% if page %}
   "@type": "TechArticle",
+  "isPartOf": { "@type": "CollectionPage", "name": "MeterStore documentation", "url": {{ get_url(path='@/docs/_index.md') | json_encode | safe }} },
+  "about": { "@type": "SoftwareSourceCode", "name": "MeterStore", "url": {{ get_url(path='@/_index.md') | json_encode | safe }} },
   "headline": {{ page_title | json_encode | safe }},
   "description": {{ page_desc | json_encode | safe }},
   "url": {{ canonical | json_encode | safe }}
@@ -53,6 +56,8 @@
   "description": {{ config.description | json_encode | safe }},
   "codeRepository": {{ config.extra.repository | json_encode | safe }},
   "programmingLanguage": "Rust",
+  "runtimePlatform": "Rust",
+  "sameAs": [{{ config.extra.crate | json_encode | safe }}, {{ config.extra.api_docs | json_encode | safe }}],
   "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
   "author": { "@type": "Person", "name": {{ config.extra.author | json_encode | safe }} },
   "url": {{ canonical | json_encode | safe }}

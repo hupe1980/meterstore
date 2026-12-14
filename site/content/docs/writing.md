@@ -1,6 +1,6 @@
 +++
 title = "Writing readings"
-description = "Routed writes, the bulk path for steady-state ingest, idempotent redelivery, and knowing what a write displaced."
+description = "Append metering deliveries, verify replays, apply conditional corrections and handle partially confirmed writes."
 weight = 4
 +++
 

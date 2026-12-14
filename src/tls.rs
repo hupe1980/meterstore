@@ -14,61 +14,88 @@
 //!   plaintext, which is what the default exists to remove;
 //! - a **Unix-socket** URL is left alone, because it never crosses a network.
 //!
-//! A pool the caller builds — `PostgresHot::new`, a `SubjectRegistry`, a
-//! `MeterStoreBuilder` — is the caller's, with whatever `sslmode` it chose.
+//! A single policy supplies the effective transport to both pool builders
+//! and the offline configuration report.
 
 use crate::error::{Error, Result};
 
-/// The URL with an `sslmode` this crate will connect with, or the refusal.
-///
-/// `environment` is the value of `PGSSLMODE`, which libpq documents as the
-/// operator's knob: an operator who set it chose it, so it counts as explicit.
+/// Resolve the mode once, with the same decoded names both sqlx versions use.
+/// Append environment choices explicitly so the drivers see the same policy.
 pub(crate) fn require_tls(url: &str, environment: Option<&str>) -> Result<String> {
-    if over_unix_socket(url) {
-        return Ok(url.to_string());
+    let (mode, explicit) = policy(url, environment)?;
+    if explicit || mode == "socket" {
+        return Ok(url.to_owned());
     }
-    let named = query_value(url, "sslmode");
-    let mode = named.or(environment);
-    match mode {
-        None => Ok(with_param(url, "sslmode", "verify-full")),
-        Some("verify-full" | "verify-ca" | "require" | "disable") => Ok(url.to_string()),
-        Some(refused @ ("prefer" | "allow")) => Err(Error::config(format!(
-            "sslmode={refused} falls back to a plaintext connection without a word when \
-             the server offers no TLS, so this crate does not connect with it. Use \
-             verify-full (the default: encrypted and the server's certificate checked; \
-             add sslrootcert= for a private CA), require (encrypted, not authenticated) \
-             or disable (plaintext, explicitly)"
-        ))),
-        Some(other) => Err(Error::config(format!(
-            "sslmode={other} is not a PostgreSQL TLS mode; use verify-full, verify-ca, \
-             require or disable"
-        ))),
-    }
+    let separator = if url.contains('?') { '&' } else { '?' };
+    Ok(format!("{url}{separator}sslmode={mode}"))
 }
 
-/// Whether the URL reaches the server over a Unix-domain socket.
-///
-/// libpq's two spellings: an empty host with a `host=` parameter naming a
-/// directory, or a percent-encoded path as the host.
-fn over_unix_socket(url: &str) -> bool {
-    query_value(url, "host").is_some_and(|h| h.starts_with('/'))
-        || url
-            .split_once("://")
-            .map(|(_, rest)| rest.rsplit_once('@').map_or(rest, |(_, h)| h))
-            .is_some_and(|host| host.starts_with("%2F") || host.starts_with("%2f"))
-}
-
-fn query_value<'a>(url: &'a str, key: &str) -> Option<&'a str> {
-    let (_, query) = url.split_once('?')?;
-    query.split('&').find_map(|pair| {
-        let (k, v) = pair.split_once('=')?;
-        (k == key).then_some(v)
+#[cfg(feature = "cli")]
+pub(crate) fn transport(url: &str) -> Result<&'static str> {
+    let (mode, _) = policy(url, std::env::var("PGSSLMODE").ok().as_deref())?;
+    Ok(match mode {
+        "disable" => "disable (plaintext)",
+        "require" => "require (encrypted, server identity unchecked)",
+        "verify-ca" => "verify-ca (hostname unchecked)",
+        "socket" => "Unix socket",
+        _ => "verify-full",
     })
 }
 
-fn with_param(url: &str, key: &str, value: &str) -> String {
-    let separator = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{separator}{key}={value}")
+fn policy(url: &str, environment: Option<&str>) -> Result<(&'static str, bool)> {
+    let parsed = url::Url::parse(url).map_err(|_| Error::config("invalid PostgreSQL URL"))?;
+    if !matches!(parsed.scheme(), "postgres" | "postgresql") || parsed.fragment().is_some() {
+        return Err(Error::config(
+            "expected a PostgreSQL URL without a fragment. Percent-encode reserved characters in credentials",
+        ));
+    }
+    let mut socket = parsed
+        .host_str()
+        .is_some_and(|h| h.starts_with("%2F") || h.starts_with("%2f"));
+    let mut host = false;
+    let mut named = None;
+    for (key, value) in parsed.query_pairs() {
+        match key.as_ref() {
+            "sslmode" | "ssl-mode" => {
+                if named.replace(value).is_some() {
+                    return Err(Error::config(
+                        "specify sslmode only once, including ssl-mode aliases",
+                    ));
+                }
+            }
+            "host" | "hostaddr" => {
+                if host || socket {
+                    return Err(Error::config("ambiguous PostgreSQL host settings"));
+                }
+                host = true;
+                if key == "hostaddr" && value.parse::<std::net::IpAddr>().is_err() {
+                    return Err(Error::config("PostgreSQL hostaddr must be an IP address"));
+                }
+                socket = value.starts_with('/');
+            }
+            _ => {}
+        }
+    }
+    if socket {
+        return Ok(("socket", false));
+    }
+    let mode = match named.as_deref().or(environment).unwrap_or("verify-full") {
+        "verify-full" => "verify-full",
+        "verify-ca" => "verify-ca",
+        "require" => "require",
+        "disable" => "disable",
+        refused @ ("prefer" | "allow") => {
+            return Err(Error::config(format!(
+                "sslmode={refused} permits plaintext fallback. Use verify-full (default), verify-ca, require or explicit disable"
+            )));
+        }
+        _ => {
+            return Err(Error::config(
+                "invalid PostgreSQL sslmode. Use verify-full, verify-ca, require or disable",
+            ));
+        }
+    };
+    Ok((mode, named.is_some()))
 }
 
 #[cfg(test)]
@@ -104,7 +131,10 @@ mod tests {
 
     #[test]
     fn the_environment_counts_as_a_choice_and_the_url_overrides_it() {
-        assert_eq!(require_tls(URL, Some("require")).unwrap(), URL);
+        assert_eq!(
+            require_tls(URL, Some("require")).unwrap(),
+            format!("{URL}?sslmode=require")
+        );
         assert!(require_tls(URL, Some("prefer")).is_err());
         let url = format!("{URL}?sslmode=verify-full");
         assert_eq!(require_tls(&url, Some("prefer")).unwrap(), url);
@@ -114,9 +144,44 @@ mod tests {
     fn a_unix_socket_never_crosses_a_network() {
         for url in [
             "postgresql:///meters?host=/var/run/postgresql",
+            "postgresql:///meters?host=%2Fvar%2Frun%2Fpostgresql",
             "postgresql://%2Fvar%2Frun%2Fpostgresql/meters",
         ] {
             assert_eq!(require_tls(url, None).unwrap(), url);
+            let expected = std::path::Path::new("/var/run/postgresql");
+            assert_eq!(
+                url.parse::<sqlx::postgres::PgConnectOptions>()
+                    .unwrap()
+                    .get_socket()
+                    .unwrap(),
+                expected
+            );
+            #[cfg(feature = "sql-catalog")]
+            assert_eq!(
+                url.parse::<sqlx_catalog::postgres::PgConnectOptions>()
+                    .unwrap()
+                    .get_socket()
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_fallback_modes_never_reach_a_driver() {
+        for suffix in [
+            "sslmode=verify-full&sslmode=disable",
+            "sslmode=require&ssl-mode=allow",
+            "%73slmode=prefer",
+            "ssl-mode=prefer",
+            "application_name=test#fragment",
+            "host=/tmp&host=db.internal",
+            "hostaddr=/tmp",
+        ] {
+            assert!(
+                require_tls(&format!("{URL}?{suffix}"), None).is_err(),
+                "{suffix}"
+            );
         }
     }
 }

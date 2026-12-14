@@ -52,6 +52,7 @@ mod sub_quarter_hour;
 mod subject_erasure_store;
 mod tenant_isolation;
 mod tiering_oracle;
+mod tls;
 mod transaction_time;
 mod typed_reads;
 mod wire_format;

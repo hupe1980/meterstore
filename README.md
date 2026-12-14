@@ -11,21 +11,7 @@ MeterStore is a Rust library for German metering time series. Query recent readi
 
 ---
 
-## 🧱 The problem
-
-At one channel per measuring point and 15-minute intervals, each point produces
-96 rows per 24 hours.
-
-| Scale | Rows/day | Rows/year |
-|-------|----------|-----------|
-| 10 k measuring points | ~1 M | ~350 M |
-| 100 k (mid-size utility) | ~9.6 M | ~3.5 B |
-| 1 M (metering operator) | ~96 M | ~35 B |
-
-Recent readings need transactional writes. Settlement and forecasting scan
-years of history. MeterStore routes both workloads by interval start.
-
-## ⚙️ How it works
+## How it works
 
 ```
   MeterInterval::from() ──────────────────────────────────▶
@@ -42,7 +28,7 @@ can be reproduced at the version or transaction time used for the original run.
 
 [How tiering works →](https://hupe1980.github.io/meterstore/docs/architecture/)
 
-## 🚀 Quick start
+## Quick start
 
 Without writing a program:
 
@@ -80,33 +66,22 @@ store.append(&[stored_series]).await?;
 
 // One statement, both tiers — with the boundary it was computed against.
 let result = store.query(r#"
-    SELECT meter_local_day("from") AS day, SUM(value) AS kwh
+    SELECT balancing_day, obis_code, unit, SUM(value) AS quantity
     FROM readings
     WHERE malo_id = '41373559241'
       AND "from" >= '2025-01-01' AND "from" < '2026-01-01'
-    GROUP BY 1 ORDER BY 1
+    GROUP BY 1, 2, 3 ORDER BY 1, 2, 3
 "#).await?;
 
 result.watermark();        // where cold ended and hot began
 result.touched_hot_tier(); // whether PostgreSQL contributed
 ```
 
-For settlement ingestion, `require_single_tier(true)` rejects a delivery across
-the watermark before either tier publishes rows. Use `assert_on` to select native
-quality, span and unit for replay checks, and `assertion_column` for an
-application field such as price. Set `value_scale(7)` for **0.0000001 kWh**.
+Use `require_single_tier(true)` to reject a batch that crosses the watermark.
+`correct_if_current` applies a correction only if every predecessor still
+matches. [Configure settlement ingestion](https://hupe1980.github.io/meterstore/docs/writing/#settlement-ingestion).
 
-Use `collect_deliveries()` to read each winning slot with its original metadata
-and version. `correct_if_current` publishes an approved correction — one slot
-or a whole day — only while every predecessor is still current, all or nothing.
-An interrupted multi-round append reports confirmed effects through
-`Error::PartialAppend`.
-[Configure the settlement writer](https://hupe1980.github.io/meterstore/docs/writing/#settlement-ingestion).
-
-Energy-sharing deliveries carry the reference and revision of the agreement
-that produced each share. See [the stored representation](https://hupe1980.github.io/meterstore/docs/storage-model/#recording-an-energy-sharing-allocation).
-
-## 📋 Requirements
+## Requirements
 
 | | Version | Why |
 |---|---|---|
@@ -121,53 +96,68 @@ for AWS S3 Tables or the matching `object-store-*` feature for cloud storage.
 PostgreSQL provisioning needs `CREATE` on the schema and permission to install
 `btree_gist` when integrity constraints are enabled. Unified reads need
 `INSERT` and `DELETE` on `meterstore_pins`. Connections default to `verify-full`.
+Set `max_pin_age` above the longest query duration.
 [Deployment requirements](https://hupe1980.github.io/meterstore/docs/getting-started/#requirements).
 
-## 🔗 Relationship to `metering`
+## Relationship to `metering`
 
 [`metering`](https://crates.io/crates/metering) defines measurement types,
 calendars, units and validation. MeterStore persists those types and adds
 delivery provenance, correction versions, transaction-time reads and tiering.
 
-## 📚 Documentation
+## Rehearse a settlement
+
+From a checkout with Docker running, run `just rehearse`. The rehearsal uses
+disposable PostgreSQL databases and local Iceberg files. It checks a replay,
+a correction after archival, both registry layouts, a lost archive lease,
+restore failures and a stalled Flight SQL consumer. It also checks both
+PostgreSQL pools and the HTTPS catalogue against a disposable certificate
+authority. Run `meterstore check` to see the configured
+[transport policy](https://hupe1980.github.io/meterstore/docs/configuration/#encrypted-connections)
+without opening a connection.
+
+The two tenant totals are **12 and 30**. Each tenant is missing one interval,
+so the period is incomplete even though the populated slot sums to 42.
+[Read the operating procedure](https://hupe1980.github.io/meterstore/docs/operations/#settlement-rehearsal).
+
+## Documentation
 
 | | |
 |---|---|
-| 🚀 [Getting started](https://hupe1980.github.io/meterstore/docs/getting-started/) | Requirements, install, a store over both tiers |
-| ⚙️ [Architecture](https://hupe1980.github.io/meterstore/docs/architecture/) | The watermark, the invariant, crash-safe archival |
-| 🗄️ [Storage model](https://hupe1980.github.io/meterstore/docs/storage-model/) | Columns, the merge key, identity vs attribute, constraints |
-| ✍️ [Writing readings](https://hupe1980.github.io/meterstore/docs/writing/) | Routed writes, bulk ingest, idempotent redelivery |
-| 🔍 [Querying](https://hupe1980.github.io/meterstore/docs/querying/) | SQL across tiers, provenance, the typed series API |
-| ⏱️ [Reproducibility](https://hupe1980.github.io/meterstore/docs/reproducibility/) | Settlement reruns on two independent time axes |
-| 🧩 [Completeness](https://hupe1980.github.io/meterstore/docs/completeness/) | DST-aware gap detection, including the channel that delivered nothing |
-| 🔧 [Operations](https://hupe1980.github.io/meterstore/docs/operations/) | Scheduling, locks, system tables, metrics, failure matrix |
-| 💻 [The CLI](https://hupe1980.github.io/meterstore/docs/cli/) | `meterstore` — check, create, status, archive, maintain, query, serve, and the rest |
-| 🔌 [External engines](https://hupe1980.github.io/meterstore/docs/interop/) | Spark, Trino, DuckDB — and the trap to avoid |
-| 🛡️ [Privacy and retention](https://hupe1980.github.io/meterstore/docs/privacy/) | Pseudonymisation, and scheduled retention sweeps |
-| 📝 [Configuration](https://hupe1980.github.io/meterstore/docs/configuration/) | TOML over the same validated types |
+| [Getting started](https://hupe1980.github.io/meterstore/docs/getting-started/) | Requirements, install, a store over both tiers |
+| [Architecture](https://hupe1980.github.io/meterstore/docs/architecture/) | The watermark, the invariant, crash-safe archival |
+| [Storage model](https://hupe1980.github.io/meterstore/docs/storage-model/) | Columns, the merge key, identity vs attribute, constraints |
+| [Writing readings](https://hupe1980.github.io/meterstore/docs/writing/) | Routed writes, bulk ingest, idempotent redelivery |
+| [Querying](https://hupe1980.github.io/meterstore/docs/querying/) | SQL across tiers, provenance, the typed series API |
+| [Reproducibility](https://hupe1980.github.io/meterstore/docs/reproducibility/) | Settlement reruns on two independent time axes |
+| [Completeness](https://hupe1980.github.io/meterstore/docs/completeness/) | DST-aware gap detection, including the channel that delivered nothing |
+| [Operations](https://hupe1980.github.io/meterstore/docs/operations/) | Scheduling, locks, system tables, metrics, failure matrix |
+| [The CLI](https://hupe1980.github.io/meterstore/docs/cli/) | `meterstore` — check, create, status, archive, maintain, query, serve, preview retention |
+| [External engines](https://hupe1980.github.io/meterstore/docs/interop/) | Resolve versions in Spark, Trino and DuckDB |
+| [Privacy and retention](https://hupe1980.github.io/meterstore/docs/privacy/) | Registry namespaces, mapping expiry and audit history |
+| [Configuration](https://hupe1980.github.io/meterstore/docs/configuration/) | TOML over the same validated types |
 
-## 📊 Status
+## Status
 
-**1100 tests** — unit, property, doc and integration against real PostgreSQL 18 and
-a real Iceberg warehouse, plus an independently implemented correctness oracle
-over generated workloads:
+**1121 tests** cover version resolution, concurrency, recovery, transport and
+tenant isolation. Integration tests exercise PostgreSQL 15 and 18, Iceberg,
+DuckDB, PyIceberg and Flight SQL.
 
-| Coverage | Verification |
-|---|---|
-| **Concurrency** | Ingest, archival and reads run against one table at once — the only way to reach the states between two steps rather than inside one — and two replicas over separate pools race to archive it |
-| **Foreign readers** | DuckDB and PyIceberg read the output and agree with it, down to the audit trail's timestamps |
-| **Foreign clients** | An ADBC driver drives Flight SQL from the API a non-Rust consumer actually holds |
-| **Locks** | Asserted against a real server holding a real conflicting lock |
-| **The version floor** | The whole integration suite runs again on PostgreSQL 15 |
-| **Compression** | Measured rather than targeted: ~109× (457 B/row against 4.2 B/row; the measurement suite carries the caveats) |
+## Tenant privacy
 
-The retention sweep removes the subject mapping. The stored `malo_id` remains
-personal data. See [privacy and retention](https://hupe1980.github.io/meterstore/docs/privacy/).
+When tenants share PostgreSQL registry tables, set `[privacy] registry_namespace`
+or call `SubjectRegistry::with_namespace` for each tenant. The same natural ID
+can have independent mappings, suppressions and erasure histories. A dedicated
+schema can use the default namespace. Give each registry its own catalog and
+retention schedule. Pass clones of one configured `SubjectRegistry` to the
+table builders in that catalog. Settings does this automatically.
 
-On PostgreSQL, set `max_pin_age` above the longest query you run. A query that
-outlives its pin can fail if archival reclaims a partition it still needs.
+Run `meterstore retention-preview --years 3` to count eligible mappings by
+collection year in this namespace. The preview changes no mappings.
+The retention sweep removes the subject mapping. Readings retain `malo_id`
+and may still identify a person. See [privacy and retention](https://hupe1980.github.io/meterstore/docs/privacy/).
 
-## 🛠️ Development
+## Development
 
 Requires a Rust toolchain and, for integration tests, a running Docker daemon.
 
@@ -185,7 +175,7 @@ The integration tests share a PostgreSQL container and use a separate database p
 types. The Iceberg SQL catalog uses SQLx 0.8 alongside the hot tier’s private
 SQLx 0.9 pool.
 
-## ⚖️ License
+## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
 option. Part of the [mako](https://github.com/hupe1980/mako) platform.

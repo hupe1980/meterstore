@@ -120,7 +120,12 @@ impl<'a> SystemTables<'a> {
     /// Current status of the managed table.
     pub async fn status(&self, now: Timestamp) -> Result<TableStatus> {
         let table = self.config.name();
-        let watermark = self.cold.watermark(table).await?;
+        let watermark = crate::tiering::archive::checked_watermark(
+            self.hot.as_ref(),
+            self.cold.as_ref(),
+            table,
+        )
+        .await?;
         let violations = self.hot.invariant_violations(table, watermark).await? as i64;
 
         crate::observe::metrics()

@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "How MeterStore tiers metering time series between PostgreSQL and Apache Iceberg: the storage model, writing and correcting readings, querying across both tiers, reproducible settlement reruns, and operations."
+description = "Set up MeterStore, write and correct readings, query PostgreSQL and Apache Iceberg, and reproduce settlements."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"

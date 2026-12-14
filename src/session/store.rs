@@ -291,8 +291,8 @@ impl MeterStore {
     /// year of quarter-hour readings over Flight SQL, or an export.
     ///
     /// This plans the statement, reads the provenance off the plan, and hands
-    /// back a stream that has not been executed yet — so peak memory is one batch
-    /// rather than the whole result, which is the same bound archival keeps.
+    /// back a stream of batches. Operators such as sorts can retain input
+    /// independently of how quickly the caller consumes output.
     ///
     /// The [`QueryDescription`] comes back **first**, before any row, because a
     /// caller that has to put the boundary on the wire needs it before it starts
@@ -327,16 +327,7 @@ impl MeterStore {
         super::QueryDescription,
         datafusion::execution::SendableRecordBatchStream,
     )> {
-        let watermark = match self.pinned_watermark {
-            Some(pinned) => pinned,
-            None => self.watermark().await?,
-        };
-        self.stream_at(
-            sql,
-            params,
-            vec![(self.config.name().to_string(), watermark)],
-        )
-        .await
+        super::SqlSurface::stream_sql(self, sql, params, None).await
     }
 
     /// The streaming counterpart of [`run`](Self::run), attributed to the given
@@ -348,6 +339,7 @@ impl MeterStore {
         sql: &str,
         params: Vec<datafusion::scalar::ScalarValue>,
         watermarks: Vec<(String, TieringWatermark)>,
+        memory: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     ) -> Result<(
         super::QueryDescription,
         datafusion::execution::SendableRecordBatchStream,
@@ -358,8 +350,23 @@ impl MeterStore {
         // asking the providers afterwards would race any other query in flight.
         let tiers = super::query::tiers_of(&plan);
 
-        let stream = datafusion::physical_plan::execute_stream(plan, self.ctx.task_ctx())
-            .map_err(Error::from)?;
+        let task = if let Some(pool) = memory {
+            use datafusion::execution::{
+                TaskContext,
+                disk_manager::{DiskManager, DiskManagerMode},
+                runtime_env::RuntimeEnvBuilder,
+            };
+            let runtime = RuntimeEnvBuilder::from_runtime_env(&self.ctx.runtime_env())
+                .with_memory_pool(pool)
+                .with_disk_manager_builder(
+                    DiskManager::builder().with_mode(DiskManagerMode::Disabled),
+                )
+                .build_arc()?;
+            Arc::new(TaskContext::from(&self.ctx).with_runtime(runtime))
+        } else {
+            self.ctx.task_ctx()
+        };
+        let stream = datafusion::physical_plan::execute_stream(plan, task).map_err(Error::from)?;
 
         Ok((
             super::QueryDescription::new(schema, watermarks, tiers, self.mode),
@@ -590,8 +597,7 @@ impl MeterStore {
         //
         // Walked back from the pinned snapshot rather than read off it, for the
         // same reason the cold tier's own lookup walks: a snapshot written out of
-        // band — the compaction operators are told to run, with Spark or
-        // PyIceberg —
+        // band by a maintenance tool
         // is a valid Iceberg commit that carries no watermark. Reading only the
         // pinned one would report the epoch for a settlement rerun that ran
         // against a real boundary. The list is newest-first, so the suffix from
@@ -1720,12 +1726,8 @@ impl MeterStore {
 
     /// The registry this table's subject column resolves against.
     ///
-    /// **The only subject operation on a table handle**, and deliberately so:
-    /// the registry is one `meterstore_subject_map` for the whole deployment,
-    /// so every erasure it performs reaches every table that registered the
-    /// same identifier. A per-table `erase_subject` would name a scope the data
-    /// does not have: a table-scoped guard over a deployment-wide effect lets
-    /// one sweep succeed through one handle and be refused through another.
+    /// Tables sharing a registry namespace can share a mapping. Unlinking
+    /// that mapping through any one table would affect all of them.
     ///
     /// [`MeterCatalog`](crate::MeterCatalog) is the deployment handle and
     /// carries the operations. This is here for a deployment that builds one
@@ -2679,11 +2681,22 @@ impl crate::session::SqlSurface for MeterStore {
         &self,
         sql: &str,
         params: Vec<datafusion::scalar::ScalarValue>,
+        memory: Option<std::sync::Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     ) -> Result<(
         super::QueryDescription,
         datafusion::execution::SendableRecordBatchStream,
     )> {
-        self.stream_with_params(sql, params).await
+        let watermark = match self.pinned_watermark {
+            Some(pinned) => pinned,
+            None => self.watermark().await?,
+        };
+        self.stream_at(
+            sql,
+            params,
+            vec![(self.config.name().to_string(), watermark)],
+            memory,
+        )
+        .await
     }
 }
 
@@ -3127,7 +3140,7 @@ impl<'a> StoreAdmin<'a> {
     /// # What is destroyed
     ///
     /// The PostgreSQL table with every partition, attached or detached, and its
-    /// rows in the shared bookkeeping (`meterstore_reclaimed`,
+    /// rows in the shared bookkeeping (`meterstore_creation`, `meterstore_reclaimed`,
     /// `meterstore_pins`); the Iceberg catalog entry; and the Parquet data files,
     /// manifests and metadata in object storage. What is already gone is
     /// skipped, so an interrupted purge is finished by running it again.

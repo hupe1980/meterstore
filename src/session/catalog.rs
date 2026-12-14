@@ -421,7 +421,7 @@ impl MeterCatalog {
     /// [`query`](Self::query) collects every batch before returning one, which is
     /// right for a settlement total and wrong for the case where the rows *are*
     /// the answer — a BI tool pulling a year of quarter-hour readings across two
-    /// streams, or an export. Peak memory is one batch either way here.
+    /// streams, or an export. The caller consumes batches incrementally.
     ///
     /// The [`QueryDescription`](super::QueryDescription) comes back before any
     /// row, because a caller putting the boundaries on the wire needs them before
@@ -446,8 +446,7 @@ impl MeterCatalog {
         super::QueryDescription,
         datafusion::execution::SendableRecordBatchStream,
     )> {
-        let (first, watermarks) = self.watermarks_for(sql).await?;
-        first.stream_at(sql, params, watermarks).await
+        super::SqlSurface::stream_sql(self, sql, params, None).await
     }
 
     /// Upkeep for **every** table, as one scheduled loop.
@@ -560,67 +559,44 @@ impl MeterCatalog {
         Ok(out)
     }
 
-    /// Destroy every linkage whose collection year has passed `cutoff`.
-    ///
-    /// # This is a duty on a clock, not a request to wait for
-    ///
-    /// § 60 Abs. 6 MsbG obliges the Messstellenbetreiber to **erase or
-    /// anonymise** personenbezogene Messwerte as soon as storing them is no
-    /// longer necessary, *"spätestens jedoch nach drei Jahren ab dem Schluss des
-    /// Kalenderjahres, in dem der jeweilige Messwert erhoben wurde"*.
-    ///
-    /// Three years is a **ceiling**, not a retention mandate.
-    /// [`erase_subject_by_id`](Self::erase_subject_by_id) answers an Article 17
-    /// request when someone asks; this is the standing obligation, which comes
-    /// due with nobody asking.
-    ///
-    /// The statute says *löschen **oder** anonymisieren*, and the second branch
-    /// is the one an immutable lake can take: destroying the mapping leaves
-    /// quantities against an opaque token — anonymous data, outside the
-    /// Regulation by Recital 26 — while the settlement record stays reproducible.
-    ///
-    /// # The unit is a collection year, not a subject
-    ///
-    /// § 60 Abs. 6 runs on *"der jeweilige Messwert"*, so what comes due is a
-    /// `(subject, year)` pair. A reference is minted for one collection year
-    /// ([`register_subject`](Self::register_subject)) and this deletes the
-    /// mapping rows whose year has passed the ceiling — so an active customer's
-    /// 2021 values stop being attributable on schedule while their 2026 values
-    /// are untouched. It reads no reading at all, so the state of any table
-    /// makes no difference to what is due.
-    ///
-    /// `cutoff` is the caller's: the statutory ceiling is a calendar computation
-    /// over the year a value was *erhoben*, and the earlier "no longer necessary"
-    /// trigger is a business decision this crate has no view on.
+    /// Count eligible mappings without changing the registry.
+    pub async fn preview_mapping_expiry(
+        &self,
+        cutoff: Timestamp,
+    ) -> Result<crate::MappingExpiryPreview> {
+        self.require_registry()?
+            .preview_mapping_expiry(cutoff)
+            .await
+    }
+
+    /// Unlink each mapping whose collection year ended before `cutoff`.
+    /// The caller sets the policy and supplies a nonblank actor and reason.
+    /// `cutoff` cannot exceed `now`. Location identifiers and consumption
+    /// profiles survive in the readings [MsbG § 52 Abs. 3 Satz 2, GDPR Recital 26].
     ///
     /// # One registry, however many tables
     ///
-    /// The subject map is deployment-wide: one `meterstore_subject_map` keyed by
-    /// `(natural identifier, collection year)`, so two tables registering the
-    /// same identifier for the same year share one [`SubjectRef`] and one expiry
+    /// The subject map is keyed by namespace, natural identifier and collection
+    /// year. Tables sharing this key share one [`SubjectRef`] and one expiry
     /// unlinks both — which is why this is a **catalog** operation with no
     /// per-table form.
     ///
     /// References the registry no longer resolves are skipped, so the sweep is
     /// idempotent and a re-run writes no second audit row; see
-    /// [`Maintenance::anonymise_after`](super::Maintenance::anonymise_after).
+    /// [`Maintenance::expire_mappings_after`](super::Maintenance::expire_mappings_after).
     ///
     /// [`SubjectRef`]: crate::erasure::SubjectRef
-    pub async fn anonymise_before(
+    pub async fn expire_mappings_before(
         &self,
         cutoff: Timestamp,
         reason: &str,
         actor: &str,
         now: Timestamp,
     ) -> Result<crate::erasure::SweepOutcome> {
-        anonymise_across(self.registry.as_ref(), cutoff, reason, actor, now).await
+        expire_mappings_across(self.registry.as_ref(), cutoff, reason, actor, now).await
     }
 
-    /// The deployment's subject registry.
-    ///
-    /// One `meterstore_subject_map` for the deployment, so there is one to
-    /// return rather than one per table: the one given to
-    /// [`MeterCatalogBuilder::subject_registry`], else the one a table carries.
+    /// The catalog's configured registry, or the registry its tables share.
     #[must_use]
     pub fn subject_registry(&self) -> Option<&crate::erasure::SubjectRegistry> {
         self.registry.as_ref()
@@ -655,7 +631,7 @@ impl MeterCatalog {
             .await
     }
 
-    /// Destroy the linkage behind a reference, leaving its readings anonymous.
+    /// Destroy the linkage behind a reference, retaining its readings.
     ///
     /// A live reference unlinks **every** year of its subject, as
     /// [`SubjectRegistry::erase`](crate::erasure::SubjectRegistry::erase) does.
@@ -686,17 +662,10 @@ impl MeterCatalog {
         self.require_registry()?.orphaned_suppressions().await
     }
 
-    /// Destroy a subject's linkage across the whole deployment, named the way an
-    /// Article 17 request names it.
+    /// Unlink every epoch of this identifier in the catalog's registry namespace.
     ///
-    /// The catalog is where this belongs: a request is about a person, the
-    /// mapping is deployment-wide, and unlinking every epoch of an identifier
-    /// reaches every table that registered it — the authoritative Lastgang and
-    /// the non-authoritative second stream together.
-    ///
-    /// There is no per-table form, and that is the point: the map is
-    /// deployment-wide, so a handle narrower than the deployment would name a
-    /// scope the data does not have.
+    /// Tables that share the mapping lose the linkage together. Other namespaces
+    /// retain their own mappings, even for the same identifier.
     pub async fn erase_subject_by_id(
         &self,
         natural_id: &str,
@@ -753,10 +722,7 @@ impl MeterCatalog {
             .await
     }
 
-    /// The erasure audit trail, deployment-wide.
-    ///
-    /// One `meterstore_erasures` for the deployment, so this is the whole trail
-    /// rather than one table's share of it.
+    /// The erasure trail across all tables in this catalog's registry namespace.
     pub async fn erasures(
         &self,
         query: &crate::erasure::ErasureQuery,
@@ -778,7 +744,7 @@ impl MeterCatalog {
     }
 }
 
-/// The deployment-wide retention sweep, over any set of stores.
+/// The retention sweep for one registry namespace.
 ///
 /// Shared with [`Maintenance`](super::Maintenance), so the scheduled sweep and
 /// the manual one cannot come to different conclusions.
@@ -790,7 +756,7 @@ impl MeterCatalog {
 /// `max("from")` over whatever a session can see. No store is consulted: the
 /// registry is the deployment's, and the mapping rows it holds are due whether
 /// or not any table still declares the column that wrote them.
-pub(crate) async fn anonymise_across(
+pub(crate) async fn expire_mappings_across(
     registry: Option<&crate::erasure::SubjectRegistry>,
     cutoff: Timestamp,
     reason: &str,
@@ -866,11 +832,13 @@ impl super::SqlSurface for MeterCatalog {
         &self,
         sql: &str,
         params: Vec<datafusion::scalar::ScalarValue>,
+        memory: Option<std::sync::Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     ) -> Result<(
         super::QueryDescription,
         datafusion::execution::SendableRecordBatchStream,
     )> {
-        self.stream_with_params(sql, params).await
+        let (first, watermarks) = self.watermarks_for(sql).await?;
+        first.stream_at(sql, params, watermarks, memory).await
     }
 }
 
@@ -906,6 +874,9 @@ impl MeterCatalogBuilder {
     /// Needed only where no table carries one — a deployment that has stopped
     /// declaring subject columns still owes the sweep for the mapping rows it
     /// wrote. Otherwise the catalog takes the registry its tables share.
+    /// Pass clones of one configured registry to all participating builders.
+    /// Independently constructed registries can target different schemas even
+    /// when their namespace names match. The catalog refuses to combine them.
     pub fn subject_registry(mut self, registry: crate::erasure::SubjectRegistry) -> Self {
         self.registry = Some(registry);
         self
@@ -992,6 +963,7 @@ impl MeterCatalogBuilder {
         let registry = self
             .registry
             .or_else(|| stores.values().find_map(|s| s.subject_registry().cloned()));
+        check_shared_registry(registry.as_ref(), stores.values())?;
         register_completeness(&ctx, &stores);
         Ok(MeterCatalog {
             ctx,
@@ -999,6 +971,27 @@ impl MeterCatalogBuilder {
             registry,
         })
     }
+}
+
+/// A single sweep or audit must cover every participating table.
+pub(super) fn check_shared_registry<'a>(
+    registry: Option<&crate::SubjectRegistry>,
+    stores: impl Iterator<Item = &'a MeterStore>,
+) -> Result<()> {
+    for store in stores {
+        let Some(other) = store.subject_registry() else {
+            continue;
+        };
+        if !registry.is_some_and(|selected| selected.shares_binding(other)) {
+            return Err(Error::config(format!(
+                "table {:?} needs the shared registry. Clone one configured SubjectRegistry \
+                 for all tables, or use separate catalogs and retention schedules for \
+                 each registry namespace, schema or cascade policy",
+                store.table()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Register `meter_completeness` over every table of a catalog.

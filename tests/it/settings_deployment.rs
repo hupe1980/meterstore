@@ -290,6 +290,7 @@ file_target_bytes = 8388608
 metadata_pool_max_connections = 2
 
 [privacy]
+registry_namespace = "tenant-a"
 erasure_secret = "0123456789abcdef0123456789abcdef"
 
 [[tables]]
@@ -327,7 +328,7 @@ archival_step = "1d"
     // or none of this reaches a relation.
     let subject = subjects(&store)
         .register(
-            "tenant-a:12345678905",
+            "12345678905",
             START,
             metering::series::interval::Sparte::Strom,
         )
@@ -342,6 +343,7 @@ archival_step = "1d"
         .await
         .expect("trail");
     assert_eq!(trail.len(), 1);
+    assert_eq!(trail[0].namespace, "tenant-a");
     assert_eq!(trail[0].reason, "DSAR-2026-0042");
     assert_eq!(trail[0].actor, "dpo");
     // The trail proves an erasure happened without recording whom it concerned.
@@ -351,13 +353,78 @@ archival_step = "1d"
     // subject it just erased.
     let err = subjects(&store)
         .register(
-            "tenant-a:12345678905",
+            "12345678905",
             START,
             metering::series::interval::Sparte::Strom,
         )
         .await
         .expect_err("suppressed");
     assert!(matches!(err, meterstore::Error::SubjectSuppressed), "{err}");
+
+    // Two schemas can each have a registry with the very same name.
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::query("CREATE SCHEMA other_tenant")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let isolated =
+        meterstore::Database::connect(&format!("{url}&options=-csearch_path%3Dother_tenant"))
+            .await
+            .unwrap();
+    let independent = meterstore::SubjectRegistry::with_erasure_secret(
+        isolated,
+        b"0123456789abcdef0123456789abcdef",
+    )
+    .unwrap()
+    .with_namespace(registry.namespace())
+    .unwrap();
+    independent.create_tables().await.unwrap();
+
+    let table = || deployment.open_table(deployment.tables[0].clone());
+    meterstore::MeterCatalog::builder()
+        .table(table().await.unwrap())
+        .subject_registry(registry.clone())
+        .build()
+        .await
+        .expect("a shared registry");
+
+    let extra =
+        meterstore::erasure::ErasureCascade::new("DELETE FROM billing WHERE subject_ref = $1")
+            .unwrap();
+    for (other, expected) in [
+        (independent, "shared registry"),
+        (registry.clone().with_cascade(extra), "shared registry"),
+        (
+            registry.clone().with_namespace("tenant-b").unwrap(),
+            "registry namespace",
+        ),
+    ] {
+        let mixed = meterstore::MeterCatalog::builder()
+            .table(table().await.unwrap())
+            .subject_registry(other.clone())
+            .build()
+            .await;
+        let Err(err) = mixed else {
+            panic!("a catalogue must reject mixed registries")
+        };
+        assert!(err.to_string().contains(expected), "{err}");
+
+        let second = table()
+            .await
+            .unwrap()
+            .subject_registry(other)
+            .build()
+            .await
+            .unwrap();
+        let cycle = meterstore::Maintenance::over(vec![store.clone(), second])
+            .expire_mappings_after(meterstore::Retention::CalendarYears(3), "expiry", "job")
+            .run_once(START)
+            .await;
+        let Err(err) = cycle else {
+            panic!("a sweep must reject mixed registries")
+        };
+        assert!(err.to_string().contains(expected), "{err}");
+    }
 }
 
 #[tokio::test]

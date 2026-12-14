@@ -135,24 +135,17 @@ pub enum Command {
         /// is what makes a past settlement reproducible.
         #[arg(long)]
         expire_snapshots: bool,
-        /// Also destroy every subject linkage whose collection year has passed a
-        /// retention ceiling, given as full calendar years after that year —
-        /// whether or not the subject is still metered.
-        ///
-        /// `--anonymise-after-years 3` is § 60 Abs. 6 MsbG's ceiling: erase or
-        /// anonymise *"spätestens nach drei Jahren ab dem Schluss des
-        /// Kalenderjahres, in dem der jeweilige Messwert erhoben wurde"*. Not
-        /// `now - 3 years`, which would erase a January value a year early.
-        ///
-        /// Off by default, and irreversible when on: destroying a linkage is a
-        /// compliance decision, and turning this on is that decision. Requires the
-        /// deployment's subject registry: a table declaring `subject_column`, or
-        /// a subject map already in the database.
-        #[arg(long, value_name = "YEARS")]
-        anonymise_after_years: Option<u32>,
-        /// Who the audit trail records as having run the sweep.
-        #[arg(long, default_value = "meterstore maintain", value_name = "WHO")]
-        anonymise_actor: String,
+        /// Expire registry mappings after N full calendar years following collection.
+        /// This leaves readings and location identifiers intact. Preview with
+        /// retention-preview --years N before enabling the sweep.
+        #[arg(long, value_name = "YEARS", requires = "retention_reason")]
+        expire_mappings_after_years: Option<u32>,
+        /// Non-personal policy or ticket identifier for the audit trail.
+        #[arg(long, value_name = "POLICY", requires = "expire_mappings_after_years")]
+        retention_reason: Option<String>,
+        /// Audit actor. Defaults to "meterstore maintain".
+        #[arg(long, value_name = "WHO", requires = "expire_mappings_after_years")]
+        retention_actor: Option<String>,
     },
 
     /// Put the tiering boundary back on the cold table's current snapshot.
@@ -337,19 +330,27 @@ pub enum Command {
         /// Also serve the read-only Iceberg REST façade here.
         #[arg(long, value_name = "ADDR")]
         catalog_addr: Option<String>,
+        /// Concurrent Flight SQL requests. Additional requests fail immediately.
+        #[arg(long, default_value = "16")]
+        max_concurrent: std::num::NonZeroUsize,
+        /// Deadline per Flight SQL request, including streaming.
+        #[arg(long, default_value = "120")]
+        timeout_secs: std::num::NonZeroU64,
+        /// Shared tracked DataFusion execution memory in MiB.
+        #[arg(long, default_value = "512")]
+        memory_mib: std::num::NonZeroUsize,
+    },
+
+    /// Count mappings due in this namespace without running a sweep.
+    RetentionPreview {
+        /// Full calendar years after the collection year.
+        #[arg(long)]
+        years: u32,
     },
 
     /// Show the erasure audit trail.
     ///
-    /// "We deleted it" is not evidence, so every erasure writes a row saying
-    /// when, why and by whom — and deliberately **not** whose, since the natural
-    /// identifier is the thing being destroyed. This is the report an auditor
-    /// asks for, and reading it is the only thing this crate's command line does
-    /// with the subject registry: see the CLI documentation for why there is no
-    /// `meterstore erase`.
-    ///
-    /// The registry is deployment-wide, so the trail is one list rather than one
-    /// per table.
+    /// Reads all tables in the configured privacy.registry_namespace (default: default).
     ///
     /// `--since`/`--until` and `--trigger` are what turn it into evidence for a
     /// period: a bare row cap answers "what happened lately", and an auditor asks
@@ -469,15 +470,17 @@ async fn run(cli: &Cli) -> Result<()> {
         Command::Maintain {
             interval,
             expire_snapshots,
-            anonymise_after_years,
-            anonymise_actor,
+            expire_mappings_after_years,
+            retention_reason,
+            retention_actor,
         } => {
             maintain(
                 cli,
                 interval,
                 *expire_snapshots,
-                *anonymise_after_years,
-                anonymise_actor,
+                *expire_mappings_after_years,
+                retention_reason.as_deref(),
+                retention_actor.as_deref(),
             )
             .await
         }
@@ -521,7 +524,32 @@ async fn run(cli: &Cli) -> Result<()> {
         Command::Explain { sql } => explain(cli, sql).await,
         Command::Snapshots { table } => snapshots(cli, table.as_deref()).await,
         Command::Audit { table, column } => audit(cli, table.as_deref(), column.as_deref()).await,
-        Command::Serve { addr, catalog_addr } => serve(cli, addr, catalog_addr.as_deref()).await,
+        Command::Serve {
+            addr,
+            catalog_addr,
+            max_concurrent,
+            timeout_secs,
+            memory_mib,
+        } => {
+            let bytes = memory_mib
+                .get()
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| Error::config("Flight SQL memory limit overflows bytes"))?;
+            serve(
+                cli,
+                addr,
+                catalog_addr.as_deref(),
+                max_concurrent.get(),
+                std::time::Duration::from_secs(timeout_secs.get()),
+                bytes,
+            )
+            .await
+        }
+        Command::RetentionPreview { years } => {
+            let catalog = load(cli).await?;
+            let cutoff = crate::Retention::CalendarYears(*years).cutoff(Timestamp::now());
+            render::mapping_expiry(&catalog.preview_mapping_expiry(cutoff).await?, cli.format)
+        }
         Command::Erasures {
             limit,
             since,
@@ -562,7 +590,16 @@ fn check(path: &std::path::Path) -> Result<()> {
     let settings = Settings::from_path(path)?;
     let tables = settings.validate_all()?;
 
+    use crate::settings::CatalogKind;
+    let hot = crate::tls::transport(&settings.hot.url)?;
+    let cold = match settings.cold.catalog {
+        CatalogKind::Sql => crate::tls::transport(&settings.cold.uri)?,
+        CatalogKind::Rest if settings.cold.ca_file.is_some() => "HTTPS (private CA bundle)",
+        CatalogKind::Rest => "HTTPS (platform trust)",
+        CatalogKind::S3Tables => "AWS SDK transport",
+    };
     println!("{}: valid", path.display());
+    println!("  hot: {hot}\n  catalog: {cold}");
     for table in &tables {
         println!(
             "  {} — {} model, settlement lag {}, archival step {}",
@@ -649,29 +686,44 @@ async fn maintain(
     cli: &Cli,
     interval: &str,
     expire_snapshots: bool,
-    anonymise_after_years: Option<u32>,
-    actor: &str,
+    expire_mappings_after_years: Option<u32>,
+    reason: Option<&str>,
+    actor: Option<&str>,
 ) -> Result<()> {
     let every = crate::settings::parse_human_duration(interval)?;
+    let policy = match (expire_mappings_after_years, reason, actor) {
+        (None, None, None) => None,
+        (Some(years), Some(reason), actor) => {
+            let actor = actor.unwrap_or("meterstore maintain");
+            crate::erasure::check_audit_context(reason, actor)?;
+            Some((crate::Retention::CalendarYears(years), reason, actor))
+        }
+        _ => {
+            return Err(Error::config(
+                "mapping expiry requires --expire-mappings-after-years and --retention-reason together",
+            ));
+        }
+    };
     let catalog = load(cli).await?;
 
     let mut maintenance = catalog
         .maintenance()
         .interval(every)
         .expire_snapshots(expire_snapshots);
-    if let Some(years) = anonymise_after_years {
-        maintenance = maintenance.anonymise_after(
-            crate::erasure::Retention::CalendarYears(years),
-            "§ 60 Abs. 6 MsbG",
-            actor,
-        );
+    if let Some((policy, reason, actor)) = policy {
+        if catalog.subject_registry().is_none() {
+            return Err(Error::config(
+                "mapping expiry needs a configured subject registry",
+            ));
+        }
+        maintenance = maintenance.expire_mappings_after(policy, reason, actor);
     }
     let handle = maintenance.spawn();
 
     tracing::info!(
         interval = %interval,
         tables = catalog.len(),
-        anonymise_after_years,
+        expire_mappings_after_years,
         "maintenance loop running; press ctrl-c to stop"
     );
 
@@ -938,7 +990,14 @@ fn selected<'a>(
     })
 }
 
-async fn serve(cli: &Cli, addr: &str, catalog_addr: Option<&str>) -> Result<()> {
+async fn serve(
+    cli: &Cli,
+    addr: &str,
+    catalog_addr: Option<&str>,
+    concurrent: usize,
+    deadline: std::time::Duration,
+    bytes: usize,
+) -> Result<()> {
     use crate::serve::FlightSqlServer;
 
     let deployment = Settings::from_path(&cli.config)?.connect().await?;
@@ -951,24 +1010,24 @@ async fn serve(cli: &Cli, addr: &str, catalog_addr: Option<&str>) -> Result<()> 
          your own TLS and authentication in front of it"
     );
 
-    // One shutdown signal for both surfaces, so ctrl-c cannot leave half a
-    // deployment listening. `Notify` rather than a channel: both waiters need
-    // the signal and neither should consume it.
-    let stop = std::sync::Arc::new(tokio::sync::Notify::new());
-    let signal = std::sync::Arc::clone(&stop);
+    let server = FlightSqlServer::new(catalog).with_limits(concurrent, deadline, bytes)?;
+    tracing::info!(addr = %flight_addr, concurrent, ?deadline, bytes, "serving Flight SQL");
+    // Retain the shutdown state even when Ctrl-C arrives before a listener
+    // starts polling. Cancel query workers before draining the transport.
+    let (signal, mut stop) = tokio::sync::watch::channel(false);
+    let cancel = server.clone();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
         tracing::info!("shutting down");
-        signal.notify_waiters();
+        cancel.shutdown();
+        signal.send_replace(true);
     });
-
-    tracing::info!(addr = %flight_addr, tables = catalog.len(), "serving Flight SQL");
-    let flight = {
-        let stop = std::sync::Arc::clone(&stop);
-        tonic::transport::Server::builder()
-            .add_service(FlightSqlServer::new(catalog).into_service())
-            .serve_with_shutdown(flight_addr, async move { stop.notified().await })
-    };
+    let mut flight_stop = stop.clone();
+    let flight = tonic::transport::Server::builder()
+        .add_service(server.into_service())
+        .serve_with_shutdown(flight_addr, async move {
+            let _ = flight_stop.changed().await;
+        });
 
     let Some(catalog_addr) = catalog_addr else {
         return flight
@@ -981,8 +1040,9 @@ async fn serve(cli: &Cli, addr: &str, catalog_addr: Option<&str>) -> Result<()> 
         .await
         .map_err(|e| Error::config(format!("cannot bind {rest_addr}: {e}")))?;
     tracing::info!(addr = %rest_addr, "serving the read-only Iceberg REST facade");
-    let rest = axum::serve(listener, facade.router())
-        .with_graceful_shutdown(async move { stop.notified().await });
+    let rest = axum::serve(listener, facade.router()).with_graceful_shutdown(async move {
+        let _ = stop.changed().await;
+    });
 
     // Both, and the first failure ends the process. A server still answering
     // metadata while its query surface is down is worse than one that stopped,
@@ -1011,14 +1071,7 @@ fn bind_address(addr: &str) -> Result<std::net::SocketAddr> {
     })
 }
 
-/// The erasure audit trail, deployment-wide.
-///
-/// The registry lives in one `meterstore_subject_map` keyed by natural
-/// identifier, so every table that has one shares it — which is what makes a
-/// single erasure reach the authoritative readings and the non-authoritative
-/// second stream together. The trail is therefore read from the first table that
-/// carries a registry, not concatenated per table, which would report every row
-/// as many times as the deployment has tables.
+/// Read the catalog's registry once across all its tables.
 async fn erasures(
     cli: &Cli,
     limit: i64,
@@ -1196,11 +1249,17 @@ mod tests {
         // one already on a REST catalogue has an endpoint engines understand —
         // so binding a second port has to be asked for.
         let bare = Cli::try_parse_from(["meterstore", "serve"]).expect("no address needed");
-        let Command::Serve { addr, catalog_addr } = bare.command else {
+        let Command::Serve {
+            addr, catalog_addr, ..
+        } = bare.command
+        else {
             panic!("expected serve");
         };
         assert_eq!(addr, "127.0.0.1:50051");
         assert_eq!(catalog_addr, None);
+        for flag in ["--max-concurrent", "--timeout-secs", "--memory-mib"] {
+            assert!(Cli::try_parse_from(["meterstore", "serve", flag, "0"]).is_err());
+        }
 
         // And the default is loopback. A public bind on an unauthenticated
         // surface has to be typed out.

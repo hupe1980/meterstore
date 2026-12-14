@@ -1,6 +1,6 @@
 +++
 title = "The CLI"
-description = "meterstore init, check, create, status, archive, maintain, reassert-watermark, query, completeness, audit and serve — the same library, without a program to write."
+description = "Use the MeterStore CLI to configure storage, run SQL, schedule archival, preview mapping expiry and inspect erasure history."
 weight = 9
 +++
 
@@ -27,7 +27,8 @@ calls.
 | `completeness` | Which channels are short, and which delivered nothing |
 | `audit` | Whether an attribute column behaves like identity in the data |
 | `snapshots` | What a settlement rerun can pin to |
-| `erasures` | The erasure audit trail, deployment-wide |
+| `retention-preview` | Count eligible mappings by collection year without running a sweep |
+| `erasures` | Erasure history for the configured registry namespace |
 | `serve` | Flight SQL and the Iceberg REST façade |
 | `purge` | Destroy a table. No recovery path |
 
@@ -52,6 +53,18 @@ meterstore status
 `check` connects to nothing, so it runs in CI: a `settlement_lag` shorter than
 its `archival_step` fails there rather than in production.
 
+The report includes the effective [transport settings](@/docs/configuration.md#encrypted-connections)
+without printing connection URLs. For example, a private HTTPS catalogue
+and a PostgreSQL pool using the default mode produce these lines.
+
+```text
+  hot: verify-full
+  catalog: HTTPS (private CA bundle)
+```
+
+`check` reads a configured REST CA file locally. Only a live connection
+can establish whether the server presents the expected certificate.
+
 ## Keeping archival running
 
 ```bash
@@ -68,21 +81,31 @@ others report contention and stop, which is not a failure — see
 
 `maintain` stops after the cycle in flight rather than at the signal.
 
-Snapshot expiry is opt-in (`--expire-snapshots`): how far back a settlement can be
-reproduced is a compliance decision. So is `--anonymise-after-years 3`, which runs
-the § 60 Abs. 6 MsbG sweep on the same schedule, destroying every subject linkage
-whose **collection year** has passed the ceiling — deployment-wide, whether or not
-the subject is still metered:
+Snapshot expiry is opt-in (`--expire-snapshots`). Mapping expiry is a
+separate opt-in. First inspect the configured registry.
 
 ```bash
-meterstore maintain --anonymise-after-years 3 --anonymise-actor retention-job
+meterstore retention-preview --years 3
+meterstore --format json retention-preview --years 3
 ```
 
-Irreversible. The years are full calendar years after the year of collection, not
-`now - 3 years`: the statutory clock starts at the *Schluss des Kalenderjahres*.
-It needs the deployment's subject registry, which exists when a table declares
-`subject_column` or the database already holds `meterstore_subject_map`. See
-[Privacy and retention](@/docs/privacy.md).
+The report shows `namespace`, `cutoff`, total `mappings` and an `epochs`
+object keyed by collection year. Empty results show zero. It reads no
+individual identifiers and changes no mappings. Opening the catalog can
+still require database write privileges. Concurrent activity can change
+the count before the next cycle.
+
+To opt in, supply the approved policy reference and the number of full
+calendar years after collection. The actor defaults to `meterstore maintain`.
+
+```bash
+meterstore maintain --expire-mappings-after-years 3 \
+  --retention-reason billing-policy-3 --retention-actor retention-job
+```
+
+Expiry deletes live mappings. Readings keep their location identifiers.
+The command needs a configured subject registry. See
+[Privacy and retention](@/docs/privacy.md#the-duty-on-a-clock).
 
 ## After out-of-band maintenance
 
@@ -247,6 +270,7 @@ Decimals are rendered as strings, not JSON numbers.
 
 ```bash
 meterstore serve --addr 127.0.0.1:50051 \
+                 --max-concurrent 16 --timeout-secs 120 --memory-mib 512 \
                  --catalog-addr 127.0.0.1:8181     # optional
 ```
 
@@ -260,7 +284,10 @@ PyIceberg can read the settled history straight from object storage. A REST
 catalogue deployment points engines at its own endpoint instead. Analytics over
 settled history belong on the catalogue, not on Flight.
 
-One `ctrl-c` stops both.
+The example shows the default Flight limits. Each value must be positive.
+The memory budget is shared across executions. See [Flight resource limits](@/docs/interop.md#flight-resource-limits)
+for error codes and what counts against the budget. Ctrl-C cancels Flight work
+and stops both listeners.
 
 > **Unauthenticated, both of them.** The library hands back a tonic service and
 > an axum router to wrap in your own authentication and TLS; the CLI binds them
@@ -288,18 +315,18 @@ meterstore erasures --since 2026-07-01T00:00:00Z --until 2026-10-01T00:00:00Z \
                     --trigger retention
 ```
 
-Every erasure writes a row saying **when, why, by whom** and **which duty it
-discharged** — and not *whose*, since the natural identifier is what is being
+Each audit row identifies **time, reason, actor and trigger** — and not *whose*, since the natural identifier is what is being
 destroyed.
 
-The TRIGGER column is `request` for an Article 17 erasure and `retention` for the
-§ 60 Abs. 6 sweep — [different legal bases](@/docs/privacy.md#the-trail-as-evidence),
-asked about separately.
+The TRIGGER column distinguishes `request` from `retention`.
+[How to interpret the trail](@/docs/privacy.md#the-trail-as-evidence).
 
 `--since`/`--until` are half-open, so consecutive quarters tile. A backwards
 period, an unknown `--trigger`, a non-positive `--limit`, and a deployment with no
 subject registry are each refused or reported as such, never printed as an empty
-trail that reads as "nothing was erased". The trail is deployment-wide.
+trail that reads as "nothing was erased". The NAMESPACE column (`namespace` in JSON) identifies the configured
+`[privacy] registry_namespace`. The limit counts only records in that namespace,
+including requests with no subject reference.
 
 `— (suppression only)` in SUBJECT is a request naming an identifier with no
 mapping yet, honoured by refusing the identifier from then on. An indented
@@ -311,8 +338,7 @@ with who did it and why.
 An erasure is a library call — `SubjectRegistry::erase` and `erase_all` — which
 runs the deployment's `[privacy] erasure_cascade` statements in the transaction
 that destroys the mapping, so the application's own rows go with it or not at
-all. [Privacy and retention →](@/docs/privacy.md) The retention duty the CLI does
-run: `meterstore maintain --anonymise-after-years 3`.
+all. [Privacy and retention →](@/docs/privacy.md) Scheduled expiry runs through `maintain`.
 
 ## No `meterstore append`
 

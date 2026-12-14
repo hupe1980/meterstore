@@ -1,6 +1,6 @@
 +++
 title = "External engines"
-description = "Reading the history from Spark, Trino, DuckDB or PyIceberg with MeterStore out of the data path — and the version-resolution trap that silently double-counts if you skip one step."
+description = "Read archived Iceberg data with DuckDB, PyIceberg, Spark or Trino. Resolve corrections before summing measurements."
 weight = 10
 +++
 
@@ -179,9 +179,8 @@ The interop suite drives exactly that.
   and `meterstore.read_mode`. The catalogue RPCs (`GetCatalogs`, `GetDbSchemas`,
   `GetTables`, `GetTableTypes`) answer with exactly the schemas the specification
   fixes, which a conforming client requires.
-- **Rows are streamed, never collected**, so the server's peak memory is not
-  whatever a client asked for. The provenance goes out with the schema, before the
-  first batch.
+- **Rows are streamed.** The schema carries provenance before the first batch.
+  Sorts and joins can still retain input during execution.
 - **`GetSqlInfo`** carries the name, the version, the Arrow version and
   `FLIGHT_SQL_SERVER_READ_ONLY`, so a client need not offer an `INSERT`.
 - **The statement handle *is* the SQL**: no server-side cache to evict or leak.
@@ -191,3 +190,35 @@ The interop suite drives exactly that.
 
 `information_schema` is enabled, so a BI tool can list the catalogue — and see
 `readings` beside `readings_versions` — before it queries.
+
+## Flight resource limits
+
+Configure the server before cloning it. The defaults admit 16 concurrent
+requests, allow 120 seconds per request and share 512 MiB of tracked DataFusion
+execution memory. Metadata queries and prepared execution share the same slots.
+
+```rust
+let server = FlightSqlServer::new(catalog).with_limits(
+    8, std::time::Duration::from_secs(60), 256 * 1024 * 1024,
+)?;
+let service = server.clone().into_service();
+```
+
+| Client outcome | Operator action |
+|---|---|
+| `RESOURCE_EXHAUSTED` at admission | Back off. There is no waiting queue. |
+| `RESOURCE_EXHAUSTED` during execution | Reduce the sort or join input. Disk spill is disabled for these executions. |
+| `DEADLINE_EXCEEDED` | Discard partial results. Check the query plan and consumer speed. |
+| `CANCELLED` during shutdown | Discard partial results and reconnect to a healthy instance. |
+
+Planning and delivery share the execution RPC's deadline. A separate planning
+RPC has its own deadline. One encoded frame can queue while a consumer pauses.
+The producer monitors cancellation and the deadline independently of network
+polling. Deadlines are cooperative. CPU work must yield before cancellation
+can take effect.
+
+Use `available_slots()` and `reserved_bytes()` for aggregate measurements.
+Call `shutdown()` before draining the listener. Custom SQL surfaces must
+honour the supplied pool. Planning, network buffers, untracked allocations
+and process overhead require separate host capacity. Measure actual memory
+under the intended workload.

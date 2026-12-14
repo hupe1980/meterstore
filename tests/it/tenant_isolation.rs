@@ -1544,3 +1544,150 @@ async fn a_correction_batch_the_store_cannot_make_atomic_is_refused() {
         rows
     );
 }
+
+#[tokio::test]
+async fn tenant_settlement_rehearsal() {
+    use meterstore::planner::SnapshotSelector;
+    use meterstore::{Database, ErasureQuery, SubjectRegistry};
+    for dedicated in [false, true] {
+        let url = meterstore::testkit::postgres::fresh_database()
+            .await
+            .unwrap();
+        if dedicated {
+            let sql = sqlx::PgPool::connect(&url).await.unwrap();
+            sqlx::query("CREATE SCHEMA north")
+                .execute(&sql)
+                .await
+                .unwrap();
+            sqlx::query("CREATE SCHEMA south")
+                .execute(&sql)
+                .await
+                .unwrap();
+        }
+        let registry = async |tenant: &str, rotate: bool| {
+            let dsn = if dedicated {
+                format!("{url}&options=-csearch_path%3D{tenant}")
+            } else {
+                url.clone()
+            };
+            let db = Database::connect(&dsn).await.unwrap();
+            let registry = if rotate {
+                SubjectRegistry::with_erasure_keys(db, &[&[2; 32], &[1; 32]]).unwrap()
+            } else {
+                SubjectRegistry::with_erasure_secret(db, &[1; 32]).unwrap()
+            };
+            let registry = if dedicated {
+                registry
+            } else {
+                registry.with_namespace(tenant).unwrap()
+            };
+            registry.create_tables().await.unwrap();
+            registry
+        };
+        let north = registry("north", false).await;
+        let south = registry("south", false).await;
+        north.register_in_epoch("same", 2026).await.unwrap();
+        let other = south.register_in_epoch("same", 2026).await.unwrap();
+        let (store, _warehouse) = store_with_tenant_identity().await;
+        let original = || reading("north", 10, 20_260_720_000_001);
+        store
+            .append(&[original(), reading("south", 30, 20_260_720_000_001)])
+            .await
+            .unwrap();
+        store.append(&[original()]).await.unwrap();
+        store
+            .admin()
+            .archive(D21 + SignedDuration::from_hours(24), 4)
+            .await
+            .unwrap();
+        assert_eq!(store.watermark().await.unwrap().get(), D21);
+        let id = store.admin().snapshots().await.unwrap()[0].snapshot_id;
+        let mut correction = reading("north", 12, 20_260_728_000_002);
+        correction.recorded_at = ts("2026-07-28T06:00Z");
+        store.append(&[correction]).await.unwrap();
+        let request = ts("2026-07-29T00:00Z");
+        north
+            .erase_all("same", "request", "operator", request)
+            .await
+            .unwrap();
+        let pending = north
+            .erase_all(
+                "pending",
+                "request",
+                "operator",
+                request + SignedDuration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        south
+            .erase_all(
+                "pending",
+                "request",
+                "operator",
+                request + SignedDuration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        let rotated = registry("north", true).await;
+        assert_eq!(
+            rotated
+                .erasures(&ErasureQuery::new().limit(1))
+                .await
+                .unwrap(),
+            pending
+        );
+        assert!(
+            rotated
+                .lift_suppression(
+                    "pending",
+                    "approved",
+                    "operator",
+                    request + SignedDuration::from_secs(3)
+                )
+                .await
+                .unwrap()
+        );
+        assert!(rotated.is_suppressed("same").await.unwrap());
+        assert!(!rotated.is_suppressed("pending").await.unwrap());
+        assert!(south.is_suppressed("pending").await.unwrap());
+        assert_eq!(
+            south.resolve(&other).await.unwrap().as_deref(),
+            Some("same")
+        );
+        assert!(rotated.resolve(&other).await.unwrap().is_none());
+        let sum = "SELECT SUM(value)::BIGINT FROM readings";
+        let mut total = 0;
+        for (tenant, early, current, versions) in [("north", 10, 12, 2), ("south", 30, 30, 1)] {
+            let local = store.scoped("tenant", tenant).await.unwrap();
+            let pinned = local.as_of(SnapshotSelector::Id(id), None).await.unwrap();
+            let known = local.as_known_at(ts("2026-07-27T12:00Z")).await.unwrap();
+            assert_eq!(sum_kwh(&pinned, sum).await, early);
+            assert_eq!(sum_kwh(&known, sum).await, early);
+            let actual = sum_kwh(&local, sum).await;
+            assert_eq!(actual, current);
+            total += actual;
+            assert_eq!(
+                count(&local, "SELECT COUNT(*) FROM readings_versions").await,
+                versions
+            );
+            assert_eq!(count(&local, "SELECT COUNT(*) FROM readings").await, 1);
+            assert_eq!(
+            count(
+                &local,
+                r#"SELECT COUNT(*) FROM readings WHERE "from" = TIMESTAMP '2026-07-20 00:15:00'"#
+            )
+            .await,
+            0
+        );
+            println!(
+                "{}",
+                serde_json::json!({
+                    "dedicated_schema":dedicated, "tenant":tenant,
+                    "expected":current, "actual":actual, "snapshot":id.to_string(),
+                    "missing_slots":[1], "complete":false
+                })
+            );
+        }
+        assert_eq!(total, 42);
+    }
+}

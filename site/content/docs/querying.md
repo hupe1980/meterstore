@@ -1,6 +1,6 @@
 +++
 title = "Querying"
-description = "SQL across both tiers, results that carry the boundary they were computed against, the typed series API, and the calendar functions that make daily sums correct."
+description = "Query PostgreSQL and Iceberg in one SQL statement. Read resolved versions, inspect the watermark or stream rows from Rust."
 weight = 5
 +++
 

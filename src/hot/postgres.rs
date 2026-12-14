@@ -306,6 +306,25 @@ impl PostgresHot {
         .await
         .map_err(pg)?;
 
+        // Writer admission only. A reservation can precede the cold commit,
+        // so neither readers nor reclamation may use it as their boundary.
+        sqlx::query(
+            r#"CREATE TABLE IF NOT EXISTS meterstore_creation (
+            "table" TEXT PRIMARY KEY, closed_below TIMESTAMPTZ
+        )"#,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(pg)?;
+        sqlx::query(
+            r#"INSERT INTO meterstore_creation ("table") VALUES ($1)
+            ON CONFLICT DO NOTHING"#,
+        )
+        .bind(table)
+        .execute(&self.pool)
+        .await
+        .map_err(pg)?;
+
         // The reclamation floor live queries hold, one row per plan that spans
         // both tiers. `pin` is a sequence rather than a uuid because nothing
         // outside this database ever mints one.
@@ -1465,6 +1484,25 @@ impl PostgresHot {
             return Ok(false);
         }
 
+        // Hold the shared row lock through ATTACH. A reservation either sees
+        // this partition on its fresh catalogue read or excludes this creator.
+        let closed = sqlx::query_scalar::<_, Option<PgTimestamp>>(
+            r#"SELECT closed_below FROM meterstore_creation WHERE "table"=$1 FOR SHARE"#,
+        )
+        .bind(table)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| pg_ddl(table, "check partition admission", self.ddl_lock_timeout, e))?;
+        if let Some(PgTimestamp(bound)) = closed
+            && id.start() < bound
+        {
+            return Err(Error::boundary_moved(
+                table,
+                "write",
+                format!("partition creation is closed below {bound} for empty archival"),
+            ));
+        }
+
         let end = id.start() + step;
         let (lower, upper) = (pg_timestamp(id.start())?, pg_timestamp(end)?);
         let timeout = self.ddl_lock_timeout;
@@ -2451,8 +2489,8 @@ enum Attachment {
 /// every relation name this crate creates. Relations that merely share a prefix
 /// are skipped rather than failing the lookup, because the schema belongs to the
 /// deployment and may hold anything.
-async fn partitions_of(
-    pool: &PgPool,
+async fn partitions_of<'a>(
+    pool: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
     table: &str,
     attachment: Attachment,
 ) -> Result<Vec<PartitionId>> {
@@ -2646,7 +2684,11 @@ impl HotStore for PostgresHot {
         // left behind is a statement about rows a recreated table never held: its
         // scans would refuse below the old mark, and every unified query with
         // them, until its own boundary passed it.
-        for bookkeeping in ["meterstore_reclaimed", "meterstore_pins"] {
+        for bookkeeping in [
+            "meterstore_reclaimed",
+            "meterstore_pins",
+            "meterstore_creation",
+        ] {
             if self.relation_exists(bookkeeping).await? {
                 sqlx::query(checked(
                     format!(r#"DELETE FROM {bookkeeping} WHERE "table" = $1"#),
@@ -3036,6 +3078,41 @@ impl HotStore for PostgresHot {
 
     async fn orphaned_partitions(&self, table: &str) -> Result<Vec<PartitionId>> {
         partitions_of(&self.pool, table, Attachment::Detached).await
+    }
+
+    async fn reserve_empty(
+        &self,
+        table: &str,
+        window: crate::watermark::ArchivalWindow,
+    ) -> Result<()> {
+        let mut tx = self.begin_ddl().await?;
+        // A separate statement after the UPDATE must see any creator that
+        // committed while we waited, even on a stricter deployment default.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await
+            .map_err(pg)?;
+        sqlx::query_scalar::<_, PgTimestamp>(
+            r#"UPDATE meterstore_creation SET closed_below = GREATEST(closed_below,$2)
+                WHERE "table"=$1 RETURNING closed_below"#,
+        )
+        .bind(table)
+        .bind(PgTimestamp(window.to()))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| pg_ddl(table, "reserve empty range", self.ddl_lock_timeout, e))?;
+        if partitions_of(&mut *tx, table, Attachment::Any)
+            .await?
+            .iter()
+            .any(|p| window.from() <= p.start() && p.start() < window.to())
+        {
+            return Err(Error::boundary_moved(
+                table,
+                "archive",
+                "a partition appeared inside the proposed empty range",
+            ));
+        }
+        tx.commit().await.map_err(pg)
     }
 
     async fn partition_starts(&self, table: &str) -> Result<Option<Vec<Timestamp>>> {

@@ -1,27 +1,7 @@
-//! Every row a published release wrote still decodes.
-//!
-//! The byte-for-byte literals in `encode` pin what *this* build writes. They
-//! cannot protect what an *earlier* build wrote: when this crate adopts an
-//! upstream rename, the literals are edited to the new spelling, every test
-//! passes, and the rows already on disk — under a retention measured in decades
-//! — are what stops decoding. Nothing else here reads a row this build did not
-//! write.
-//!
-//! So each release leaves behind the stored spelling of every vocabulary column
-//! it writes, in `tests/stored-form/`, and every later build must decode all of
-//! them through the public read path. A row leaves a file only when a release
-//! breaks it on purpose; the file's `broken_by` names that release, and the
-//! changelog records it as a stored-data break.
-//!
-//! The corpus lags the build between releases, by design: what a release writes
-//! is recorded when it is tagged — `release.yml` refuses a tag without it — and
-//! the generator below enumerates every source variant exhaustively.
-//!
-//! Only the columns that carry a vocabulary are recorded — the two JSON
-//! payloads and the codes. The rest of the row (identifiers, instants, the
-//! decimal) is built fresh by the current encoder, because its spelling is this
-//! crate's own fixed-width encoding rather than somebody else's vocabulary, and
-//! because the schema may gain a column without old rows being wrong.
+//! Decode each release's stored vocabulary through the public read path.
+//! The corpus covers JSON payloads and codes. The current encoder supplies
+//! fixed-width columns. A deliberate break requires a `broken_by` entry.
+//! Generate the release fixture with `just stored-form` before tagging.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

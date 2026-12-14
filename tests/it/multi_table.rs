@@ -1068,7 +1068,7 @@ async fn a_sweep_with_no_registry_says_what_is_missing() {
     // the thing to configure, and nothing it does not depend on.
     let (_h, catalog) = two_tables().await;
     let err = catalog
-        .anonymise_before(START, "§ 60 Abs. 6 MsbG", "retention-job", START)
+        .expire_mappings_before(START, "§ 60 Abs. 6 MsbG", "retention-job", START)
         .await
         .expect_err("no registry at all");
     assert!(matches!(err, meterstore::Error::Config(_)), "{err:?}");

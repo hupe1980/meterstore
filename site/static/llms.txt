@@ -9,6 +9,9 @@
 - [Writing readings](https://hupe1980.github.io/meterstore/docs/writing/): Append deliveries, replay a batch and correct an interval.
 - [Querying](https://hupe1980.github.io/meterstore/docs/querying/): Read resolved measurements and inspect which tiers contributed.
 - [Reproducibility](https://hupe1980.github.io/meterstore/docs/reproducibility/): Reproduce a settlement using a snapshot, version ceiling or transaction-time cutoff.
+- [Tenant privacy](https://hupe1980.github.io/meterstore/docs/privacy/): Separate registry namespaces, preview mapping expiry and audit erasure history.
+- [CLI](https://hupe1980.github.io/meterstore/docs/cli/): Run SQL, schedule archival and interpret JSON reports.
+- [Operations](https://hupe1980.github.io/meterstore/docs/operations/): Monitor watermarks and rehearse recovery.
 - [All guides](https://hupe1980.github.io/meterstore/docs/): Configuration, operations, external engines and retention.
 
 ## API

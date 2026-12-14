@@ -2,6 +2,41 @@
 
 MeterStore is pre-1.0. Releases can change the Rust API and SQL schema.
 
+## [0.23.0] — 2026-12-14
+
+### Breaking changes
+
+- Registry tables require the namespaced schema. Recreate disposable databases
+  from the current DDL. Preserve live mappings, suppression tags and audit
+  evidence before any schema replacement. No migration is included.
+- Use one configured `SubjectRegistry` and its clones per catalog and maintenance
+  schedule. `ErasureRecord` includes the namespace even without a reference.
+- Use `expire_mappings_before` and `expire_mappings_after` for retention.
+  `SweepOutcome.mappings` counts subject-year pairs. Maintenance reports
+  `mapping_expiry` and `mappings_expired()`.
+- Replace `--anonymise-after-years` and `--anonymise-actor` with
+  `--expire-mappings-after-years`, `--retention-reason` and optional
+  `--retention-actor`. Blank audit actors and future sweep cutoffs fail.
+- REST catalogs require HTTPS, including endpoint overrides. Set `ca_file`
+  for a private trust bundle. Ambiguous PostgreSQL connection options fail.
+- Custom hot stores must implement `reserve_empty` to archive gaps.
+  `SqlSurface::stream_sql` receives the execution memory pool.
+
+### Features and fixes
+
+- Scope mappings, suppression, retention and audit queries with
+  `[privacy] registry_namespace` or `SubjectRegistry::with_namespace`.
+  Apply that scope before ordering and limiting history, including after
+  key rotation. Repeat requests return stored evidence.
+- Preview eligible mappings by year with `retention-preview --years N`
+  or `preview_mapping_expiry`. Inspect transport settings with `check`.
+- Reserve empty archival ranges before publication. Reject a reclaimed floor
+  beyond the committed watermark during archival, status and invariant checks.
+- Bound Flight SQL concurrency, request duration and tracked memory.
+  Cancel active queries at shutdown.
+- Run `just rehearse` for settlement, recovery, transport and serving checks.
+- 1121 tests pass (606 unit, 485 integration and 30 doc).
+
 ## [0.22.0] — 2026-12-10
 
 - Consumers sharing measurement types with MeterStore must use `metering` 0.36.

@@ -5,44 +5,33 @@ template = "index.html"
 sort_by = "weight"
 +++
 
-## Settlement ingestion
+## How does one SQL query read both tiers?
 
-At 15-minute resolution, 100,000 channels produce 9.6 million readings a day.
-MeterStore archives complete PostgreSQL partitions to Iceberg and records the new
-watermark in the same snapshot as the data.
+MeterStore splits the time range at the watermark. The `readings` view resolves
+corrections before aggregation. This query totals one market location by
+settlement day, OBIS channel and unit.
 
-A settlement writer can reject batches that cross the watermark and require
-replays to match quality, span, unit, or a declared price. An approved
-correction names the version of every slot it replaces and lands whole or not
-at all, so two authors cannot both replace the same version.
-[Configure a settlement writer](@/docs/writing.md#settlement-ingestion).
-
-## One statement, both tiers
-
-```rust
-let result = store.query(r#"
-    SELECT meter_local_day("from") AS day, SUM(value) AS kwh
-    FROM readings
-    WHERE malo_id = '41373559241'
-      AND "from" >= '2025-01-01' AND "from" < '2026-01-01'
-    GROUP BY 1 ORDER BY 1
-"#).await?;
-
-// Every result carries the boundary it was computed against.
-result.watermark();         // where cold ended and hot began
-result.tiers_scanned();     // [Cold, Hot]
-result.touched_hot_tier();  // whether PostgreSQL contributed
+```sql
+SELECT balancing_day, obis_code, unit, SUM(value) AS quantity
+FROM readings
+WHERE malo_id = '41373559241'
+  AND balancing_day BETWEEN DATE '2025-01-01' AND DATE '2025-12-31'
+GROUP BY 1, 2, 3
+ORDER BY 1, 2, 3
 ```
 
-The planner splits the range at the watermark. Use `meter_local_day` for local
-calendar days and `meter_balancing_day` for commodity-specific settlement days.
+[Query from Rust or SQL](@/docs/querying.md) ·
+[Resolve versions in DuckDB or PyIceberg](@/docs/interop.md)
 
-## Reproduce a settlement
+## How do I reproduce a settlement?
 
-Pin an Iceberg snapshot and version ceiling for an archived settlement. To read
-what was known at an instant across both tiers, use a transaction-time cutoff.
-[Reproducible reads](@/docs/reproducibility.md).
+Pin the Iceberg snapshot and version ceiling for archived data. For a result
+that spans both tiers, use a transaction-time cutoff to see what the store
+knew at that instant. [Reproduce a settlement](@/docs/reproducibility.md)
 
-DuckDB and PyIceberg can read the archived Parquet files through the Iceberg
-catalog. The logical readings view resolves corrections by version.
-[Query from an external engine](@/docs/interop.md).
+## How do I keep tenant erasure histories separate?
+
+Set `privacy.registry_namespace` per tenant in shared PostgreSQL tables.
+A dedicated schema can use the default namespace. Preview eligible mappings
+with `meterstore retention-preview --years 3`. Expiry leaves the location
+identifier in each reading. [Configure tenant privacy](@/docs/privacy.md#tenants-sharing-a-registry)

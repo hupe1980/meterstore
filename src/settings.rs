@@ -144,7 +144,7 @@ impl Settings {
         let database = self.hot.connect().await?;
         let cold = self.cold.build().await?;
         // One registry for the deployment, not one per table: the mapping lives
-        // in a single `meterstore_subject_map` keyed by natural identifier, and
+        // in a single `meterstore_subject_map` keyed by namespace, ID and epoch, and
         // that is what makes one erasure reach every table that registered the
         // same subject. Built where a table asks for it — and where the database
         // already holds a mapping, because a deployment that has stopped
@@ -197,6 +197,10 @@ impl Settings {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrivacySettings {
+    /// Stable, non-personal namespace for all subject operations. Defaults to `default`.
+    #[serde(default)]
+    pub registry_namespace: Option<String>,
+
     /// Key for the **suppression list**, at least 32 bytes. `${VAR}` is
     /// interpolated from the environment, which is where it belongs.
     ///
@@ -261,6 +265,7 @@ pub struct PrivacySettings {
 impl std::fmt::Debug for PrivacySettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PrivacySettings")
+            .field("registry_namespace", &self.registry_namespace)
             .field(
                 "erasure_secret",
                 &self.erasure_secret.as_ref().map(|_| "***"),
@@ -298,6 +303,10 @@ impl PrivacySettings {
                 crate::erasure::SubjectRegistry::with_erasure_keys(database, &ring)?
             }
         };
+        let registry = match &self.registry_namespace {
+            Some(name) => registry.with_namespace(name)?,
+            None => registry,
+        };
         self.erasure_cascade
             .iter()
             .try_fold(registry, |registry, statement| {
@@ -312,6 +321,9 @@ impl PrivacySettings {
     /// thing it exists to prevent, and discovering that at the first process
     /// start means discovering it in a deploy rather than in CI.
     pub fn validate(&self) -> Result<()> {
+        if let Some(name) = &self.registry_namespace {
+            crate::erasure::check_namespace(name)?;
+        }
         for statement in &self.erasure_cascade {
             crate::ErasureCascade::new(statement.as_str())?;
         }
@@ -471,6 +483,9 @@ const fn default_max_connections() -> u32 {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColdSettings {
+    /// Optional PEM trust bundle for HTTPS REST requests only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<std::path::PathBuf>,
     /// `rest`, `sql` or `s3tables`.
     #[serde(default)]
     pub catalog: CatalogKind,
@@ -603,6 +618,19 @@ impl ColdSettings {
         // promises to validate without connecting, so answering "valid" for a
         // file that cannot open a cold tier would be a lie.
         self.catalog.require_compiled_in()?;
+        if self.catalog != CatalogKind::Rest && self.ca_file.is_some() {
+            return Err(Error::config(
+                "[cold] ca_file is for REST only. For PostgreSQL use sslrootcert in the URL",
+            ));
+        }
+        #[cfg(feature = "rest-catalog")]
+        if self.catalog == CatalogKind::Rest {
+            crate::cold::catalog::validate_rest_endpoint(&self.uri)?;
+            if let Some(path) = &self.ca_file {
+                crate::cold::catalog::rest_roots(path)?;
+            }
+        }
+
         // The scheme decides the object-store backend, and a backend whose
         // feature was not compiled in is a configuration error rather than a
         // silent fallback to local disk. Asked here so it fails at validation
@@ -648,6 +676,7 @@ impl ColdSettings {
             #[cfg(feature = "rest-catalog")]
             CatalogKind::Rest => {
                 crate::cold::IcebergRestCatalog {
+                    ca_file: self.ca_file.as_deref(),
                     uri: &self.uri,
                     warehouse_uri: &self.warehouse,
                     namespace: &self.namespace,
@@ -693,11 +722,10 @@ pub struct Deployment {
     pub database: crate::Database,
     /// The cold tier, and the catalogue façade over it.
     pub cold: crate::cold::ColdTier,
-    /// The deployment's subject registry, present when a table declares a
-    /// `subject_column`.
+    /// The configured registry, present when a table declares a
+    /// `subject_column` or the database contains the subject map.
     ///
-    /// One for the whole deployment, because the mapping is: two tables that
-    /// register the same natural identifier share a
+    /// Tables registering the same identifier and epoch in this namespace share a
     /// [`SubjectRef`](crate::SubjectRef), and a single erasure unlinks both.
     pub registry: Option<crate::erasure::SubjectRegistry>,
     /// Every table the file declares, validated, in declaration order.
@@ -1804,6 +1832,9 @@ name = "readings"
         for kind in [CatalogKind::Rest, CatalogKind::Sql, CatalogKind::S3Tables] {
             let mut settings = Settings::from_toml(MINIMAL).unwrap();
             settings.cold.catalog = kind;
+            if kind == CatalogKind::Rest {
+                "https://catalog.internal".clone_into(&mut settings.cold.uri);
+            }
             if kind == CatalogKind::S3Tables {
                 "arn:aws:s3tables:eu-central-1:123456789012:bucket/edm"
                     .clone_into(&mut settings.cold.warehouse);

@@ -34,8 +34,7 @@ use meterstore::delivery::{MeasurementSeries, MeasurementSource};
 /// The deployment's subject registry, reached through the one table handle these
 /// tests hold.
 ///
-/// There is no per-table erasure API: the map is deployment-wide, so a scope
-/// narrower than the deployment would be a scope the data does not have.
+/// Tables sharing a registry namespace can share a mapping.
 fn subjects(store: &meterstore::MeterStore) -> &meterstore::SubjectRegistry {
     store
         .subject_registry()
@@ -125,10 +124,8 @@ async fn store_with_subjects() -> (MeterStore, tempfile::TempDir) {
 
 /// A catalog of two subject-bearing tables sharing one registry.
 ///
-/// The shape every EDM deployment has — an authoritative Lastgang beside a second
-/// stream — and the one the retention sweep has to be correct for, because the
-/// registry is *deployment-wide*: one map keyed by natural identifier, so a
-/// single erasure unlinks a subject in both tables at once.
+/// The same identifier and collection year share a mapping in this namespace.
+/// Expiry therefore unlinks the authoritative and secondary stream together.
 async fn catalog_with_subjects() -> (meterstore::MeterCatalog, tempfile::TempDir) {
     let url = meterstore::testkit::postgres::fresh_database()
         .await
@@ -315,9 +312,7 @@ async fn a_replay_after_erasure_cannot_rebuild_the_link() {
 }
 
 #[tokio::test]
-async fn the_readings_survive_erasure_and_stop_being_attributable() {
-    // Article 17 over append-only storage: the rows stay — retention law
-    // requires them — and what is destroyed is the ability to say whose they are.
+async fn unlinking_preserves_the_location_identifier_on_the_reading() {
     let (store, _w) = store_with_subjects().await;
 
     let subject = subjects(&store)
@@ -340,7 +335,7 @@ async fn the_readings_survive_erasure_and_stop_being_attributable() {
         .unwrap();
 
     let rows = store
-        .sql("SELECT COUNT(*) AS n FROM readings")
+        .sql("SELECT COUNT(*) AS n FROM readings WHERE malo_id = '11111111115'")
         .await
         .unwrap()
         .collect()
@@ -357,13 +352,13 @@ async fn the_readings_survive_erasure_and_stop_being_attributable() {
     let registry = store.subject_registry().expect("configured");
     assert!(
         registry.resolve(&subject).await.unwrap().is_none(),
-        "but it can no longer be attributed to anyone"
+        "the registry cannot resolve the reference"
     );
     assert!(registry.is_erased(&subject).await.unwrap());
 }
 
 #[tokio::test]
-async fn the_retention_sweep_anonymises_only_subjects_past_the_ceiling() {
+async fn mapping_expiry_unlinks_only_epochs_past_the_cutoff() {
     // § 60 Abs. 6 MsbG is a *deletion duty on a clock*, not a retention mandate:
     // personenbezogene Messwerte must be erased or anonymised as soon as they are
     // no longer needed, and after three years at the latest. Nobody files a
@@ -395,7 +390,7 @@ async fn the_retention_sweep_anonymises_only_subjects_past_the_ceiling() {
         .await
         .expect("sweep");
 
-    assert_eq!(erased.subjects, 1, "only the subject past the ceiling");
+    assert_eq!(erased.mappings, 1, "only the subject past the ceiling");
     assert_eq!(
         erased.epochs,
         vec![old.epoch().expect("a reference names its epoch")],
@@ -423,8 +418,7 @@ async fn the_retention_sweep_anonymises_only_subjects_past_the_ceiling() {
         "a subject still being metered must survive the sweep"
     );
 
-    // The readings themselves are untouched — anonymised, not deleted, which is
-    // the branch of the statute an append-only lake can actually take.
+    // The stored references remain on the readings even after unlinking.
     let rows = store
         .query(&format!(
             r#"SELECT subject_ref FROM {} WHERE subject_ref IS NOT NULL"#,
@@ -549,11 +543,11 @@ async fn a_sweep_expires_one_year_of_a_subject_and_leaves_the_rest() {
 
     let cutoff = ts("2023-01-01T00:00Z");
     let erased = catalog
-        .anonymise_before(cutoff, "§ 60 Abs. 6 MsbG", "retention-job", D21)
+        .expire_mappings_before(cutoff, "§ 60 Abs. 6 MsbG", "retention-job", D21)
         .await
         .expect("sweep");
 
-    assert_eq!(erased.subjects, 1, "one epoch came due: {erased:?}");
+    assert_eq!(erased.mappings, 1, "one epoch came due: {erased:?}");
     assert_eq!(
         erased.epochs,
         vec![then.epoch().expect("a reference names its epoch")],
@@ -570,14 +564,12 @@ async fn a_sweep_expires_one_year_of_a_subject_and_leaves_the_rest() {
 
     // Idempotent.
     let again = catalog
-        .anonymise_before(cutoff, "§ 60 Abs. 6 MsbG", "retention-job", D21)
+        .expire_mappings_before(cutoff, "§ 60 Abs. 6 MsbG", "retention-job", D21)
         .await
         .expect("second sweep");
     assert!(again.is_empty());
 
-    // The per-table sweep is the same operation: the registry is
-    // deployment-wide and the epoch is on the mapping row, so neither sweep
-    // looks at a table's contents and the two cannot disagree.
+    // A registry obtained through one store applies the same epoch cutoff.
     let per_table = subjects(authoritative)
         .expire_epochs_before(cutoff, "§ 60 Abs. 6 MsbG", "retention-job", D21)
         .await
@@ -609,7 +601,7 @@ async fn the_scheduled_sweep_is_the_catalog_sweep() {
     let quiet = catalog.maintenance().run_once(D21).await.expect("cycle");
     // `None` rather than an empty summary: no policy is configured, which is a
     // different fact from "a sweep ran and found nothing due".
-    assert!(quiet.anonymised.is_none());
+    assert!(quiet.mapping_expiry.is_none());
     assert!(quiet.retention_failure.is_none());
     assert!(
         store
@@ -621,11 +613,22 @@ async fn the_scheduled_sweep_is_the_catalog_sweep() {
             .is_some()
     );
 
+    let invalid = catalog
+        .maintenance()
+        .expire_mappings_after(
+            meterstore::Retention::Rolling(SignedDuration::from_hours(-1)),
+            "billing-policy",
+            "job",
+        )
+        .run_once(D21)
+        .await;
+    assert!(matches!(invalid, Err(meterstore::Error::Config(_))));
+
     // Turned on, the same cycle applies the ceiling. `D21` is in 2026 and the
     // reading is from 2022, so three full calendar years have passed.
     let sweeping = catalog
         .maintenance()
-        .anonymise_after(
+        .expire_mappings_after(
             meterstore::Retention::CalendarYears(3),
             "§ 60 Abs. 6 MsbG",
             "maintenance",
@@ -634,7 +637,7 @@ async fn the_scheduled_sweep_is_the_catalog_sweep() {
         .await
         .expect("cycle");
 
-    assert_eq!(sweeping.subjects_anonymised(), 1, "{sweeping:?}");
+    assert_eq!(sweeping.mappings_expired(), 1, "{sweeping:?}");
     assert!(sweeping.healthy());
     assert!(
         store
@@ -732,10 +735,10 @@ async fn a_sweep_needs_no_session_at_all_so_a_restricted_view_cannot_skew_it() {
         .await
         .expect("derived session");
     let erased = subjects(&derived)
-        .expire_epochs_before(cutoff, "§ 60 Abs. 6 MsbG", "retention-job", D21)
+        .expire_epochs_before(cutoff, "§ 60 Abs. 6 MsbG", "retention-job", cutoff)
         .await
         .expect("sweep");
-    assert_eq!(erased.subjects, 1, "{erased:?}");
+    assert_eq!(erased.mappings, 1, "{erased:?}");
     assert_eq!(
         erased.epochs,
         vec![live.epoch().expect("a reference names its epoch")],
@@ -927,7 +930,7 @@ async fn an_article_17_request_can_be_answered_from_the_identifier_alone() {
             .is_empty()
     );
 
-    // The readings themselves survive in both tables — anonymised, not deleted.
+    // Both tables retain the readings and their location identifiers.
     for (store, table) in [(authoritative, TABLE), (second, SECOND_TABLE)] {
         let rows = store
             .query(&format!(
@@ -1029,7 +1032,7 @@ async fn the_sweep_runs_for_a_deployment_that_no_longer_declares_a_subject_colum
         .expect("catalog");
 
     let swept = catalog
-        .anonymise_before(
+        .expire_mappings_before(
             ts("2023-01-01T00:00Z"),
             "§ 60 Abs. 6 MsbG",
             "retention-job",
@@ -1038,7 +1041,7 @@ async fn the_sweep_runs_for_a_deployment_that_no_longer_declares_a_subject_colum
         .await
         .expect("the sweep runs without a subject column");
     assert!(
-        swept.subjects >= 1,
+        swept.mappings >= 1,
         "the due mapping row was swept: {swept:?}"
     );
 }

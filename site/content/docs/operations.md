@@ -1,6 +1,6 @@
 +++
 title = "Operations"
-description = "Scheduling archival, the system tables an operator opens during an incident, metrics worth alerting on, schema evolution, and the failure matrix."
+description = "Schedule archival, monitor watermark lag, diagnose failures and rehearse recovery of PostgreSQL and Iceberg data."
 weight = 8
 +++
 
@@ -16,7 +16,7 @@ let handle = store.admin().maintenance()
 Nothing runs until you call this. One cycle archives every due window (bounded,
 so a store down for a month catches up over several cycles), optionally expires
 snapshots, checks the invariant, and — where configured — runs the
-[§ 60 Abs. 6 sweep](#the-retention-sweep), in that order. The handle **owns** the
+[mapping expiry sweep](#the-retention-sweep), in that order. The handle **owns** the
 loop: dropping it stops the loop after the cycle in flight, as `shutdown()` does.
 
 Every replica can run the same schedule. One wins the archive lease; the others
@@ -54,20 +54,19 @@ for table in outcome.unhealthy() {
 
 ### The retention sweep {#the-retention-sweep}
 
-§ 60 Abs. 6 MsbG obliges the Messstellenbetreiber to erase or anonymise
-personenbezogene Messwerte *"spätestens jedoch nach drei Jahren ab dem Schluss des
-Kalenderjahres"* — a duty on a clock rather than an answer to a request.
+Preview the eligible mappings with `meterstore retention-preview --years 3`.
+Enable expiry only with an approved policy and an actor for the audit trail.
 
 ```rust
 let handle = catalog.maintenance()
-    .anonymise_after(Retention::CalendarYears(3), "§ 60 Abs. 6 MsbG", "retention-job")
+    .expire_mappings_after(Retention::CalendarYears(3), "billing-policy-3", "retention-job")
     .spawn();
 ```
 
-Off by default and irreversible. It reads no table — one indexed `DELETE`
-against the registry — and a failed sweep appears in `outcome.failures()` as
-`<retention>`. Why `CalendarYears(3)` is not `now - 3 years`:
-[Privacy and retention](@/docs/privacy.md#the-duty-on-a-clock).
+Expiry removes live registry mappings in batches. A database failure appears
+in `outcome.failures()` as `<retention>`. Inspect `outcome.mapping_expiry` for
+a successful sweep and `outcome.mappings_expired()` for the count.
+[Calendar boundaries and retained identifiers](@/docs/privacy.md#the-duty-on-a-clock).
 
 **A failing table does not end the cycle.** It becomes a row with a `failure` and
 the rest are still maintained, so one quarantined schema or unreachable catalogue
@@ -133,7 +132,7 @@ that will not plan are not.
 | `ConcurrentWrite` | yes | Concurrent transactions prevented a serializable write. Retry the delivery after backoff. |
 | `MixedTierBatch` | no | Single-tier routing refused the batch. Split at the watermark in the error and submit each delivery separately. |
 | `Storage` | yes | The backend failed — a connection, a timeout, a full disk |
-| `BoundaryMoved` | yes | A write or a scan met the tiering boundary mid-move. A fresh plan, or the same delivery again, sees where it now is |
+| `BoundaryMoved` | yes | A write, read or empty archival reservation met the tiering boundary mid-move. A fresh plan, or the same delivery again, sees where it now is |
 | `AlreadyArchived` | no | Another archiver committed this window first. The archiver reports it as a contended run, not a failure |
 | `DataFusion` | *depends* | The engine's own errors: a statement that will not plan is not retried, a warehouse that could not be reached is |
 | `IntegrityViolation` | no | The store refused a delivery. The delivery has to change |
@@ -197,7 +196,7 @@ the settings that *interact* side by side — a `settlement_lag` shorter than an
 Instruments use the **OpenTelemetry API, not an SDK**: until your application
 installs a meter provider, recording is a no-op. Every instrument carries a
 `table` attribute and scan metrics add `tier`, except the two registry counters,
-`subjects_erased` and `registrations_suppressed`, which are deployment-wide.
+`subjects_erased` and `registrations_suppressed`, which aggregate all registries using the instrument. Use the registry audit for tenant-specific evidence.
 
 | Instrument | Why it exists |
 |---|---|
@@ -208,7 +207,7 @@ installs a meter provider, recording is a no-op. Every instrument carries a
 | `meterstore.archival.deferred` | Cycles that stopped because a lock was not available. **Not a failure** — nothing changed and the next cycle retries. Explains lag; do not alert on it. |
 | `meterstore.archival.windows` / `meterstore.partitions.reclaimed` | Not fault signals. Windows committed to the cold tier, and archived partitions actually dropped (past `reader_grace`, pinned by no reader). The second trailing the first by about `reader_grace` is normal; a widening gap is a pin or a lock holding the space. |
 | `meterstore.partitions.reclaim_held` | Reclamations a live query's pin deferred. **Not a failure**; explains a widening gap above. |
-| `meterstore.tiering.boundary_moved` | Plans, scans and writes that met the boundary mid-move, by `where` (`plan`, `scan`, `write`). Only `write` is retried by the crate; a `plan` or `scan` refusal needs the caller's retry (Flight `UNAVAILABLE`, CLI exit 75). Archival makes a trickle; a rate that does not fall is a query outliving `max_pin_age` or a writer holding a stale boundary. |
+| `meterstore.tiering.boundary_moved` | Plans, scans, writes and empty archival reservations that met the boundary mid-move, by `where` (`plan`, `scan`, `write`, `archive`). Retry an `archive` conflict on the next cycle. Only `write` is retried by the crate; a `plan` or `scan` refusal needs the caller's retry (Flight `UNAVAILABLE`, CLI exit 75). Archival makes a trickle; a rate that does not fall is a query outliving `max_pin_age` or a writer holding a stale boundary. |
 | `meterstore.write.rows` / `.rows_deduplicated` / `.late_corrections` | Ingest volume, the redelivery rate (expected to be non-zero), and corrections arriving after their interval was archived. |
 | `meterstore.query.rows_scanned` | Rows read, by `tier` — recorded by the hot scan only, so it carries `tier=hot` and no cold figure. |
 | `meterstore.query.plan_duration` / `.scan_duration` | Planning (a slow catalogue) and scanning (a slow query), kept apart. |
@@ -367,7 +366,7 @@ Both are safe to run unconditionally and repeatedly.
 ## Removing data
 
 `store.admin().purge_table(name)` destroys the PostgreSQL table with every partition
-(detached ones included), the table's rows in the shared `meterstore_reclaimed`
+(detached ones included), the table's rows in the shared `meterstore_creation`, `meterstore_reclaimed`
 and `meterstore_pins` bookkeeping, the Iceberg catalogue entry, and the data
 files in object storage — the bookkeeping too, so a recreated table of the same
 name does not inherit a reclaimed mark. It is the **only** operation that deletes
@@ -380,3 +379,69 @@ for the personal link to go, not the rows.
 Dropping a hot partition destroys nothing: it runs only after those rows are
 durable in Iceberg, and a partition the watermark does not cover raises an
 invariant violation rather than being dropped.
+
+## Settlement rehearsal
+
+Run `just rehearse` from the checkout with Docker available. The command uses
+synthetic data, PostgreSQL and a local warehouse. A failed assertion produces
+a nonzero exit. The test runner handles fixture teardown.
+
+The command also exercises the hot pool, SQL catalogue and HTTPS REST
+catalogue with a disposable trust root. It checks PostgreSQL sessions on
+the server and rejects expired, untrusted and wrong-name certificates.
+Run a separate live check against your deployment to verify its trust chain.
+
+| Tenant | Earlier cut | Current | Raw versions | Missing slot |
+|---|---:|---:|---:|---|
+| north | 10 | 12 | 2 | 00:15 UTC |
+| south | 30 | 30 | 1 | 00:15 UTC |
+
+The first slot begins at 00:00 UTC on 20 July 2026. A retry contributes no
+additional version. The north correction arrives after archival. The test
+compares a pinned snapshot and a knowledge cut, checks scoped results after
+unlinking and prints JSON with a snapshot ID per tenant. A north result of
+42 signals an unscoped read. A total of 42 across both tenants still leaves
+half the period missing.
+
+For an edmd deployment, select the tenant's owned PostgreSQL schema on every
+connection and keep the registry namespace at `default`. For shared registry
+tables select a stable `privacy.registry_namespace` from trusted configuration.
+The exercise tests both registry layouts and scoped measurement reads.
+Repeat the checks with the actual service's credentials before deployment.
+
+## Recovering an empty publication
+
+A writer receiving `BoundaryMoved` must refresh its view. Retry with
+`MeterStore::append` for data that now belongs in Iceberg. If publication
+failed, keep the reservation, resolve the catalogue failure and run archival
+again. Read the committed snapshot after an uncertain response. Never clear
+`meterstore_creation` to make a backfill succeed.
+
+## Before reopening a restore
+
+Keep clients and maintenance stopped. Use an isolated copy with independent
+storage prefixes. Record the backup identity, elapsed restore time and last
+confirmed delivery against the deployment's recovery objectives.
+
+1. Freeze the PostgreSQL replay point and the committed metadata pointer for
+   each table. Compare UUID, schema, watermark, retained snapshots and every
+   referenced object with the recovery manifest.
+2. Run `meterstore status`. A reclamation floor beyond the watermark stops
+   status and archival. A clean local check cannot detect a delivery absent
+   from both tiers.
+3. Compare raw versions, timestamps, values, resolved totals and missing slots
+   against independent receipts. Exercise every required pinned settlement.
+4. For each namespace, compare completed erasures and lifts with independent
+   privacy evidence. Verify removed links remain absent, suppressions still
+   apply and the required keys are available. Keep identifiers out of reports.
+
+| Verdict | Action |
+|---|---|
+| Consistent | Obtain owner sign-off for these exact inputs. Repeat after any change. |
+| Inconsistent | Keep isolated. Choose another restore pair or recover missing objects from trusted copies. |
+| Insufficient evidence | Keep isolated. Obtain independent receipts, permissions or privacy evidence and repeat. |
+
+Record each finding. A known mismatch takes precedence over unavailable
+evidence. Never restamp a boundary or replay an erased mapping as a repair.
+The rehearsal injects faults in disposable copies. It cannot certify the
+deployment's backup chain or recovery time.

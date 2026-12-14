@@ -3,6 +3,10 @@
 //! The ordering below is the whole correctness argument, so it is worth stating
 //! plainly:
 //!
+//! For an absent window, reserve the entire empty range against creation
+//! before publication. Retry a failed commit with the reservation in place.
+//! For a populated window the partition itself provides exclusion.
+//!
 //! 1. **Detach, then scan.** Detaching first makes the partition invisible to
 //!    writers while the archiver still reads it, so no row can be inserted into
 //!    a partition that is mid-archival.
@@ -46,6 +50,29 @@ use crate::tiering::store::{
     BatchStream, ColdStore, HotStore, PartitionId, Reclamation, WriteHints,
 };
 use crate::watermark::{ArchivalWindow, TieringWatermark, next_window};
+
+/// A restored hot tier must never have discarded a window the selected
+/// cold catalogue cannot cover. Check before archival can hide the gap.
+pub(crate) async fn checked_watermark(
+    hot: &dyn HotStore,
+    cold: &dyn ColdStore,
+    table: &str,
+) -> Result<TieringWatermark> {
+    // Read the floor first. Concurrent reclamation can only cover a
+    // published window. The opposite order can pair a fresh drop with
+    // a stale snapshot and page an operator on a healthy deployment.
+    let floor = hot.reclaimed_below(table).await?;
+    let watermark = cold.watermark(table).await?;
+    if let Some(bound) = floor
+        && bound > watermark.get()
+    {
+        return Err(Error::InvariantViolated {
+            table: table.to_string(),
+            detail: format!("hot reclamation through {bound} exceeds cold watermark {watermark}"),
+        });
+    }
+    Ok(watermark)
+}
 
 /// Tally rows as they pass, without holding on to them.
 ///
@@ -327,7 +354,8 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
 
         // 1. Reclaim the partitions earlier runs archived, once no query
         //    planned against the older boundary can still be reading them.
-        let partitions_reclaimed = self.reclaim_orphans(table, now).await?;
+        let watermark = checked_watermark(&self.hot, &self.cold, table).await?;
+        let partitions_reclaimed = self.reclaim_orphans(table, now, watermark).await?;
 
         // 2. Keep the write frontier supplied with partitions. Done before
         //    archiving so a failure here surfaces even on an idle cycle —
@@ -344,7 +372,6 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
             .len();
 
         // 3. Pick a closed window, if one is due.
-        let watermark = self.cold.watermark(table).await?;
         let Some(window) = next_window(
             watermark,
             now,
@@ -436,6 +463,7 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
             return Ok(window);
         }
         let Some(starts) = self.hot.partition_starts(table).await? else {
+            self.hot.reserve_empty(table, window).await?;
             return Ok(window);
         };
 
@@ -457,6 +485,7 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
         let widened =
             ArchivalWindow::new(from, from + jiff::SignedDuration::from_secs(steps * step))?;
 
+        self.hot.reserve_empty(table, widened).await?;
         if widened != window {
             info!(
                 table,
@@ -678,13 +707,17 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
     /// deployment gets no grace rather than an unbounded partition leak.
     ///
     /// [`reader_grace`]: crate::config::TableConfig::reader_grace
-    async fn reclaim_orphans(&self, table: &str, now: Timestamp) -> Result<usize> {
+    async fn reclaim_orphans(
+        &self,
+        table: &str,
+        now: Timestamp,
+        watermark: TieringWatermark,
+    ) -> Result<usize> {
         let orphans = self.hot.orphaned_partitions(table).await?;
         if orphans.is_empty() {
             return Ok(0);
         }
 
-        let watermark = self.cold.watermark(table).await?;
         let snapshots = self.cold.snapshots(table).await?;
         let step = self.config.archival_step();
         let grace = self.config.reader_grace();
@@ -824,7 +857,7 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
     /// watermark.
     pub async fn verify_invariant(&self) -> Result<()> {
         let table = self.config.name();
-        let watermark = self.cold.watermark(table).await?;
+        let watermark = checked_watermark(&self.hot, &self.cold, table).await?;
         let violations = self.hot.invariant_violations(table, watermark).await?;
         if violations > 0 {
             return Err(Error::InvariantViolated {
@@ -1045,6 +1078,10 @@ mod tests {
             let inner = self.inner.lock().unwrap();
             Ok(inner.live.contains_key(&partition.start())
                 || inner.detached.contains_key(&partition.start()))
+        }
+
+        async fn reserve_empty(&self, _table: &str, _window: ArchivalWindow) -> Result<()> {
+            Ok(())
         }
 
         async fn partition_starts(&self, _table: &str) -> Result<Option<Vec<Timestamp>>> {

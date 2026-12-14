@@ -13,8 +13,7 @@ use meterstore::cli::{Cli, Command, Format};
 /// The deployment's subject registry, reached through the one table handle these
 /// tests hold.
 ///
-/// There is no per-table erasure API: the map is deployment-wide, so a scope
-/// narrower than the deployment would be a scope the data does not have.
+/// Tables sharing a registry namespace can share a mapping.
 fn subjects(store: &meterstore::MeterStore) -> &meterstore::SubjectRegistry {
     store
         .subject_registry()
@@ -463,6 +462,9 @@ namespace = "metering"
 file_target_bytes = 8388608
 metadata_pool_max_connections = 2
 
+[privacy]
+registry_namespace = "tenant-a"
+
 [[tables]]
 name = "readings_versions"
 subject_column = "subject_ref"
@@ -514,9 +516,10 @@ async fn the_erasure_trail_is_readable_from_the_shell() {
         .expect("connect");
     let catalog = deployment.catalog().await.expect("catalog");
     let store = catalog.table("readings_versions").expect("table");
+    assert_eq!(subjects(store).namespace(), "tenant-a");
     let subject = subjects(store)
         .register(
-            "tenant-a:12345678905",
+            "12345678905",
             crate::ts("2026-07-20T00:00Z"),
             metering::series::interval::Sparte::Strom,
         )
@@ -666,4 +669,70 @@ async fn a_reading_verb_creates_nothing() {
         .run()
         .await
         .expect("now it reads");
+}
+
+#[tokio::test]
+async fn mapping_expiry_preview_is_an_aggregate_and_the_schedule_requires_a_reason() {
+    let url = meterstore::testkit::postgres::fresh_database()
+        .await
+        .unwrap();
+    let warehouse = tempfile::tempdir().unwrap();
+    let file = config_with_subjects(&url, warehouse.path());
+    cli(file.path(), Command::Create).run().await.unwrap();
+    let deployment = meterstore::Settings::from_path(file.path())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let registry = deployment.registry.unwrap();
+    let subject = registry
+        .register_in_epoch("private-customer", 2018)
+        .await
+        .unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_meterstore"))
+            .arg("--config")
+            .arg(file.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&["--format", "json", "retention-preview", "--years", "3"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("private-customer") && !text.contains(subject.as_str()));
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["namespace"], "tenant-a");
+    assert_eq!(value["mappings"], 1);
+    assert_eq!(value["epochs"]["2018"], 1);
+    assert!(value["cutoff"].is_string());
+    assert!(registry.resolve(&subject).await.unwrap().is_some());
+    let refused = run(&["maintain", "--expire-mappings-after-years", "3", "--help"]);
+    assert!(refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("--retention-reason"));
+    use clap::Parser;
+    assert!(
+        Cli::try_parse_from([
+            "meterstore",
+            "maintain",
+            "--expire-mappings-after-years",
+            "3"
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "meterstore",
+            "maintain",
+            "--expire-mappings-after-years",
+            "3",
+            "--retention-reason",
+            "policy-1"
+        ])
+        .is_ok()
+    );
 }

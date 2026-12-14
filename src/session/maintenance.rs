@@ -11,10 +11,9 @@
 //!   what makes a past settlement reproducible, so a run that expires too
 //!   eagerly destroys the audit position the cold tier exists to hold. It is
 //!   therefore opt-in and runs rarely.
-//! - **The retention sweep** ([`Maintenance::anonymise_after`]) is the other
+//! - **The retention sweep** ([`Maintenance::expire_mappings_after`]) is the other
 //!   compliance decision, and the only job here that is irreversible. Also
-//!   opt-in, and it runs across every table at once because the subject registry
-//!   is deployment-wide.
+//!   opt-in, it runs once per registry namespace.
 //! - **The invariant check** is the alert. It is cheap and it is the only one
 //!   whose failure means query results may already be wrong.
 //!
@@ -36,7 +35,7 @@ use jiff::SignedDuration;
 use jiff::Timestamp;
 use tracing::{info, warn};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::tiering::ArchivalOutcome;
 
 /// What one maintenance cycle did to **one** table.
@@ -111,9 +110,8 @@ pub struct MaintenanceOutcome {
     /// What the retention sweep destroyed, when a retention policy is
     /// configured and the sweep ran.
     ///
-    /// **Not per table.** The subject registry is deployment-wide, so one expiry
-    /// unlinks every table that registered the identifier — see
-    /// [`Maintenance::anonymise_after`].
+    /// One expiry unlinks the epoch in every table that shares the mapping — see
+    /// [`Maintenance::expire_mappings_after`].
     ///
     /// A **summary**, not a row per subject. This is a background loop's
     /// per-cycle outcome and it is `Clone`; a sweep clearing a metering
@@ -123,7 +121,7 @@ pub struct MaintenanceOutcome {
     /// sweep returns, and [`SubjectRegistry::erasures`] reads it.
     ///
     /// [`SubjectRegistry::erasures`]: crate::erasure::SubjectRegistry::erasures
-    pub anonymised: Option<crate::erasure::SweepOutcome>,
+    pub mapping_expiry: Option<crate::erasure::SweepOutcome>,
     /// Why the retention sweep did not run, if it was configured and failed.
     ///
     /// Rendered rather than typed, for the reason
@@ -203,9 +201,9 @@ impl MaintenanceOutcome {
     /// Linkages the retention sweep destroyed this cycle.
     ///
     /// Zero both when no policy is configured and when nothing was due — the two
-    /// are told apart by [`anonymised`](Self::anonymised) being `None` or `Some`.
-    pub fn subjects_anonymised(&self) -> u64 {
-        self.anonymised.as_ref().map_or(0, |s| s.subjects)
+    /// are told apart by [`mapping_expiry`](Self::mapping_expiry) being `None` or `Some`.
+    pub fn mappings_expired(&self) -> u64 {
+        self.mapping_expiry.as_ref().map_or(0, |s| s.mappings)
     }
 }
 
@@ -323,35 +321,20 @@ impl Maintenance {
         self
     }
 
-    /// Also anonymise subjects whose readings have passed a retention ceiling.
+    /// Expire registry mappings for completed collection years. Readings keep their location identifiers.
     ///
-    /// **Off by default.** § 60 Abs. 6 MsbG obliges the Messstellenbetreiber to
-    /// erase or anonymise personenbezogene Messwerte as soon as storing them is
-    /// no longer necessary, *"spätestens jedoch nach drei Jahren ab dem Schluss
-    /// des Kalenderjahres"* — a duty on a clock rather than an answer to a
-    /// request, which is why it belongs on a schedule. It is opt-in for the
-    /// reason snapshot expiry is: destroying a linkage is irreversible, so a
-    /// store that did it uninvited would take a compliance decision on the
-    /// operator's behalf.
-    ///
-    /// # A catalog operation even with one table
-    ///
-    /// The sweep runs across **every** store this loop holds, and a subject is
-    /// due only once all of them have passed the ceiling. The registry is
-    /// deployment-wide — one map keyed by natural identifier — so a single
-    /// erasure unlinks a subject everywhere, and sweeping per table would orphan
-    /// readings the other tables still hold.
-    ///
-    /// `reason` and `actor` go into the audit trail, which is what makes an
-    /// erasure provable to a regulator; neither may be empty.
+    /// Opt in with an operator-approved policy, nonblank reason and actor.
+    /// The cutoff applies to complete collection years in one registry.
+    /// Use clones of the same configured registry across all stores.
+    /// A mixed schedule fails before any table work.
     ///
     /// ```no_run
     /// # use meterstore::{Maintenance, Retention};
     /// # fn example(m: Maintenance) -> Maintenance {
-    /// m.anonymise_after(Retention::CalendarYears(3), "§ 60 Abs. 6 MsbG", "retention-job")
+    /// m.expire_mappings_after(Retention::CalendarYears(3), "§ 60 Abs. 6 MsbG", "retention-job")
     /// # }
     /// ```
-    pub fn anonymise_after(
+    pub fn expire_mappings_after(
         mut self,
         policy: crate::erasure::Retention,
         reason: impl Into<String>,
@@ -390,6 +373,13 @@ impl Maintenance {
     /// [`healthy`](MaintenanceOutcome::healthy) is false while any table failed,
     /// so a caller checking only that still notices.
     pub async fn run_once(&self, now: Timestamp) -> Result<MaintenanceOutcome> {
+        if let Some(sweep) = &self.retention {
+            crate::erasure::check_audit_context(&sweep.reason, &sweep.actor)?;
+            if matches!(sweep.policy, crate::Retention::Rolling(window) if window.is_negative()) {
+                return Err(Error::config("rolling retention cannot be negative"));
+            }
+            super::catalog::check_shared_registry(self.registry.as_ref(), self.stores.iter())?;
+        }
         let mut tables = Vec::with_capacity(self.stores.len());
         for store in &self.stores {
             // **A failing table does not end the cycle.** The tables share
@@ -420,13 +410,13 @@ impl Maintenance {
         // longer load-bearing — the sweep reads no relation, only the registry's
         // own `epoch` column — but it stays last because that is where a duty
         // that comes due on a clock belongs in a cycle whose other steps are
-        // about moving data. Once per deployment, because the registry is
-        // deployment-wide and carried here independently of any table.
-        let (anonymised, retention_failure) = match &self.retention {
+        // about moving data. Once per registry namespace, even if no table
+        // still declares the subject column.
+        let (mapping_expiry, retention_failure) = match &self.retention {
             None => (None, None),
             Some(sweep) => {
                 let cutoff = sweep.policy.cutoff(now);
-                match super::catalog::anonymise_across(
+                match super::catalog::expire_mappings_across(
                     self.registry.as_ref(),
                     cutoff,
                     &sweep.reason,
@@ -450,7 +440,7 @@ impl Maintenance {
 
         let outcome = MaintenanceOutcome {
             tables,
-            anonymised,
+            mapping_expiry,
             retention_failure,
         };
         info!(
@@ -458,7 +448,7 @@ impl Maintenance {
             windows = outcome.windows_archived(),
             rows = outcome.rows_archived(),
             snapshots_expired = outcome.snapshots_expired(),
-            anonymised = outcome.subjects_anonymised(),
+            mapping_expiry = outcome.mappings_expired(),
             failed = outcome.failures().count(),
             healthy = outcome.healthy(),
             "maintenance cycle"
@@ -760,7 +750,7 @@ mod tests {
         let plain = Maintenance::over(Vec::new());
         assert_eq!(plain.retention(), None);
 
-        let sweeping = Maintenance::over(Vec::new()).anonymise_after(
+        let sweeping = Maintenance::over(Vec::new()).expire_mappings_after(
             crate::erasure::Retention::CalendarYears(3),
             "§ 60 Abs. 6 MsbG",
             "retention-job",

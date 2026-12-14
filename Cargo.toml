@@ -1,248 +1,133 @@
 [package]
 name = "meterstore"
-version = "0.22.0"
+version = "0.23.0"
 edition = "2024"
 authors = ["hupe1980"]
-description = "Tiered storage for German metering time series with PostgreSQL, Apache Iceberg, and one SQL interface."
+description = "Query German metering time series across PostgreSQL and Apache Iceberg with one SQL statement in Rust."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/meterstore"
 homepage = "https://hupe1980.github.io/meterstore"
 documentation = "https://docs.rs/meterstore"
-keywords = ["metering", "iceberg", "timeseries", "postgres"]
+keywords = ["metering", "iceberg", "timeseries", "postgres", "datafusion"]
 categories = ["database", "data-structures"]
 readme = "README.md"
-# Set by the highest dependency floor (`iceberg` 0.11 wants 1.95), not by this
-# crate's own syntax or by `metering` 0.36, both of which need only 1.88.
+# Iceberg 0.11 sets the minimum toolchain.
 rust-version = "1.95"
 
-# The crate documentation describes Flight SQL, the façade and the testkit, none
-# of which are default features.
 [package.metadata.docs.rs]
 all-features = true
 
-# Full debug info makes each test binary ~420 MB of dependency DWARF, and enough
-# of those exhaust a CI runner's disk — reported by `rust-lld` as a bus error.
-# `line-tables-only` keeps `file:line` in a backtrace. Set `debug = true` locally
-# to step through a dependency.
 [profile.dev]
+# Keep source locations without full dependency debug info on CI.
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
-# Compiled once, executed constantly by the integration suites. Optimising them
-# alone leaves this crate unoptimised and debuggable.
 opt-level = 1
 
 [lints.rust]
-# Test binaries here exceed the 16 MB of unwind tables the macOS linker encodes
-# compactly. Nothing to act on, but `-D warnings` would fail the build locally.
+# Large macOS test binaries exceed the compact unwind table limit.
 linker_messages = "allow"
 
 [dependencies]
-# --- Query Engine ---
-# Single-sourced: every DataFusion-dependent crate must track this same major.
-# A duplicate `datafusion` in `cargo tree -d` is a build failure, not a warning:
-# two majors give mutually incompatible `TableProvider` and `RecordBatch` types.
-# 54 because `iceberg-datafusion` 0.11 requires `^54`; 55 is out of reach while
-# it is in the graph.
+url = "2.5"
+# iceberg-datafusion 0.11 requires DataFusion 54. Keep one Arrow graph.
 datafusion = "54.1"
 async-trait = "0.1"
-# The `arrow` DataFusion already pulls, declared only for the `json` feature that
-# `QueryResult::to_json` needs. The duplicate gate catches any divergence.
+# Enable JSON on the Arrow version DataFusion uses.
 arrow = { version = "58.4", default-features = false, features = ["json"] }
 
-# --- Cold Tier: Apache Iceberg ---
 iceberg = "0.11"
 iceberg-datafusion = "0.11"
-# `IcebergSqlCatalog`. Optional despite being in `default`, because it reaches
-# `sqlx`'s SQLite driver and `libsqlite3-sys` declares `links = "sqlite3"` —
-# enforced over the whole resolve graph, feature on or not. A workspace that also
-# links an embedded SQLite cannot resolve until this is off.
+# Optional because the SQL catalog links SQLite through sqlx.
 iceberg-catalog-sql = { version = "0.11", optional = true }
-# The SQL catalogue's own `sqlx` 0.8: `iceberg-catalog-sql` names it with `any`
-# alone, so the PostgreSQL driver, runtime and rustls backend are declared here
-# (`the_sql_catalogue_sqlx_speaks_postgres_and_asks_for_tls`). In no public
-# signature; the one duplicate `just deps` admits.
+# Supply the private sqlx 0.8 catalog pool with a driver, runtime and TLS.
 sqlx-catalog = { package = "sqlx", version = "0.8", default-features = false, features = ["any", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"], optional = true }
-# The cloud object stores only; `file://` and `memory://` use `iceberg`'s own
-# factories. Optional because `opendal-core` pulls `quick-xml`, a second `reqwest`
-# and a second rustls — an HTTP stack a warehouse on local disk has no use for.
 iceberg-storage-opendal = { version = "0.11", default-features = false, optional = true }
-# `IcebergRestCatalog`: Polaris, Lakekeeper, Nessie, Gravitino. Unrelated to
-# `catalog-facade`, which *serves* the REST protocol over whatever catalogue is in
-# use.
 iceberg-catalog-rest = { version = "0.11", optional = true }
-# AWS S3 Tables through its native API. Not the Iceberg REST endpoint, which
-# authenticates with SigV4 that `iceberg-catalog-rest` cannot sign.
 iceberg-catalog-s3tables = { version = "0.11", optional = true }
 
-# --- Hot Tier: PostgreSQL ---
-# Private: the store opens its own pool (`meterstore::Database`) and no `sqlx`
-# type is in its API (`no_published_signature_names_sqlx`), so a caller's own
-# `sqlx` upgrades alone.
-# The defaults (`any`, `macros`, `migrate`, `json`) are unused — every statement
-# is a runtime `sqlx::query` — and carry the optional SQLite driver.
-# `tls-rustls-aws-lc-rs`: without a TLS backend every connection is plaintext,
-# and `sslmode=require` cannot be satisfied at all. aws-lc-rs because it is the
-# one rustls provider already in the graph — `reqwest`, `bollard` and the AWS
-# SDK use it — and two providers with neither installed as the process default
-# is a `rustls` panic. The SQL catalogue's `sqlx` names the same backend above.
+# The hot pool and catalog use the same rustls provider.
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
-# Asked of the driver, not the facade: `sqlx/rust_decimal` names
-# `sqlx-sqlite?/rust_decimal`, and naming an optional dependency is enough to put
-# it in the resolve graph. No date-time feature: the driver has none for `jiff`,
-# and `pgtime` encodes `timestamptz` and `date` itself.
+# Enable decimals on the driver to avoid pulling in SQLite. pgtime handles dates.
 sqlx-postgres = { version = "0.9", default-features = false, features = ["rust_decimal"] }
 
-# --- Domain Layer ---
-# The domain layer (hupe1980/metering): every quantity, calendar, unit, quality flag
-# and identifier is its type, and this crate computes with none of them. A floor
-# rather than a preference — `ids::{BdewCode, Eic, MaloId, MeloId}` are what a
-# `check =` column parses with.
 metering = { version = "0.36.0", features = ["serde"] }
 
-# `metering`'s date-time stack, the copy it re-exports as `metering::jiff`;
-# `just deps` fails the build if the two diverge. Without `serde`: every field
-# that stores an instant states its representation (`delivery`'s `rfc3339`), so
-# the bytes on disk never depend on a feature someone else enabled.
+# Keep serde off jiff and rust_decimal. Stored formats use explicit codecs.
 jiff = { version = "1", default-features = false, features = ["std"] }
-# Settlement is money — never f64. No `serde`, as for `jiff`: its defaults would
-# decide how every consumer's `Decimal` serialises. `just deps` holds it.
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
 
-# --- Erasure ---
-# The OS CSPRNG, not `std`'s hash seed: a guessable subject reference is a
-# re-identification path that survives erasure.
+# Subject references use OS randomness. Suppression uses keyed tags.
 getrandom = "0.4"
-# Keyed hash of an erased identifier, so a replaying pipeline can be refused
-# without the audit trail retaining the identifier it just erased.
 hmac = "0.12"
 sha2 = "0.10"
-# `SubjectRegistry` is `Clone`, so every derived session holds another copy of the
-# erasure key. Declared so it is wiped on drop rather than merely redacted.
 zeroize = "1.9"
 
-# --- Runtime ---
 tokio = { version = "1.0", features = ["full"] }
 futures = "0.3.33"
 async-stream = "0.3.6"
 
-# --- Everything else, unconditional ---
 thiserror = "2.0.19"
 tracing = "0.1.44"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-# A commit's id, so an unanswered commit can be looked for rather than guessed.
 uuid = { version = "1.26", default-features = false, features = ["v7"] }
 toml = "1.1"
-# Metrics only. The library records; installing an SDK is the application's
-# decision, so nothing here pulls one.
 opentelemetry = { version = "0.32.0", default-features = false, features = ["metrics"] }
-# Same major as `arrow`; the duplicate gate fails the build if they diverge.
 parquet = { version = "58.4.2", default-features = false, features = ["arrow", "zstd", "snap"] }
 
-# --- Optional: the `cli` feature ---
 clap = { version = "4.5", features = ["derive", "env", "wrap_help"], optional = true }
-# The library installs no subscriber: capturing the global one takes the decision
-# away from the application embedding it.
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
-# --- Optional: the serving features ---
-# Same major as `arrow`. `tonic` and `prost` follow arrow-flight's own floors.
 arrow-flight = { version = "58.4", features = ["flight-sql"], optional = true }
 tonic = { version = "0.14", optional = true }
 prost = { version = "0.14", optional = true }
-# `catalog-facade`: the read-only Iceberg REST endpoint.
 axum = { version = "0.8", optional = true }
 
-# The REST catalogue's HTTPS client. `iceberg-catalog-rest` builds `reqwest`
-# with no TLS backend, so an `https://` catalogue is unreachable through its own
-# client; this crate builds one and hands it over. `-no-provider` because every
-# provider-bundling feature selects `ring`, and the client is built on the
-# aws-lc-rs provider explicitly; the operating system's trust store verifies,
-# as it does for the object stores' `reqwest`.
+# The REST client supplies its own rustls config and trust roots.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 
-# --- Optional: the `testkit` feature ---
-# `default-features = false` because the default of each is `["ring"]`, which
-# enables `rustls/ring` through `bollard`. Every other rustls here is
-# `aws-lc-rs`, and two providers with neither installed as the process default is
-# a `rustls` panic.
 testcontainers = { version = "0.27", default-features = false, features = ["aws-lc-rs"], optional = true }
 testcontainers-modules = { version = "0.15", default-features = false, features = ["postgres", "aws-lc-rs"], optional = true }
 tempfile = { version = "3.27", optional = true }
 
-# Test, bench and example targets also see everything in `[dependencies]`, so
-# only crates nothing above needs belong here. `testcontainers`, `tempfile` and
-# `serde_json` are not among them: the first two arrive with `testkit`, which
-# every test that uses them is gated on, and the third is unconditional.
 [dev-dependencies]
-# The planner's safety properties: `time_range` may only err by widening, and
-# `split` must be exhaustive and disjoint. Both are silent when broken.
+# Disposable certificate chains for the transport tests.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 proptest = "1.11"
 criterion = { version = "0.8", features = ["async_tokio"] }
-# Turns a bound `TcpListener` into the connection stream tonic serves, so the
-# Flight tests can take an ephemeral port instead of racing on a fixed one.
 tokio-stream = { version = "0.1", features = ["net"] }
-# `ServiceExt::oneshot`, so the façade's routes are exercised as HTTP without
-# binding a port.
 tower = { version = "0.5", features = ["util"] }
-# Collects an `axum::body::Body` back into bytes in those tests.
 http-body-util = "0.1"
-# An in-memory meter provider, so a test can read back the gauges an operator
-# alerts on. Installed in a test binary of its own: the crate's instruments bind
-# to the global provider once, at first use.
 opentelemetry_sdk = { version = "0.32", default-features = false, features = ["metrics", "testing"] }
 
 [features]
 default = ["rest-catalog", "sql-catalog"]
-# Cold-tier object-store backends. `file://` and `memory://` are always available
-# through `iceberg`'s own factories; these add the cloud stores, and with them
-# OpenDAL, its XML parser and a second HTTP/TLS stack.
+# Local file and memory storage are always available.
 object-store-s3 = ["dep:iceberg-storage-opendal", "iceberg-storage-opendal/opendal-s3"]
 object-store-gcs = ["dep:iceberg-storage-opendal", "iceberg-storage-opendal/opendal-gcs"]
 object-store-azure = ["dep:iceberg-storage-opendal", "iceberg-storage-opendal/opendal-azdls"]
 object-store-all = ["object-store-s3", "object-store-gcs", "object-store-azure"]
-# The cold tier on an Iceberg REST catalogue — Polaris, Lakekeeper, Nessie,
-# Gravitino. Default, because `CatalogKind::Rest` is what a configuration file
-# that says nothing selects, and a default naming a catalogue the crate could not
-# construct is a default nobody can take.
+# Client for an external HTTPS catalog.
 rest-catalog = ["dep:iceberg-catalog-rest", "dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier"]
-# The cold tier on a PostgreSQL-backed Iceberg SQL catalogue: one database to
-# operate. Default; turn it off in a workspace that also links SQLite.
 sql-catalog = ["dep:iceberg-catalog-sql", "dep:sqlx-catalog"]
-# Read-only Iceberg REST endpoint, for deployments on the SQL catalogue.
+# Read-only Iceberg REST server.
 catalog-facade = ["dep:axum"]
-# AWS S3 Tables as the cold-tier catalogue. The `object-store-s3` implication is
-# stated rather than relied upon: a table bucket's data files are in S3 either
-# way, and a catalogue that compiled but could not open one would be a trap.
 s3tables = ["dep:iceberg-catalog-s3tables", "object-store-s3"]
-# Arrow Flight SQL over the unified hot + cold view — the one surface an external
-# client cannot assemble for itself.
 flight = ["dep:arrow-flight", "dep:tonic", "dep:prost"]
-# The reference suite drives a real warehouse through the SQL catalogue, so it
-# names that feature rather than assuming the default set is on.
 testkit = ["dep:testcontainers", "dep:testcontainers-modules", "dep:tempfile", "sql-catalog"]
-# The `meterstore` command-line tool. Off by default: a service embedding this
-# should not compile an argument parser.
-#
-# It names both serving surfaces because `serve` is the one verb a caller cannot
-# assemble from the others, and `sql-catalog` because a binary has to be able to
-# open a cold tier — a library caller brings its own `Arc<dyn Catalog>`, the CLI
-# has only the configuration file.
+# The CLI includes both serving protocols and the SQL catalog.
 cli = ["dep:clap", "dep:tracing-subscriber", "flight", "catalog-facade", "sql-catalog"]
 
-# `required-features` rather than a separate crate: a thin front end over the same
-# public API, and a workspace member would mean a second version number.
 [[bin]]
 name = "meterstore"
 path = "src/bin/meterstore.rs"
 required-features = ["cli"]
 
-# `cargo bench`, not `cargo test`: criterion collects samples, and the default
-# harness would report nothing useful.
 [[bench]]
 name = "encoding"
 harness = false

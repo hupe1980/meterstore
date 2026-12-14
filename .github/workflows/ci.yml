@@ -16,12 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # This graph is DataFusion + Arrow + Iceberg + sqlx + tonic + axum, and a
-      # debug build of it is tens of gigabytes of artifacts. A hosted runner has
-      # ~14 GB free, and running out does not fail tidily: `rust-lld` takes a
-      # **bus error** writing an output it cannot extend, which reads as a
-      # linker bug rather than as a full disk. Reclaiming the preinstalled
-      # toolchains this job never uses buys ~20 GB.
+      # Free disk for the DataFusion and Iceberg builds before linking.
       - name: Free runner disk
         run: |
           before=$(df -m --output=avail / | tail -1)
@@ -40,12 +35,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
-      # Full parallelism. The blanket `--test-threads=4` this used to carry
-      # predated two changes: PostgreSQL is now one shared container per test
-      # binary rather than one per test, and the only remaining per-test
-      # containers — the foreign engines — are bounded directly by
-      # `tests/it/containers.rs`. Capping every test to throttle a dozen of them
-      # slowed the other 228 for nothing.
+      # The integration harness bounds container concurrency.
       - name: Test
         run: scripts/test-with-cleanup --all-features
 
@@ -60,15 +50,7 @@ jobs:
         env:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
 
-  # A support floor nobody runs is a claim. This crate's other claims are not, so
-  # the whole integration suite runs against the oldest PostgreSQL the
-  # documentation names as well as against the newest — the one the `check` job
-  # uses by default.
-  #
-  # Its own job rather than a matrix dimension on `check`: the format, clippy and
-  # docs steps have nothing to do with the server version, and running them twice
-  # would double the slowest parts of CI to re-prove something that cannot differ.
-  # A separate job runs at the same time instead, so the wall clock does not move.
+  # Exercise the oldest supported PostgreSQL independently.
   floor:
     runs-on: ubuntu-latest
     steps:
@@ -82,13 +64,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # The floor is **read from the code**, not repeated here. Two spellings of
-      # one fact can disagree, and this pair would disagree silently: the job
-      # would keep passing against whatever version this file named, while the
-      # documentation claimed another.
-      #
-      # The integration binary only: the unit and doc tests touch no server, so
-      # running them here would say nothing a second time.
+      # Read the supported floor from the test harness.
       - name: Integration suite on the documented floor
         run: |
           floor=$(grep -oE 'pub const FLOOR: u32 = [0-9]+' src/testkit/postgres.rs \
@@ -97,10 +73,7 @@ jobs:
           echo "running the integration suite against PostgreSQL $floor"
           METERSTORE_POSTGRES_IMAGE_TAG="$floor-alpine" scripts/test-with-cleanup --all-features --test it
 
-  # Two DataFusion majors in one graph give mutually incompatible
-  # `TableProvider` types. This already happened once via
-  # `datafusion-table-providers`, so it is a hard gate, not a lint. The recipe
-  # is the one `just check` runs, so CI and a laptop check one list.
+  # Use the same dependency rules as just check.
   single-sourced-deps:
     runs-on: ubuntu-latest
     steps:
@@ -110,17 +83,12 @@ jobs:
       - name: No duplicate datafusion / arrow / iceberg / sqlx
         run: just deps
 
-  # `--all-features` hides a broken feature combination entirely: an optional
-  # dependency reached from non-optional code compiles fine as long as
-  # *something* enables it. The failure only appears for someone who picked a
-  # narrower set — that is, only after publishing, in someone else's build.
+  # Test each feature independently to detect undeclared dependencies.
   features:
     name: features (${{ matrix.set.name }})
     runs-on: ubuntu-latest
     strategy:
-      # **Every set, not the first to fail.** A broken feature combination
-      # usually breaks alone, and cancelling the siblings would hide which
-      # others are broken too — turning one red run into several.
+      # Report all failing combinations in one run.
       fail-fast: false
       matrix:
         set:
@@ -140,25 +108,12 @@ jobs:
                       /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
       - uses: dtolnay/rust-toolchain@stable
 
-      # Keyed per feature set, which is the half that makes this quick. Changing
-      # the feature set changes the whole resolve graph, so one shared cache is
-      # a cache each set misses: the sets ran in sequence over one `target/` and
-      # every one of them rebuilt DataFusion, Arrow, Iceberg and sqlx from
-      # scratch. A cache per set is a cache each set hits.
+      # Cache each dependency graph separately.
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.set.name }}
 
-      # No `--all-features` entry: the `check` job already runs the whole suite
-      # under it, so a tenth job here would rebuild the same graph to re-run a
-      # subset of the same tests. What this job is for is the sets `--all-features`
-      # *hides*.
-      #
-      # `test --lib`, not `check`: a feature set can compile and still be wrong.
-      # The documented example names both a catalogue and an object-store
-      # scheme, and validating it needs both features present — a coupling a
-      # type check cannot see. Unit tests only; the integration suite needs
-      # Docker and runs under `check` and `floor`.
+      # The check job covers all features together.
       - name: ${{ matrix.set.flags }}
         run: cargo test --quiet --lib ${{ matrix.set.flags }}
 
@@ -181,9 +136,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # `--all-features`, because the cloud object stores are opt-in and pull the
-      # credential signers. Auditing the default graph audits a graph nobody
-      # deploys, and silently exempts every dependency the features add.
+      # Include the optional cloud storage dependencies in the audit.
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           arguments: --all-features

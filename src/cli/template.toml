@@ -19,7 +19,9 @@ ddl_lock_timeout = "3s"
 # "sql" uses a PostgreSQL-backed catalog. "rest" connects to an Iceberg REST
 # catalog. For "s3tables", set warehouse to the AWS table bucket ARN.
 catalog = "sql"
-# The same TLS rule as [hot] url.
+# SQL follows the [hot] TLS rule. For REST, use an https:// endpoint.
+# REST only, replace platform trust with a PEM bundle for this client
+# ca_file = "/etc/meterstore/catalog-ca.pem"
 uri = "${DATABASE_URL}"
 
 # file:// and memory:// are always available. s3://, gs:// and abfss:// need the
@@ -40,14 +42,12 @@ metadata_pool_max_connections = 4
 # Keep the key for the lifetime of those erasures.
 #
 # [privacy]
+# registry_namespace = "north"  # Stable, non-personal name for a shared schema.
 # erasure_secret = "${METERSTORE_ERASURE_SECRET}"
 
 # --- One entry per managed table. ---
 [[tables]]
-# The physical table holds *every version* of every reading — the audit trail.
-# The `_versions` suffix is load-bearing: queries read `readings`, a view that
-# keeps only the value currently in force, and summing the physical table
-# double-counts every corrected interval.
+# Query `readings` for resolved values. `readings_versions` includes superseded rows.
 name = "readings_versions"
 
 # "interval" for a Lastgang — energy over [from, to). "point" for a
@@ -65,65 +65,28 @@ time_model = "interval"
 # value_scale = 7
 
 [tables.hot]
-# How far ahead partitions are pre-created. Running out makes inserts fail
-# outright, so `partitions_ahead` in `meterstore status` is the number that
-# predicts a failure rather than describing one.
+# Pre-create partitions ahead of ingestion. Monitor partitions_ahead in status.
 partition_headroom = "7d"
 
 [tables.archival]
-# How far behind wall clock archival stays, so a late correction still finds its
-# interval in the hot tier where it can be superseded cheaply. It must cover at
-# least one `archival_step`, or a window can close while corrections for it are
-# still arriving — and they would land below the watermark, where no query looks.
+# Keep at least one archival step hot. Older corrections go to Iceberg.
 settlement_lag = "7d"
 
-# One window per commit — and the hot table's partition granularity, which is
-# the same number. The purge of an archived window is DROP TABLE, not DELETE,
-# and that only holds when a window is exactly one partition.
-#
-# It cannot be changed once a table has archived: the watermark sits on the old
-# grid, and a window off that grid names a partition relation nothing creates.
+# Partition size and archival window. Fixed once archival begins.
 archival_step = "1d"
 
-# How long an archived partition is kept whatever anybody is reading.
-#
-# Hysteresis: it keeps reclamation from chasing every commit. Safety is the line
-# below. The cost of raising it is a fraction of one partition's disk.
+# Minimum delay before reclaiming a detached partition.
 reader_grace = "1h"
 
-# The cap on how long one query holds an archived partition.
-#
-# A query reads the tier boundary when it is *planned* and reads the tiers when
-# it *executes*. Archival between the two moves a window across the boundary the
-# plan already decided against, so a plan registers the boundary it was cut at
-# and archival keeps what that plan is entitled to. Past this age the floor
-# advances anyway — a query killed with its process never deregisters, and one
-# such death must not hold a partition forever — and the over-running query
-# fails naming the window rather than returning without it.
-#
-# Set it above the longest query this deployment runs.
+# Set above the longest query. An expired reader pin can cause a query failure.
 max_pin_age = "6h"
 
-# The size this table's Iceberg data files actually come out at, in bytes.
-#
-# Published on the table as `write.target-file-size-bytes`, which is what every
-# compactor's "is this file small?" test is a fraction of. Leave it out and a
-# maintenance tool measures against Iceberg's 512 MiB default instead: a 40 MB
-# daily file reads as 8 % of target, the tool rewrites it, and collapsing thirty
-# single-version files into one that spans thirty versions disables merge
-# elision for that month permanently — over data holding no correction at all.
-#
-# No other setting decides it. The archival window and the size of the portfolio
-# do: roughly 40 MB a day at 100 k measuring points, 4 MB at 10 k, 400 MB at 1 M.
-# So archive a window and read the figure off the run — it is reported on every
-# commit while this is unset — and put it here.
-#
+# Set to the measured file size per archive window, in bytes.
+# This declares the target to external tools. It does not resize files.
 # declared_file_size = 41943040
 
 [tables.maintenance]
-# A snapshot is what makes a past settlement reproducible, so this is a
-# compliance decision rather than a disk-space one — which is why expiry is
-# opt-in (`meterstore maintain --expire-snapshots`) rather than automatic.
+# Snapshot expiry requires explicit opt-in with maintain --expire-snapshots.
 snapshot_retention = "10y"
 
 # --- Columns beyond the core schema. ---

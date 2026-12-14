@@ -1,6 +1,6 @@
 +++
 title = "Getting started"
-description = "Requirements, installation, and a store over both tiers in about thirty lines of Rust."
+description = "Install MeterStore as a Rust library or CLI. Configure PostgreSQL and Apache Iceberg, create tables and query your first readings."
 weight = 1
 +++
 
@@ -13,9 +13,8 @@ weight = 1
 | `metering` | **0.36** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
 | Apache Iceberg | format v2 | Deliberately not v3 — see [Architecture](@/docs/architecture.md#format-version) |
 
-MeterStore needs no server configuration, no restart and no superuser — which is
-what makes it deployable on RDS, Cloud SQL and Azure Postgres. It does need more
-than `SELECT`:
+Provision the following PostgreSQL privileges. For managed databases, verify
+that the provider allows the required extension.
 
 - **`CREATE` on the schema**, for the relations `create` and `create_tables` make.
 - **`CREATE` on the database**, because the integrity constraints — on by
@@ -23,6 +22,8 @@ than `SELECT`:
   and is a *trusted* extension, which a non-superuser holding that privilege may
   install. `PostgresHot::integrity_constraints(false)` drops the need, and the
   constraints with it.
+- **`SELECT` and `UPDATE` on `meterstore_creation`** for partition creators
+  and archivers. A creator takes a shared row lock through partition attachment.
 - **`INSERT` and `DELETE` on `meterstore_pins`** for every role that queries:
   each plan with a hot half registers the boundary it was cut at there. A
   read-only role or a hot standby therefore cannot query the unified view.
@@ -68,12 +69,8 @@ meterstore create          # both tiers, every declared table
 meterstore status          # boundary, lag, runway, health
 ```
 
-That is a working deployment. [The CLI](@/docs/cli.md) covers the rest —
-archival on a schedule, queries with their provenance, Flight SQL on a socket.
-
-Ingest is the one thing it does not do, and deliberately: a reading arrives as an
-MSCONS message, an SMGW push or a CSV a utility exports its own way, and mapping
-one to a `MeasurementSeries` is an application's job rather than a flag's.
+Use the [CLI](@/docs/cli.md) for archival, queries and serving. To ingest
+readings, map your input to a `MeasurementSeries` and use the Rust API.
 
 ## A store over both tiers
 

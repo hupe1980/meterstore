@@ -1,49 +1,30 @@
 +++
 title = "Privacy and retention"
-description = "Configure subject mappings, erasure and retention sweeps. Stored readings retain their MaLo identifier after a mapping is erased."
+description = "Scope the subject registry by tenant, preview mapping expiry and audit erasures. Stored readings retain their MaLo identifier."
 weight = 11
 +++
 
 ## Is a load profile personal data?
 
-Yes, and the granularity is why. An annual meter reading is one number and reveals
-almost nothing. A **15-minute load profile** reveals when a household wakes,
-sleeps, leaves and returns; how many people are present; when it goes on holiday;
-and — through non-intrusive load monitoring — which appliances it runs.
-
-It is information relating to an identifiable person under Art. 4 Nr. 1 DSGVO,
-and German law treats it accordingly: the BSI Smart-Meter-Gateway protection
-profile and the MsbG's rules on who may receive which granularity exist because
-of it. The MaLo alone does not escape that — Erwägungsgrund 26 DSGVO asks what
-means are *reasonably likely* to be used, and a utility holds the contract linking
-measuring point to customer.
+A load profile can reveal routines. A supplier may be able to join the
+location identifier to a contract. Assess identifiability using the means
+reasonably likely to be available to the controller or others
+[GDPR Art. 4(1), Art. 4(5) and Recital 26](https://eur-lex.europa.eu/eli/reg/2016/679/oj/eng/).
 
 ## The statute points at deletion, not retention
 
-**§ 60 Abs. 6 MsbG is a deletion duty:**
+[MsbG § 60 Abs. 6](https://www.gesetze-im-internet.de/messbg/__60.html)
+requires the metering point operator to delete or anonymise personal metering
+values when storage is no longer necessary for its tasks. The general upper
+limit is three years from the end of the calendar year of collection. Account
+for metrology requirements and any applicable Bundesnetzagentur determination
+under § 47 Abs. 2 Nr. 13 or § 75. A ceiling gives no reason to keep data for
+the entire period.
 
-> Der Messstellenbetreiber muss personenbezogene Messwerte … **löschen oder …
-> anonymisieren**, sobald für seine Aufgabenwahrnehmung eine Speicherung
-> personenbezogener Messwerte nicht mehr erforderlich ist, **spätestens jedoch
-> nach drei Jahren** ab dem Schluss des Kalenderjahres, in dem der jeweilige
-> Messwert erhoben wurde …
-
-Three years is a **ceiling**, and the operative trigger is earlier still — as soon
-as the data is no longer needed. A system built to retain personal metering values
-for three years *because the law says so* has it inverted.
-
-Retention obligations that do point the other way — the Eichrecht documentation
-duties, and any longer period the Bundesnetzagentur sets — are about the
-**settlement record**, not about values linked to a person:
-
-| | Obligation | What satisfies it |
-|---|---|---|
-| Personal metering values | Erase or anonymise, ≤ 3 years | Destroy the linkage the store holds — [what that leaves](#pseudonymisation-not-crypto-shredding) |
-| The settlement record | Keep, and keep it reproducible | The lake, unchanged |
-
-The statute says *löschen **oder** anonymisieren*. An append-only lake cannot take
-the first branch, so the store deletes the linkage it controls — a mapping row in
-PostgreSQL. Whether that reaches the second branch is discussed below.
+[MsbG § 52 Abs. 3 Satz 2](https://www.gesetze-im-internet.de/messbg/__52.html)
+distinguishes anonymisation from pseudonymisation. A completed sweep proves
+which registry links were removed. Your privacy owner must assess whether
+the remaining data and downstream copies still permit identification.
 
 ## Pseudonymisation, not crypto-shredding
 
@@ -51,19 +32,17 @@ Crypto-shredding needs a key per data subject. Iceberg's envelope encryption
 keys per *file*, which holds thousands of measuring points, and encrypting the
 value column per subject destroys delta encoding, statistics and bloom filters.
 
-So the store holds the personal **link** between a consumption pattern and a
-person as a mapping row it can delete. The quantities keep their `malo_id`, in
-clear on every row in both tiers and in the file statistics, so what erasure
-leaves is **pseudonymised**, not anonymous under Recital 26 — the reasoning
-[the first section](#is-a-load-profile-personal-data) applies to the MaLo.
-Whether that discharges § 60 Abs. 6's *anonymisieren* is for the deployment's
-counsel to judge.
+The personal link is a mapping row in PostgreSQL. Removing it leaves the
+subject reference, `malo_id`, timestamps and values in stored readings. Location
+identifiers can also occur in file statistics. Restrict access to these
+surfaces independently of registry access.
 
 ```rust
 let readings = MeterStore::builder()
     .table(TableConfig::new("readings_versions").subject_column("subject_ref").build()?)
     .subject_registry(
         SubjectRegistry::with_erasure_secret(database.clone(), &secret)?
+            .with_namespace("north")?
             // The application's own rows go with the mapping, in its transaction.
             .with_cascade(ErasureCascade::new("DELETE FROM billing_periods WHERE subject_ref = $1")?),
     );
@@ -74,40 +53,25 @@ let catalog = MeterCatalog::builder().table(readings).build().await?;
 // An opaque reference, for the collection year these readings belong to.
 let subject = catalog.register_subject("customer-4821", interval.from(), sparte).await?;
 
-// Later: destroy the link, in every year. The readings stay; nothing can
-// attribute them. A request names a person, so it can be entered as one.
+// Unlink all collection years in this namespace. Readings retain their MaLo.
 catalog.erase_subject_by_id("customer-4821", "DSAR-2026-0042", "privacy-team", now).await?;
 ```
 
-**The subject API is on the catalog, not on a table**, because one registry spans
-the deployment (below). A deployment with a single `MeterStore` reaches it through
+**The catalog owns the subject API** because its tables share a registry. A deployment with a single `MeterStore` reaches it through
 `store.subject_registry()`.
 
 | Property | How it is met |
 |---|---|
-| **Irreversible** | The mapping row is deleted, not flagged. There is no recovery path to disclose. |
-| **Auditable** | An append-only record of what was erased, when, why and by whom — and deliberately *not* the natural identifier, which would preserve the link being destroyed. |
-| **Per subject** | One reference, one mapping row. Erasing one leaves every other intact — the property file-keyed encryption cannot provide. |
-| **Cheap** | `O(1)`. No key management, no rewrite, no lake mutation, every analytical property preserved. |
+| **Live mapping** | Erasure deletes the mapping row. Restoring a backup can reintroduce it. |
+| **Audit** | The trail records time, trigger, actor and reason. Lifting suppression updates the record. Keep personal details out of free text. |
+| **Scope** | A request unlinks every mapped year of one identifier in this namespace. Expiry selects whole years. |
+| **Storage** | Unlinking changes PostgreSQL registry rows. It leaves Iceberg data files intact. |
 
-**It is an attribute column, never an identity column.** The reference is
-determined by the reading, not part of what identifies it; in the merge key, a
-correction carrying a re-registered reference would silently fail to supersede.
-
-**One registry spans every table in a deployment**, though it is passed to each
-store builder. The mapping lives in one `meterstore_subject_map` keyed by
-`(natural identifier, collection year)`, so tables registering the same identifier
-for the same year share one reference, and `erase_subject` unlinks every year of
-it in every table — the authoritative readings **and**, say, an ESA "Werte nach
-Typ 2" store, which is non-authoritative for settlement but personal all the same.
-
-**What a subject *is* is your choice, and it is global.** A Marktlokation outlives
-its occupants, so keying by measuring point alone erases a previous tenant's data
-along with the requester's — `(tenant, MaLo)`, or an occupancy period, is usually
-what is meant.
-
-**The store refuses references the registry does not back** — an invented one, or
-one belonging to an erased subject that a replay is relinking — at the write.
+Declare the reference as an attribute. Putting it in the merge key would
+prevent a correction with a different reference from superseding a reading.
+Tables sharing a namespace, natural identifier and collection year share
+one mapping. Choose a subject that distinguishes successive occupants of
+the same measuring point.
 
 **References are checked for shape and refused when they are identifiers.**
 `register_subject` draws 128 bits from the OS CSPRNG. `SubjectRef::new`, for a
@@ -172,12 +136,43 @@ tombstone is written anyway and the later delivery is refused
 (`ErasureRecord::subject` is `None`). Without a key, nothing is recorded and the
 call returns empty.
 
+## Tenants sharing a registry
+
+Use a stable, non-personal namespace from trusted tenant configuration. Pass the
+natural identifier unchanged. If both `north` and `south` register `customer-4821`
+in the same year, each gets a different reference. Erasing it in `north` leaves
+the mapping in `south` intact.
+
+| Deployment | Registry configuration |
+|---|---|
+| Shared PostgreSQL tables | Give each tenant a distinct `privacy.registry_namespace` or call `with_namespace("north")?` on its registry. |
+| Separate PostgreSQL schemas | Point each pool at its tenant's schema using a trusted search path. The default namespace works within each schema. |
+
+Use one catalog and retention schedule per registry. In Rust, configure the
+namespace, keys and cascades once, then pass `registry.clone()` to each builder.
+The catalog and scheduled sweep reject independently constructed registries,
+even if the names match. Two schemas can both contain a registry called
+`default`. Settings shares the handle automatically.
+
+Keep the name identical
+across all writers, readers and key rotations. Changing it selects a separate
+registry. The literal `default` sees only its own rows. Names are case-sensitive.
+
+Every audit row carries `ErasureRecord::namespace`, even when `subject` is
+`None`. History includes retention and lift details and remains readable without
+the suppression keys. A repeat request for a suppressed identifier returns the
+stored evidence. Only a live mapping in this namespace authorizes a cascade.
+
+The application must authorize the namespace before selecting a registry.
+This setting scopes registry operations. It grants no database permissions and
+does not filter measurement queries or select a PostgreSQL schema.
+
 ## Keeping a subject erased
 
 After erasure, **nothing distinguishes an erased identifier from one never seen**,
 so a broker replaying a batch from before the erasure would register the
 identifier again and rebuild the link. `with_erasure_secret` therefore records a
-**keyed hash** of the erased identifier, and `register` refuses anything that
+**keyed hash** of the namespace and erased identifier, and `register` refuses anything that
 matches. Keyed, because identifiers come from small structured spaces an unkeyed
 hash could be enumerated over. `SubjectRegistry::new` omits the secret, and replay
 then defeats erasure — wrong for anything fed by a message broker.
@@ -205,6 +200,7 @@ and rotation is additive.
 
 ```toml
 [privacy]
+registry_namespace = "north"
 erasure_secret = "${METERSTORE_ERASURE_SECRET}"                  # writes
 retired_erasure_secrets = ["${METERSTORE_ERASURE_SECRET_2025}"]  # still read
 ```
@@ -238,50 +234,42 @@ credential chain is what keeps a key out of the process.
 
 ## The duty on a clock
 
-`erase_subject` answers an Article 17 request. § 60 Abs. 6 comes due on its own,
-so it is a job:
+A request and a scheduled expiry have different effects. Preview the
+configured namespace and inspect the counts before choosing a schedule.
+In this example, the operator has approved a three-year mapping lifetime.
+
+```rust
+let policy = Retention::CalendarYears(3);
+let preview = catalog.preview_mapping_expiry(policy.cutoff(now)).await?;
+println!("{} mappings in {}", preview.mappings(), preview.namespace);
+```
+
+The preview groups eligible mappings by year in one statement. A mapping
+represents one subject in one year. An unmapped suppression contributes zero.
+The count can change before the sweep runs. To enable scheduled expiry, use
+a nonblank policy reference and actor without personal details.
 
 ```rust
 let handle = catalog.maintenance()
-    .anonymise_after(Retention::CalendarYears(3), "§ 60 Abs. 6 MsbG", "retention-job")
+    .expire_mappings_after(policy, "billing-policy-3", "retention-job")
     .spawn();
 ```
 
-Every linkage whose collection year has passed the cutoff is destroyed, whether
-or not the subject is still being metered.
+| Policy | Eligible mappings |
+|---|---|
+| `CalendarYears(3)` | A 2025 mapping becomes eligible at midnight in Berlin on 1 January 2029. |
+| `Rolling(30 days)` | Only years that ended at least 30 days ago. On 15 January 2028, all of 2027 remains. |
 
-- **Keyed to the collection year.** A customer registered in 2020 and still
-  metered today has their 2020 linkage expire on schedule and their 2026 one
-  untouched.
-- **It reads no table.** The year is on the mapping row, so the sweep is one
-  indexed `DELETE` against the registry, unaffected by any read mode.
-- **Idempotent and resumable.** It deletes in batches, each its own transaction;
-  an interrupted run is finished by running it again, with no second audit row.
-- **`CalendarYears(3)` is not `now - 3 years`.** The statutory clock starts at the
-  *Schluss des Kalenderjahres*, so a value collected on 2 January 2025 comes due on
-  31 December 2028; the rolling spelling would erase it a year early.
-- **`Rolling(d)` expires whole years** — the calendar years that ended more than
-  `d` ago — for the earlier "nicht mehr erforderlich" trigger. Never early, but
-  `Rolling(30 days)` on 15 January 2028 keeps a value from 2 January 2027. A
-  sub-year policy is `erase_subject` on your own schedule.
-- **No suppression tombstone.** An expiry is not a request to stop processing; a
-  subject whose 2021 epoch expired must still be registrable for 2027.
+Expiry reads the registry independently of the measurement view. Each batch
+commits its audit rows with the deletion. Rerun after interruption to finish
+the remaining mappings. Expiry creates no suppression tombstones.
 
-`catalog.anonymise_before(cutoff, …)` is the same sweep run once. It lives on the
-**catalog**, with no per-table form, because the registry is deployment-wide. It
-does not need a table declaring a subject column: `Settings::connect()` builds the
-registry whenever the database already holds `meterstore_subject_map`, so mapping
-rows from a column no longer declared still expire. Only a catalog with no
-registry at all (built in code without `MeterCatalogBuilder::subject_registry`)
-refuses the sweep.
-
-It returns a **`SweepOutcome`** — linkages destroyed, their collection years, the
-batch count — and the per-subject trail is durable in `meterstore_erasures` before
-it returns:
+For a one-off sweep, supply a cutoff no later than the execution time.
+The result counts mappings, years and committed batches.
 
 ```rust
-let swept = catalog.anonymise_before(cutoff, "§ 60 Abs. 6 MsbG", "retention-job", now).await?;
-println!("{} linkages, epochs {:?}", swept.subjects, swept.epochs);
+let swept = catalog.expire_mappings_before(cutoff, "billing-policy-3", "retention-job", now).await?;
+println!("{} linkages, epochs {:?}", swept.mappings, swept.epochs);
 ```
 
 Deleting the mapping rewrites no byte of the lake; whether it suffices while
@@ -295,6 +283,7 @@ so `[privacy]` supplies the keys and any cascades:
 
 ```toml
 [privacy]
+registry_namespace = "north"
 erasure_secret = "${METERSTORE_ERASURE_SECRET}"   # ≥ 32 bytes; optional
 
 [[tables]]
@@ -302,41 +291,33 @@ name = "readings_versions"
 subject_column = "subject_ref"
 ```
 
-`create_tables` checks the columns it is about to write, so a registry carrying
-an earlier shape of these tables is refused there — naming what to drop — rather
-than at the first erasure, as a missing-column error.
-
-`Settings::connect()` builds **one** registry for the whole deployment, over the
-hot tier's `Database`. The application's own rows that a request must reach —
-billing periods, substitute-value logs — are declared as cascades, which every
-request-triggered erasure runs in the transaction that destroys the mapping, with
-the erased reference bound as `$1`; a failing cascade fails the erasure:
+`create_tables` rejects incompatible registry columns during setup.
+`Settings::connect()` builds one registry for the configured namespace.
+Declare dependent rows as cascades. Each request binds the erased reference
+as `$1`. A failing cascade rolls back the erasure.
 
 ```toml
 [privacy]
 erasure_cascade = ["DELETE FROM billing_periods WHERE subject_ref = $1"]
 ```
 
-The retention sweep runs none: it pseudonymises, and rows keyed by the reference
-may carry retention duties of their own. A configuration with no subject column
-and no existing `meterstore_subject_map` gets no registry and creates none of its
-tables.
-
-`erasure_secret`, which turns the suppression list on, is optional because a lost
-key disables suppression permanently: a deployment that cannot yet hold a key
-securely is better off knowing suppression is off.
+Expiry skips request cascades. Configure `erasure_secret` to suppress
+re-registration and retain the keys needed to recognise existing tags.
+A deployment with neither a subject column nor an existing subject map
+has no registry.
 
 `meterstore erasures` reads the audit trail from a shell; there is no
 `meterstore erase` ([why](@/docs/cli.md#no-meterstore-erase)).
 
 ## The trail as evidence
 
-Every row records **which duty it discharged** — `request` for Article 17,
-`retention` for § 60 Abs. 6 — so a sweep that stopped running is not hidden behind
-requests. The same value is the `trigger` attribute on
-`meterstore.subjects_erased`.
+Each row records the operation that produced it. The `request` and
+`retention` triggers distinguish direct requests from expiry. The reason and
+actor record the supplied context. The same trigger labels the
+`meterstore.subjects_erased` counter.
 
-`ErasureQuery` narrows it the way evidence is asked for — a period and a duty:
+The registry selects its own rows before ordering by time and applying the limit.
+`ErasureQuery` can narrow that history to a period and a duty.
 
 ```rust
 let q3 = catalog.erasures(
@@ -354,12 +335,25 @@ as *"nothing was erased"*.
 
 ## What it requires of the deployment
 
-**The pseudonymous reference must be the *only* link.** A 15-minute series is
-potentially re-identifiable by singling out, so if another system holds the same
-series against a name, deleting this mapping achieves nothing. Erasure is a
-property of the whole estate; this module guarantees its own part.
+Choose subject granularity within each namespace. If two purposes require
+different linkage lifetimes, give each its own namespace, catalog and schedule.
+A shared mapping expires for every table using it.
 
-**Granularity is your choice**, and it is global — see above.
+### Review what survives unlinking
+
+For each purpose, record the responsible owner, collection-year boundary,
+retention decision, any hold and who can approve reopening a restored copy.
+Use a synthetic subject for the exercise.
+
+| Surface | Evidence to collect |
+|---|---|
+| Live registry | Resolve the reference before and after the request. Check the local audit and suppression policy, including a request without a mapping. |
+| Readings and lake metadata | Inspect the MaLo, reference, timestamps, profile and file statistics. Check whether a contract or another dataset still identifies the person. |
+| Cascades, logs and exports | Verify each dependent deletion. Review tickets, actors, query logs, exports and downstream copies for identifying fields. |
+| Backups and replicas | Restore an isolated copy from before the request. Reconcile requests, lifts and key availability before allowing reads or replay. |
+
+An audit row proves a registry operation. It cannot certify anonymity across
+the systems that retain these other links.
 
 ## General security posture
 
@@ -369,7 +363,7 @@ property of the whole estate; this module guarantees its own part.
 | SQL injection | Whitelisted expression grammar, typed parameter binding. Caller values are never concatenated into SQL; declared column names are restricted to plain identifiers, since an identifier cannot be parameterised |
 | Caller-supplied SQL | `query`, `sql` and `stream` plan without running and refuse anything that is not a query. DataFusion's surface is wider than `SELECT`: `CREATE EXTERNAL TABLE … LOCATION` reads any path the process can, `COPY … TO` writes one, and an external table over the warehouse's Parquet walks past a scoped session because it never touches the provider that enforces the scope. See [Confining a session](@/docs/querying.md#confining-a-session) |
 | Least privilege | No `SUPERUSER`. `CREATE` on the schema and on the database (for the trusted `btree_gist` extension), ownership of its own tables for `DETACH`/`DROP`, and `INSERT`/`DELETE` on `meterstore_pins` for every role that queries — see [Requirements](@/docs/getting-started.md#requirements) |
-| Transport | PostgreSQL connections opened from configuration are **verified TLS by default** (`sslmode=verify-full`); the silently-falling-back modes are refused, and plaintext needs `sslmode=disable` written out — see [encrypted connections](@/docs/configuration.md#encrypted-connections). Object storage is reached over the scheme its URI names |
+| Transport | PostgreSQL connections opened from configuration are **verified TLS by default** (`sslmode=verify-full`); the silently-falling-back modes are refused, and plaintext needs `sslmode=disable` written out — see [encrypted connections](@/docs/configuration.md#encrypted-connections). REST catalogue requests require HTTPS. Object storage is reached over the scheme its URI names |
 | At rest | Object-store SSE. Per-subject encryption is deliberately not used |
 | Serving surfaces | Read-only — the endpoints refuse mutating calls *and* the query path refuses non-query statements — and both hand back a service rather than binding a port, so authentication is yours to supply |
 | Supply chain | `cargo-deny` in CI with a pinned lockfile. Every licence and advisory exception carries a written reason and a revisit condition |

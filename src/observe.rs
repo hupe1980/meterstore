@@ -67,11 +67,11 @@ pub struct Metrics {
     pub partitions_reclaimed: Counter<u64>,
     /// Reclamations a live query's reader pin deferred.
     pub reclaim_held: Counter<u64>,
-    /// Plans, scans and writes that met the boundary mid-move, by `where`.
+    /// Plans, scans, archival reservations and writes that met the boundary mid-move, by `where`.
     ///
     /// Archival makes a trickle of these, so zero is not the healthy reading; a
     /// rate that falls back is. The store retries a `write` itself, counting
-    /// each round that found no partition; a `plan` or `scan` succeeds only
+    /// each round that found no partition; an `archive`, `plan` or `scan` succeeds only
     /// when the caller retries,
     /// which Flight's `UNAVAILABLE` and the CLI's exit 75 tell it to. A rate
     /// that does not fall is a query outliving `max_pin_age` or a writer acting
@@ -101,9 +101,9 @@ pub struct Metrics {
     /// Folded together, a deployment whose sweep never ran but which handled the
     /// occasional request would look like one whose sweep was working.
     ///
-    /// No `table` attribute: the registry is deployment-wide and a subject's
-    /// linkage is destroyed everywhere at once, so attributing the count to a
-    /// table would invite a per-table sum that double-counts it.
+    /// One mapping can serve several tables in a namespace. Counting each
+    /// table would count one erasure multiple times. The counter aggregates
+    /// all registries using this instrument.
     pub subjects_erased: Counter<u64>,
 
     /// Registrations refused because the identifier is on the suppression list.
@@ -214,8 +214,8 @@ impl Metrics {
             boundary_moved: meter
                 .u64_counter("meterstore.tiering.boundary_moved")
                 .with_description(
-                    "Plans, scans and writes that met the tiering boundary mid-move, by \
-                     where. Writes are retried by the store; plans and scans by the \
+                    "Plans, scans, archival reservations and writes that met the tiering boundary mid-move, by \
+                     where. Writes are retried by the store; archival, plans and scans by the \
                      caller. A rate that does not fall is a query outliving \
                      max_pin_age or a writer holding a stale boundary",
                 )

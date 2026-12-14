@@ -19,9 +19,7 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  # A tag that disagrees with Cargo.toml publishes the wrong version under the
-  # right name, and crates.io versions cannot be replaced. Check it first, before
-  # anything expensive runs.
+  # Check version agreement before publishing an immutable crate.
   verify:
     runs-on: ubuntu-latest
     outputs:
@@ -47,8 +45,7 @@ jobs:
           echo "version=$crate_version" >> "$GITHUB_OUTPUT"
           echo "releasing $crate_version"
 
-      # Every later build is held to decoding what this release writes, which it
-      # can only be if the release left its stored spellings behind.
+      # Require a stored vocabulary fixture for the tagged version.
       - name: The release's stored form is recorded
         run: |
           version="${{ steps.version.outputs.version }}"
@@ -57,7 +54,6 @@ jobs:
             exit 1
           fi
 
-  # The same gate CI runs. A tag must not be able to skip it.
   check:
     needs: verify
     runs-on: ubuntu-latest
@@ -71,23 +67,17 @@ jobs:
 
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
-      # The same gate CI runs, verbatim. A tag must not be able to skip it.
-      # Container concurrency is bounded inside the suite itself
-      # (`tests/it/containers.rs`), so neither job needs a thread cap.
+      # Run the release checks against the tag.
       - run: scripts/test-with-cleanup --all-features
       - run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
 
-      # Catches packaging problems — a file excluded from the crate that the
-      # build needs — which only appear once published.
+      # Build the package with the exact files Cargo will ship.
       - name: Verify the packaged crate builds
         run: cargo publish --dry-run --all-features
 
-  # Trusted publishing: crates.io exchanges this job's OIDC token for a
-  # short-lived publish token, so no registry secret is stored. crates.io's
-  # trusted-publisher entry names this repository, `release.yml` and the
-  # `crates-io` environment; all three must match.
+  # The crates.io trusted publisher binds the repository, workflow and environment.
   publish:
     needs: [verify, check]
     runs-on: ubuntu-latest

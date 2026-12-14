@@ -145,8 +145,7 @@ impl Harness {
 
     /// Commit a snapshot the way an out-of-band maintenance tool does: a valid
     /// Iceberg commit that knows nothing about tiering, and therefore carries no
-    /// watermark. This is what compaction with Spark or PyIceberg produces, and
-    /// this design explicitly recommends running it.
+    /// watermark. A foreign metadata commit may omit the summary.
     async fn foreign_commit(&self) {
         use iceberg::transaction::{ApplyTransactionAction, Transaction};
 
@@ -670,8 +669,7 @@ async fn expiry_removes_exactly_what_meterstore_selected() {
     //
     // The property is set explicitly to make that deterministic without waiting
     // five days, and it is a second hazard in its own right: `history.expire.*`
-    // is a *table* property, so the out-of-band compaction this design
-    // recommends could set one and silently decide the deployment's retention.
+    // is a *table* property, so an external maintenance tool could set one and silently decide the deployment's retention.
     let h = Harness::start().await;
 
     for (from, to) in [(D20, D21), (D21, D22), (D22, D23), (D23, D24)] {
@@ -840,4 +838,133 @@ async fn the_boundary_can_be_restamped_onto_a_foreign_snapshot() {
 
     // Idempotent: nothing to do when the current snapshot already carries it.
     assert!(h.cold.reassert_watermark(TABLE).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn empty_publication_excludes_late_partition_creators() {
+    let h = Harness::start().await;
+    let day = SignedDuration::from_hours(24);
+    h.hot.ensure_partitions(TABLE, D23, D24, day).await.unwrap();
+    // Allow catalogue reads, then pause publication at the metadata update.
+    let mut blocker = h.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE iceberg_tables IN SHARE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let archiver = h.archiver();
+    let run = tokio::spawn(async move { archiver.run_once(NOW).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let waiting = "SELECT EXISTS (SELECT FROM pg_locks
+             WHERE relation = 'iceberg_tables'::regclass
+             AND database = (SELECT oid FROM pg_database WHERE datname=current_database())
+             AND NOT granted)";
+        while !sqlx::query_scalar::<_, bool>(waiting)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("publication reached the barrier");
+    // Drop only the lease connection in this isolated test database.
+    // The pending metadata update is on a different connection.
+    let terminated: Vec<bool> = sqlx::query_scalar(
+        "SELECT pg_terminate_backend(pid,5000) FROM pg_locks WHERE locktype='advisory'
+         AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())",
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(terminated, vec![true]);
+    let late = h.hot.ensure_partitions(TABLE, D21, D22, day).await;
+    if late.is_ok() {
+        h.insert_readings(D21, 1, 20_260_727_000_001).await;
+    }
+    blocker.commit().await.unwrap();
+    run.await.unwrap().unwrap();
+    let wm = h.cold.watermark(TABLE).await.unwrap();
+    assert_eq!(wm.get(), D23);
+    assert_eq!(h.hot.invariant_violations(TABLE, wm).await.unwrap(), 0);
+    assert!(matches!(late, Err(meterstore::Error::BoundaryMoved { .. })));
+    assert!(h.hot.ensure_partitions(TABLE, D20, D21, day).await.is_err());
+    assert!(
+        h.hot
+            .ensure_partitions(TABLE, D23, D24, day)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(h.hot.reclaimed_below(TABLE).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn empty_reservation_survives_failed_publication_and_cached_writer() {
+    use meterstore::testkit::{MeteringWorkload, TestHarness};
+    let h = TestHarness::start().await.unwrap();
+    let db = PgPool::connect(h.url()).await.unwrap();
+    h.seed_watermark(D20).await.unwrap();
+    let store = h.store().await.unwrap();
+    let cached = store.hot_writer().await.unwrap();
+    let batch = MeteringWorkload::new(D20)
+        .malo_ids(1)
+        .days(1)
+        .generate()
+        .unwrap();
+    // Exactly one empty step. Reject publication after the reservation commits.
+    sqlx::query("ALTER TABLE iceberg_tables ADD CONSTRAINT refuse_commit CHECK (false) NOT VALID")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(store.admin().archive(D22, 1).await.is_err());
+    assert_eq!(store.watermark().await.unwrap().get(), D20);
+    assert!(matches!(
+        cached.append(&batch).await,
+        Err(meterstore::Error::BoundaryMoved { .. })
+    ));
+    assert_eq!(h.hot().reclaimed_below(TABLE).await.unwrap(), None);
+    sqlx::query("ALTER TABLE iceberg_tables DROP CONSTRAINT refuse_commit")
+        .execute(&db)
+        .await
+        .unwrap();
+    // A replacement archiver reads the actual catalogue before continuing.
+    let restarted = h.store().await.unwrap();
+    restarted.admin().archive(D22, 1).await.unwrap();
+    assert!(matches!(
+        cached.append(&batch).await,
+        Err(meterstore::Error::BoundaryMoved { .. })
+    ));
+    assert_eq!(cached.watermark().get(), D21);
+    restarted.append(&batch).await.unwrap();
+    restarted.admin().verify_invariant().await.unwrap();
+    let result = h
+        .store()
+        .await
+        .unwrap()
+        .query("SELECT * FROM readings_versions")
+        .await
+        .unwrap();
+    assert_eq!(
+        result.batches().iter().map(|b| b.num_rows()).sum::<usize>(),
+        96
+    );
+}
+
+#[tokio::test]
+async fn a_partition_inside_a_candidate_gap_invalidates_the_whole_reservation() {
+    let h = Harness::start().await;
+    let day = SignedDuration::from_hours(24);
+    let window = ArchivalWindow::new(D20, D23).unwrap();
+    h.hot.ensure_partitions(TABLE, D21, D22, day).await.unwrap();
+    h.insert_readings(D21, 1, 20_260_727_000_001).await;
+    assert!(matches!(
+        h.hot.reserve_empty(TABLE, window).await,
+        Err(meterstore::Error::BoundaryMoved { .. })
+    ));
+    h.hot
+        .ensure_partitions(TABLE, D20, D21, day)
+        .await
+        .expect("failed reservation rolls back");
+    assert_eq!(h.hot_rows().await, 1);
 }

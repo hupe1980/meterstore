@@ -11,13 +11,12 @@
   </p>
   <p class="cta">
     <a class="button" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
-    <a class="button ghost" href="{{ config.extra.repository }}">View on GitHub</a>
+    <a class="button ghost" href="{{ config.extra.repository }}">Source on GitHub</a>
   </p>
-<pre class="hero-code" aria-label="The tiering boundary"><code>  MeterInterval.from ─────────────────────────────────────▶
-
-  │◀──── Iceberg (cold, settled) ────▶│
-                                      │◀── Postgres (hot) ──▶│
-  epoch                       tiering_watermark            now</code></pre>
+  <div class="tiers" role="group" aria-label="Storage by interval start">
+    <div><strong>Apache Iceberg</strong><span>Before the watermark</span></div>
+    <div><strong>PostgreSQL</strong><span>At or after the watermark</span></div>
+  </div>
 </section>
 
 <div class="prose landing">

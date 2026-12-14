@@ -61,10 +61,16 @@ use arrow_flight::{
     Action, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse,
     IpcMessage, SchemaAsIpc, Ticket,
 };
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use futures::{StreamExt, TryStreamExt, stream};
 use prost::Message;
+use std::time::Duration;
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::{Instant, timeout_at},
+};
 use tonic::{Request, Response, Status, Streaming};
-use tracing::{debug, info};
+use tracing::info;
 
 use crate::arrow::array::RecordBatch;
 use crate::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -81,6 +87,10 @@ use crate::session::SqlSurface;
 #[derive(Clone)]
 pub struct FlightSqlServer {
     surface: Arc<dyn SqlSurface>,
+    slots: Arc<Semaphore>,
+    stop: tokio::sync::watch::Sender<bool>,
+    deadline: Duration,
+    pool: Arc<dyn MemoryPool>,
 }
 
 impl std::fmt::Debug for FlightSqlServer {
@@ -103,9 +113,7 @@ impl FlightSqlServer {
     /// # }
     /// ```
     pub fn new(surface: impl SqlSurface) -> Self {
-        Self {
-            surface: Arc::new(surface),
-        }
+        Self::shared(Arc::new(surface))
     }
 
     /// Serve a surface someone else already owns.
@@ -113,7 +121,83 @@ impl FlightSqlServer {
     /// The same server over an `Arc` a deployment is also using elsewhere — a
     /// catalog that a maintenance loop archives through, say.
     pub fn shared(surface: Arc<dyn SqlSurface>) -> Self {
-        Self { surface }
+        Self {
+            surface,
+            slots: Arc::new(Semaphore::new(16)),
+            stop: tokio::sync::watch::channel(false).0,
+            deadline: Duration::from_secs(120),
+            pool: Arc::new(GreedyMemoryPool::new(512 * 1024 * 1024)),
+        }
+    }
+
+    /// Set concurrent RPCs, total time per RPC and the shared DataFusion
+    /// execution budget in bytes. Defaults are 16, 120 seconds and 512 MiB.
+    /// No waiting queue or disk spill. Tracked allocations exclude transport,
+    /// planning and ordinary process overhead. Configure before cloning.
+    pub fn with_limits(
+        mut self,
+        concurrent: usize,
+        deadline: Duration,
+        bytes: usize,
+    ) -> crate::Result<Self> {
+        if !(1..=Semaphore::MAX_PERMITS).contains(&concurrent)
+            || deadline.is_zero()
+            || Instant::now().checked_add(deadline).is_none()
+            || bytes == 0
+            || bytes > isize::MAX as usize
+        {
+            return Err(crate::Error::config(
+                "Flight SQL requires positive, representable concurrency, duration and memory limits",
+            ));
+        }
+        self.slots = Arc::new(Semaphore::new(concurrent));
+        self.deadline = deadline;
+        self.pool = Arc::new(GreedyMemoryPool::new(bytes));
+        Ok(self)
+    }
+
+    /// Currently available execution slots across all clones.
+    pub fn available_slots(&self) -> usize {
+        self.slots.available_permits()
+    }
+
+    /// Stop accepting work and cancel active requests on all server clones.
+    /// The embedding transport still owns listener shutdown.
+    pub fn shutdown(&self) {
+        self.stop.send_replace(true);
+    }
+
+    /// Bytes currently reserved by tracked execution operators.
+    pub fn reserved_bytes(&self) -> usize {
+        self.pool.reserved()
+    }
+
+    async fn plan<T>(
+        &self,
+        until: Instant,
+        work: impl Future<Output = crate::Result<T>>,
+    ) -> Result<T, Status> {
+        let mut stop = self.stop.subscribe();
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|done|*done) => Err(Status::cancelled("Flight SQL shutting down")),
+            result = timeout_at(until,work) => result.map_err(deadline_status)?.map_err(status_of),
+        }
+    }
+
+    fn admit(&self) -> Result<(OwnedSemaphorePermit, Instant), Status> {
+        if *self.stop.borrow() {
+            return Err(Status::unavailable("Flight SQL shutting down"));
+        }
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("Flight SQL concurrency limit reached"))?;
+        let until = Instant::now()
+            .checked_add(self.deadline)
+            .ok_or_else(|| Status::internal("invalid Flight deadline"))?;
+        Ok((permit, until))
     }
 
     /// The tonic service, ready to be added to a server or wrapped in layers.
@@ -168,10 +252,8 @@ impl FlightSqlServer {
     /// Plan a statement and return the schema it would produce, **without
     /// running it**.
     async fn describe(&self, sql: &str) -> Result<SchemaRef, Status> {
-        debug!(%sql, "flight sql describe");
-
-        let described = self.surface.describe_sql(sql).await.map_err(status_of)?;
-
+        let (_permit, until) = self.admit()?;
+        let described = self.plan(until, self.surface.describe_sql(sql)).await?;
         Ok(Self::with_provenance(&described))
     }
 
@@ -192,15 +274,23 @@ impl FlightSqlServer {
         &self,
         sql: &str,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        debug!(%sql, "flight sql query");
+        self.execute(sql, None).await
+    }
 
+    async fn execute(
+        &self,
+        sql: &str,
+        wire: Option<SchemaRef>,
+    ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        let (permit, until) = self.admit()?;
         let (described, rows) = self
-            .surface
-            .stream_sql(sql, Vec::new())
-            .await
-            .map_err(status_of)?;
-
-        let schema = Self::with_provenance(&described);
+            .plan(
+                until,
+                self.surface
+                    .stream_sql(sql, Vec::new(), Some(self.pool.clone())),
+            )
+            .await?;
+        let schema = wire.unwrap_or_else(|| Self::with_provenance(&described));
 
         // Re-stamped onto every batch so the provenance survives a client that
         // inspects a batch rather than the stream schema. Metadata does not
@@ -221,7 +311,12 @@ impl FlightSqlServer {
             .build(batches)
             .map_err(Status::from);
 
-        Ok(Response::new(Box::pin(flight)))
+        Ok(Response::new(bounded_stream(
+            flight,
+            permit,
+            until,
+            self.stop.clone(),
+        )))
     }
 
     /// A `FlightInfo` whose ticket replays `sql` on `do_get`.
@@ -285,29 +380,7 @@ impl FlightSqlServer {
         sql: &str,
         schema: SchemaRef,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        debug!(%sql, "flight sql metadata");
-
-        let (_described, rows) = self
-            .surface
-            .stream_sql(sql, Vec::new())
-            .await
-            .map_err(status_of)?;
-
-        let wire = schema.clone();
-        let batches = rows.map(move |batch| {
-            let batch = batch.map_err(|e| {
-                arrow_flight::error::FlightError::Tonic(Box::new(status_of(e.into())))
-            })?;
-            RecordBatch::try_new(wire.clone(), batch.columns().to_vec())
-                .map_err(arrow_flight::error::FlightError::Arrow)
-        });
-
-        let flight = FlightDataEncoderBuilder::new()
-            .with_schema(schema)
-            .build(batches)
-            .map_err(Status::from);
-
-        Ok(Response::new(Box::pin(flight)))
+        self.execute(sql, Some(schema)).await
     }
 
     /// A `FlightInfo` for a metadata RPC, whose ticket carries the **command**.
@@ -551,6 +624,7 @@ impl FlightSqlService for FlightSqlServer {
         query: CommandGetSqlInfo,
         _request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        let (permit, until) = self.admit()?;
         let batch = sql_info()
             .record_batch(query.info)
             .map_err(|e| Status::internal(format!("sql info: {e}")))?;
@@ -561,10 +635,61 @@ impl FlightSqlService for FlightSqlServer {
             .build(futures::stream::once(async move { Ok(batch) }))
             .map_err(|e| Status::internal(format!("encoding flight data: {e}")));
 
-        Ok(Response::new(Box::pin(flight)))
+        Ok(Response::new(bounded_stream(
+            flight,
+            permit,
+            until,
+            self.stop.clone(),
+        )))
     }
 
     async fn register_sql_info(&self, _id: i32, _result: &SqlInfo) {}
+}
+
+fn deadline_status(_: tokio::time::error::Elapsed) -> Status {
+    Status::deadline_exceeded("Flight SQL deadline exceeded")
+}
+
+// Drive deadlines independently of network polling. Only one encoded frame
+// can queue. The join result carries the terminal status even when that queue
+// is full, so a failed producer cannot masquerade as a successful EOF.
+fn bounded_stream(
+    flight: impl futures::Stream<Item = Result<arrow_flight::FlightData, Status>> + Send + 'static,
+    permit: OwnedSemaphorePermit,
+    until: Instant,
+    stop: tokio::sync::watch::Sender<bool>,
+) -> <FlightSqlServer as FlightService>::DoGetStream {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        let _permit = permit;
+        tokio::pin!(flight);
+        let pump = async {
+            while let Some(frame) = flight.next().await {
+                if tx.send(frame?).await.is_err() {
+                    break;
+                }
+            }
+            Ok::<_, Status>(())
+        };
+        let mut shutdown = stop.subscribe();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|done|*done) => Err(Status::cancelled("Flight SQL shutting down")),
+            _ = tx.closed() => Ok(()),
+            result = timeout_at(until,pump) => result.map_err(deadline_status)?,
+        }
+    });
+    let frames = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|frame| (Ok(frame), rx))
+    });
+    let terminal = stream::once(async move {
+        task.await
+            .unwrap_or_else(|_| Err(Status::internal("Flight producer stopped")))
+            .err()
+            .map(Err)
+    })
+    .filter_map(futures::future::ready);
+    Box::pin(frames.chain(terminal))
 }
 
 /// The status a query's failure is answered with.
@@ -583,6 +708,9 @@ fn status_of(e: crate::Error) -> Status {
     }
     match e {
         E::InvariantViolated { .. } | E::DataFusion(Df::Internal(_)) => Status::internal(message),
+        E::DataFusion(ref df) if matches!(df.find_root(), Df::ResourcesExhausted(_)) => {
+            Status::resource_exhausted("Flight SQL execution memory exhausted")
+        }
         E::Decode { .. } => Status::data_loss(message),
         E::Quarantined { .. } => Status::failed_precondition(message),
         _ => Status::invalid_argument(message),

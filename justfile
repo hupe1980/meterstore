@@ -64,6 +64,11 @@ test:
 test-one NAME:
     RUST_LOG=meterstore=debug scripts/test-with-cleanup --all-features {{NAME}} -- --nocapture
 
+# Exercise settlement, restore and serving failures on disposable local storage.
+rehearse:
+    @just _require-docker
+    scripts/test-with-cleanup --all-features --test it -- tls:: tenant_settlement_rehearsal restored_tiers flight_limits_cover empty_publication_excludes empty_reservation candidate_gap a_commit_that_landed_unanswered --nocapture
+
 # Re-run tests on change.
 watch:
     cargo watch -x 'test --lib --all-features'

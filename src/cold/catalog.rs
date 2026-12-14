@@ -345,6 +345,7 @@ impl IcebergSqlCatalog<'_> {
 /// # async fn example() -> meterstore::Result<()> {
 /// let cold = IcebergRestCatalog {
 ///     uri: "https://catalog.internal",
+///     ca_file: None,
 ///     warehouse_uri: "s3://edm/meterstore",
 ///     namespace: "metering",
 ///     file_target_bytes: 512 * 1024 * 1024,
@@ -357,8 +358,10 @@ impl IcebergSqlCatalog<'_> {
 /// # }
 /// ```
 #[cfg(feature = "rest-catalog")]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct IcebergRestCatalog<'a> {
+    /// PEM trust bundle for this HTTPS client. Replaces the platform roots.
+    pub ca_file: Option<&'a std::path::Path>,
     /// The catalogue endpoint.
     pub uri: &'a str,
     /// Warehouse root; its scheme selects the object-store backend.
@@ -377,6 +380,16 @@ pub struct IcebergRestCatalog<'a> {
 }
 
 #[cfg(feature = "rest-catalog")]
+impl std::fmt::Debug for IcebergRestCatalog<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IcebergRestCatalog")
+            .field("private_ca", &self.ca_file.is_some())
+            .field("file_target_bytes", &self.file_target_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "rest-catalog")]
 impl IcebergRestCatalog<'_> {
     /// Build the cold tier over a REST catalogue.
     pub async fn build(&self) -> Result<ColdTier> {
@@ -391,6 +404,7 @@ impl IcebergRestCatalog<'_> {
             ));
         }
 
+        validate_rest_endpoint(self.uri)?;
         let mut props = self.props.clone();
         props.insert(REST_CATALOG_PROP_URI.to_string(), self.uri.to_string());
         if !self.warehouse_uri.is_empty() {
@@ -402,7 +416,7 @@ impl IcebergRestCatalog<'_> {
 
         let catalog: Arc<dyn Catalog> = Arc::new(
             RestCatalogBuilder::default()
-                .with_client(https_client()?)
+                .with_client(https_client(self.ca_file)?)
                 // Chosen from the warehouse scheme exactly as for the SQL
                 // catalogue: a scheme whose feature was not compiled in is an
                 // error here rather than a "cloud" warehouse on local disk.
@@ -421,28 +435,59 @@ impl IcebergRestCatalog<'_> {
     }
 }
 
-/// The REST catalogue's HTTP client: rustls on the aws-lc-rs provider, the
-/// operating system's trust store verifying.
-///
-/// `iceberg-catalog-rest` builds `reqwest` with no TLS backend, so its own client
-/// reaches no `https://` catalogue. The provider is named rather than taken from
-/// a process default, because two rustls providers in one process with neither
-/// installed as the default is a panic; the trust store is the host's, so a CA
-/// an operator installed system-wide is trusted here as it is everywhere else.
-/// An `http://` URI stays plaintext: the scheme is the deployment's choice.
 #[cfg(feature = "rest-catalog")]
-fn https_client() -> Result<reqwest::Client> {
+pub(crate) fn validate_rest_endpoint(uri: &str) -> Result<()> {
+    let endpoint = url::Url::parse(uri)
+        .map_err(|_| Error::config("[cold] uri must be an HTTPS catalog endpoint"))?;
+    if endpoint.scheme() != "https"
+        || endpoint.host().is_none()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+    {
+        return Err(Error::config(
+            "[cold] uri must be an HTTPS catalog endpoint without credentials, query or fragment",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "rest-catalog")]
+pub(crate) fn rest_roots(path: &std::path::Path) -> Result<rustls::RootCertStore> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let bytes = std::fs::read(path)
+        .map_err(|e| Error::config(format!("[cold] ca_file cannot be read: {e}")))?;
+    let invalid = || Error::config("[cold] ca_file must contain valid PEM CA certificates");
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&bytes) {
+        roots
+            .add(cert.map_err(|_| invalid())?)
+            .map_err(|_| invalid())?;
+    }
+    if roots.is_empty() {
+        return Err(invalid());
+    }
+    Ok(roots)
+}
+
+// Catalogue configuration can supply a new URI. Enforce HTTPS on each request.
+#[cfg(feature = "rest-catalog")]
+fn https_client(path: Option<&std::path::Path>) -> Result<reqwest::Client> {
     use rustls_platform_verifier::BuilderVerifierExt;
     let tls = |e: rustls::Error| Error::config(format!("REST catalogue TLS: {e}"));
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .map_err(tls)?
-    .with_platform_verifier()
-    .map_err(tls)?
+    .map_err(tls)?;
+    let config = match path {
+        Some(file) => builder.with_root_certificates(rest_roots(file)?),
+        None => builder.with_platform_verifier().map_err(tls)?,
+    }
     .with_no_client_auth();
     reqwest::Client::builder()
+        .https_only(true)
         .use_preconfigured_tls(config)
         .build()
         .map_err(|e| Error::config(format!("REST catalogue HTTP client: {e}")))
@@ -672,7 +717,7 @@ mod tests {
         // No `CryptoProvider` is installed as the process default here, which
         // is the state a deployment linking two providers is in: the client
         // must name its own.
-        super::https_client().expect("an HTTPS-capable client");
+        super::https_client(None).expect("an HTTPS-capable client");
     }
 
     use super::*;
@@ -730,6 +775,7 @@ mod tests {
         // endpoint. This is the default catalogue kind, so it is the one a
         // half-filled configuration file reaches first.
         let err = IcebergRestCatalog {
+            ca_file: None,
             uri: "   ",
             warehouse_uri: "s3://edm/meterstore",
             namespace: "metering",
@@ -752,6 +798,7 @@ mod tests {
         // compile in is an error here rather than a "cloud" warehouse silently
         // written to local disk.
         let err = IcebergRestCatalog {
+            ca_file: None,
             uri: "https://catalog.internal",
             warehouse_uri: "ftp://host/warehouse",
             namespace: "metering",

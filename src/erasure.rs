@@ -1,16 +1,12 @@
-//! Making Article 17 erasure possible over an append-only lake.
+//! Unlinking subject references over an append-only lake.
 //!
-//! # Pseudonymisation, not crypto-shredding
+//! # Pseudonymisation
 //!
-//! The personal data in a metering series is not the numbers — it is the *link*
-//! between a consumption pattern and a person. Break the link and what remains is
-//! a series of quantities against an opaque token, which is anonymous data and
-//! outside the Regulation's scope (Recital 26).
-//!
-//! So the lake stores a **pseudonymous reference**, and the mapping from it to a
-//! natural identifier lives in PostgreSQL — mutable storage where a row can
-//! genuinely be deleted. Erasure deletes that row: `O(1)`, no key management,
-//! nothing rewritten, every analytical property of the lake intact.
+//! The mutable mapping lives in PostgreSQL. Erasure deletes that mapping.
+//! Readings still contain location identifiers and consumption patterns.
+//! Treat them as pseudonymous where re-identification remains possible
+//! [MsbG § 52 Abs. 3 Satz 2, GDPR Recital 26]. Deployments must assess
+//! remaining links and deletion duties across all systems.
 //!
 //! Crypto-shredding is the usual answer for an immutable store and does not fit
 //! this one: it needs a key per data subject, while Iceberg's envelope encryption
@@ -20,16 +16,16 @@
 //!
 //! # What this requires of the deployment
 //!
-//! **The pseudonymous reference must be the only link.** A 15-minute
-//! consumption series is potentially re-identifiable by singling out — if
-//! another system holds the same series against a name, deleting this mapping
-//! achieves nothing. Erasure is a property of the whole estate, and this module
-//! only guarantees its own part.
+//! A consumption series may be identifiable by its pattern or by joining
+//! location identifiers to another system. Review those links separately.
+//! A restored backup can also contain a mapping deleted from the live database.
 //!
 //! **Granularity is the deployment's choice.** A reference may stand for a
 //! customer, a contract, or an occupancy period at a measuring point. A market
 //! location outlives its occupants, so keying by measuring point alone would
 //! erase a previous tenant's data along with the requester's.
+
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use metering::series::interval::Sparte;
@@ -44,8 +40,7 @@ use crate::error::{Error, Result};
 /// An opaque reference to a data subject **in one retention epoch**, safe to
 /// store in the lake.
 ///
-/// Carries no personal data itself: it is meaningful only through a mapping that
-/// erasure destroys.
+/// Treat this token as a pseudonym. The registry can remove its own mapping.
 ///
 /// # Why a year is part of it
 ///
@@ -352,6 +347,8 @@ pub struct SuppressionLift {
 /// erased, and an audit trail that retains it would defeat the exercise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErasureRecord {
+    /// Registry namespace that recorded the operation, even without a reference.
+    pub namespace: String,
     /// The reference whose linkage was destroyed.
     ///
     /// `None` for the one case where there was no reference to name: an
@@ -374,6 +371,39 @@ pub struct ErasureRecord {
     /// [`lift_suppression`](SubjectRegistry::lift_suppression) has run against
     /// this identifier. The erasure itself is never undone.
     pub lifted: Option<SuppressionLift>,
+}
+
+// Request responses and history decode the same projection, including the
+// stored namespace and PostgreSQL's timestamp precision.
+type AuditRow = (
+    String,
+    Option<String>,
+    PgTimestamp,
+    String,
+    String,
+    String,
+    Option<PgTimestamp>,
+    Option<String>,
+    Option<String>,
+);
+
+fn audit_record(row: AuditRow) -> Result<ErasureRecord> {
+    let (namespace, subject, erased_at, reason, actor, trigger, lifted_at, lifted_by, lift_reason) =
+        row;
+    Ok(ErasureRecord {
+        namespace,
+        subject: subject.map(SubjectRef::new).transpose()?,
+        erased_at: erased_at.0,
+        reason,
+        actor,
+        trigger: trigger.parse()?,
+        // The database requires all three lift columns together.
+        lifted: lifted_at.map(|at| SuppressionLift {
+            at: at.0,
+            actor: lifted_by.unwrap_or_default(),
+            reason: lift_reason.unwrap_or_default(),
+        }),
+    })
 }
 
 impl ErasureRecord {
@@ -407,11 +437,11 @@ pub struct SubjectRegistration {
 /// Lives in PostgreSQL rather than the lake because erasure needs storage where
 /// deletion is real.
 ///
-/// # One registry spans every table in a deployment
+/// # Share a registry within each privacy domain
 ///
 /// It is constructed per [`MeterStoreBuilder`], which reads as *per table*, and
-/// it is not: the mapping lives in one `meterstore_subject_map` keyed by natural
-/// identifier. So two tables that register the **same** natural id share one
+/// it is not: the mapping lives in one `meterstore_subject_map` keyed by namespace,
+/// natural identifier and epoch. Tables sharing that key share one
 /// [`SubjectRef`], and a single [`erase`](Self::erase) unlinks both.
 ///
 /// That is the behaviour an Article 17 request needs rather than an accident of
@@ -422,14 +452,17 @@ pub struct SubjectRegistration {
 /// nothing would report it.
 ///
 /// The corollary is that the **granularity of a subject is the deployment's
-/// choice, and it is global**. Keying by measuring point alone erases a previous
+/// choice within each namespace**. Keying by measuring point alone erases a previous
 /// tenant's data along with the requester's, because a Marktlokation outlives its
 /// occupants; `(tenant, MaLo)` or an occupancy period is usually what is meant.
 ///
 /// [`MeterStoreBuilder`]: crate::MeterStoreBuilder
 #[derive(Clone)]
 pub struct SubjectRegistry {
-    pool: PgPool,
+    namespace: String,
+    // The allocation identifies this registry construction, including its
+    // fixed key ring. Identical namespace labels can live in separate schemas.
+    pool: Arc<PgPool>,
     /// What a request-triggered erasure also runs, in its transaction.
     cascades: Vec<ErasureCascade>,
     /// The suppression list's keys, newest first, or empty for none.
@@ -546,6 +579,7 @@ impl std::fmt::Debug for SubjectRegistry {
     /// error context, and the key must not reach a log.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SubjectRegistry")
+            .field("namespace", &self.namespace)
             .field("suppression", &self.suppresses_reregistration())
             .field("erasure_keys", &self.erasure_keys.len())
             .field("cascades", &self.cascades.len())
@@ -575,7 +609,8 @@ impl SubjectRegistry {
     /// possible, which is every deployment fed by a message broker.
     pub fn new(database: crate::Database) -> Self {
         Self {
-            pool: database.pool().clone(),
+            namespace: "default".into(),
+            pool: Arc::new(database.pool().clone()),
             cascades: Vec::new(),
             erasure_keys: Vec::new(),
         }
@@ -610,10 +645,9 @@ impl SubjectRegistry {
     /// suppression list under a **key ring**.
     ///
     /// `keys[0]` writes every new tombstone; every key in the ring is checked
-    /// when one is looked up. That is the whole of rotation, and the shape is
-    /// forced: a tombstone is `HMAC(key, identifier)` and the identifier was
-    /// destroyed in the same transaction that wrote it, so there is no input from
-    /// which to recompute the tag under a new key.
+    /// when one is looked up. A tombstone is
+    /// `HMAC(key, namespace || NUL || identifier)`. Erasure destroys the
+    /// identifier, so there is no input to recompute the tag under a new key.
     ///
     /// A retired key is therefore kept for as long as the erasures it recorded
     /// must stay suppressed — indefinitely, for Article 17. Retiring a key stops
@@ -651,10 +685,35 @@ impl SubjectRegistry {
             }
         }
         Ok(Self {
-            pool: database.pool().clone(),
-            cascades: Vec::new(),
             erasure_keys: keys.iter().map(|k| Zeroizing::new(k.to_vec())).collect(),
+            ..Self::new(database)
         })
+    }
+
+    /// Scope all registry operations to one stable, non-personal tenant name.
+    ///
+    /// Select this from trusted configuration before sharing the registry.
+    /// Use the same name across key rotations and all tables for this tenant.
+    /// The namespace is stored in the audit trail and does not select a SQL schema.
+    /// Names are case-sensitive. Blank names and control characters are refused.
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Result<Self> {
+        let namespace = namespace.into();
+        check_namespace(&namespace)?;
+        self.namespace = namespace;
+        Ok(self)
+    }
+
+    /// The registry namespace. Constructors select `default`, which only sees its own rows.
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Namespace selection and cascades can vary after cloning.
+    pub(crate) fn shares_binding(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pool, &other.pool)
+            && self.namespace == other.namespace
+            && self.cascades == other.cascades
     }
 
     /// Run `cascade` in every request-triggered erasure's transaction. See
@@ -701,13 +760,14 @@ impl SubjectRegistry {
         sqlx::query_as::<_, (Vec<u8>, i64)>(
             r#"SELECT hmac_key_id, count(*)
                  FROM meterstore_erasures
-                WHERE hmac_key_id IS NOT NULL
+                WHERE namespace = $2 AND hmac_key_id IS NOT NULL
                   AND hmac_key_id <> ALL($1)
              GROUP BY hmac_key_id
              ORDER BY count(*) DESC"#,
         )
         .bind(self.ring_key_ids())
-        .fetch_all(&self.pool)
+        .bind(&self.namespace)
+        .fetch_all(self.pool.as_ref())
         .await
         .map_err(pg)
         .map(|rows| {
@@ -739,7 +799,15 @@ impl SubjectRegistry {
     ///
     /// What a new tombstone is recorded as. `None` without a configured key.
     fn tombstone(&self, natural_id: &str) -> Option<Vec<u8>> {
-        Some(mac(self.erasure_keys.first()?, natural_id))
+        Some(self.tag(self.erasure_keys.first()?, natural_id))
+    }
+
+    // A namespace cannot contain NUL, so the separator makes the pair unambiguous.
+    fn tag(&self, key: &[u8], natural_id: &str) -> Vec<u8> {
+        mac(
+            key,
+            &[self.namespace.as_bytes(), &[0], natural_id.as_bytes()],
+        )
     }
 
     /// The name of the key a new tombstone is written under.
@@ -765,7 +833,7 @@ impl SubjectRegistry {
     fn tombstones(&self, natural_id: &str) -> Vec<Vec<u8>> {
         self.erasure_keys
             .iter()
-            .map(|key| mac(key, natural_id))
+            .map(|key| self.tag(key, natural_id))
             .collect()
     }
 
@@ -776,9 +844,10 @@ impl SubjectRegistry {
             return Ok(false);
         }
         sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM meterstore_erasures WHERE natural_id_hmac = ANY($1))",
+            "SELECT EXISTS (SELECT 1 FROM meterstore_erasures WHERE namespace = $2 AND natural_id_hmac = ANY($1))",
         )
         .bind(&tombstones)
+        .bind(&self.namespace)
         .fetch_one(conn)
         .await
         .map_err(pg)
@@ -791,6 +860,7 @@ impl SubjectRegistry {
     pub async fn create_tables(&self) -> Result<()> {
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS meterstore_subject_map (
+                   namespace     TEXT COLLATE "C" NOT NULL,
                    subject_ref   TEXT PRIMARY KEY,
                    natural_id    TEXT NOT NULL,
                    -- The calendar year of the values this row may attribute.
@@ -800,7 +870,7 @@ impl SubjectRegistry {
                    -- and one row covering both could satisfy neither.
                    epoch         INTEGER NOT NULL,
                    registered_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                   UNIQUE (natural_id, epoch),
+                   UNIQUE (namespace, natural_id, epoch),
                    -- The epoch is written twice: as this column, which the
                    -- sweep selects on, and inside the reference, which the
                    -- write path parses without a round trip. Two spellings of
@@ -811,12 +881,13 @@ impl SubjectRegistry {
                        CHECK (starts_with(subject_ref, 's' || epoch::text || '_'))
                )"#,
         )
-        .execute(&self.pool)
+        .execute(self.pool.as_ref())
         .await
         .map_err(pg)?;
 
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS meterstore_erasures (
+                   namespace       TEXT COLLATE "C" NOT NULL,
                    id              BIGSERIAL PRIMARY KEY,
                    -- The reference whose linkage died. NULL for the one case
                    -- that names none: an `erase_all` against an identifier no
@@ -824,8 +895,9 @@ impl SubjectRegistry {
                    -- tombstone and nothing else. UNIQUE rather than the primary
                    -- key so those rows can exist at all — PostgreSQL treats
                    -- NULLs as distinct in a unique index, and a surrogate key
-                   -- keeps `ON CONFLICT (subject_ref)` working for the rest.
-                   subject_ref     TEXT UNIQUE,
+                   -- keeps `ON CONFLICT (namespace, subject_ref)` working for the rest.
+                   subject_ref     TEXT,
+                   UNIQUE (namespace, subject_ref),
                    erased_at       TIMESTAMPTZ NOT NULL,
                    reason          TEXT NOT NULL,
                    actor           TEXT NOT NULL,
@@ -865,38 +937,41 @@ impl SubjectRegistry {
                        CHECK (num_nulls(natural_id_hmac, hmac_key_id) IN (0, 2))
                )"#,
         )
-        .execute(&self.pool)
+        .execute(self.pool.as_ref())
         .await
         .map_err(pg)?;
 
-        // Before the indexes, which are the first statements that name a
-        // column: against a database holding an earlier shape of these tables a
-        // partial index would fail on the column it filters by, which is the
-        // confusing error this check exists to replace.
+        // Name missing columns before a partial index can fail on its predicate.
         self.check_schema().await?;
 
         // The retention sweep selects on it, and it is the whole of what the
         // sweep looks at — no reading is consulted.
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS meterstore_subject_map_epoch
-                   ON meterstore_subject_map (epoch)"#,
+                   ON meterstore_subject_map (namespace, epoch)"#,
         )
-        .execute(&self.pool)
+        .execute(self.pool.as_ref())
         .await
         .map_err(pg)?;
 
-        // `UNIQUE (natural_id, epoch)` already indexes `natural_id` as its
-        // leading column, so enumerating a subject's epochs — which is what an
-        // Article 17 request and an Article 15 one both start with — is an index
-        // range scan and needs no index of its own.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS meterstore_erasures_history \
+             ON meterstore_erasures (namespace, erased_at DESC, id DESC)",
+        )
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(pg)?;
+
+        // The unique index already covers enumeration of a subject's epochs
+        // by namespace and natural identifier.
 
         // Registration checks this on every miss, so it must not be a scan.
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS meterstore_erasures_hmac
-                   ON meterstore_erasures (natural_id_hmac)
+                   ON meterstore_erasures (namespace, natural_id_hmac)
                 WHERE natural_id_hmac IS NOT NULL"#,
         )
-        .execute(&self.pool)
+        .execute(self.pool.as_ref())
         .await
         .map_err(pg)?;
 
@@ -924,30 +999,23 @@ impl SubjectRegistry {
         Ok(())
     }
 
-    /// Refuse a registry whose tables predate the columns this version writes.
-    ///
-    /// `CREATE TABLE IF NOT EXISTS` is idempotent and therefore silent: against a
-    /// database carrying an earlier shape of these tables it creates nothing and
-    /// reports success, and the first divergence surfaces as `column "trigger"
-    /// does not exist` at the first erasure — a compliance operation, from a
-    /// stack trace that says nothing about what to do.
-    ///
-    /// The crate is pre-1.0 and its schema changes in place rather than
-    /// through migrations, so the answer really is *drop these two tables and
-    /// call this again*. This is what says so, at the setup step where it can be
-    /// acted on rather than at the request it would otherwise fail.
-    ///
-    /// Columns only. A constraint added in a later version is not detected here,
-    /// which is the honest limit of a check this cheap.
+    /// Check required columns in the active schema. Constraints are not inspected.
     async fn check_schema(&self) -> Result<()> {
         for (table, expected) in [
             (
                 "meterstore_subject_map",
-                &["subject_ref", "natural_id", "epoch", "registered_at"][..],
+                &[
+                    "namespace",
+                    "subject_ref",
+                    "natural_id",
+                    "epoch",
+                    "registered_at",
+                ][..],
             ),
             (
                 "meterstore_erasures",
                 &[
+                    "namespace",
                     "id",
                     "subject_ref",
                     "erased_at",
@@ -971,7 +1039,7 @@ impl SubjectRegistry {
                   WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped",
             )
             .bind(table)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pool.as_ref())
             .await
             .map_err(pg)?;
 
@@ -983,13 +1051,10 @@ impl SubjectRegistry {
 
             if !missing.is_empty() {
                 return Err(Error::config(format!(
-                    "{table} is missing {missing:?}, so it was created by an earlier \
-                     version of this crate. The registry schema changes in place \
-                     rather than through migrations — the crate is pre-1.0 — so \
-                     drop `meterstore_subject_map` and `meterstore_erasures` and call \
-                     `create_tables` again. Both hold compliance state: the mapping is \
-                     rebuilt by re-registering, and the audit trail is not, so export \
-                     it first if this deployment has erased anything"
+                    "{table} is missing required columns {missing:?}. Verify the schema and search_path. \
+                     Preserve existing mappings, suppression records and audit history. \
+                     Re-registering subjects cannot restore their original references. \
+                     Use create_tables in an empty schema for a fresh deployment."
                 )));
             }
         }
@@ -1049,12 +1114,12 @@ impl SubjectRegistry {
         // there is nothing to lock — which is precisely the window `erase` would
         // otherwise slip through.
         let mut tx = self.pool.begin().await.map_err(pg)?;
-        lock_natural_id(&mut tx, natural_id).await?;
+        lock_natural_id(&self.namespace, &mut tx, natural_id).await?;
 
         // Re-read under the lock. An erasure that committed between the fast
         // path above and the lock leaves no mapping and a tombstone; one that
         // committed before it may have left neither.
-        if let Some(existing) = lookup_in(&mut tx, natural_id, epoch).await? {
+        if let Some(existing) = lookup_in(&self.namespace, &mut tx, natural_id, epoch).await? {
             tx.commit().await.map_err(pg)?;
             return Ok(existing);
         }
@@ -1074,14 +1139,15 @@ impl SubjectRegistry {
 
         let reference = SubjectRef::mint(epoch);
         let inserted = sqlx::query_scalar::<_, String>(
-            r#"INSERT INTO meterstore_subject_map (subject_ref, natural_id, epoch)
-               VALUES ($1, $2, $3)
-               ON CONFLICT (natural_id, epoch) DO UPDATE SET natural_id = EXCLUDED.natural_id
+            r#"INSERT INTO meterstore_subject_map (subject_ref, natural_id, epoch, namespace)
+               VALUES ($1, $2, $3, $4)
+               ON CONFLICT (namespace, natural_id, epoch) DO UPDATE SET natural_id = EXCLUDED.natural_id
                RETURNING subject_ref"#,
         )
         .bind(reference.as_str())
         .bind(natural_id)
         .bind(epoch)
+        .bind(&self.namespace)
         .fetch_one(&mut *tx)
         .await
         .map_err(pg)?;
@@ -1114,7 +1180,7 @@ impl SubjectRegistry {
         epoch: i32,
     ) -> Result<Option<SubjectRef>> {
         let mut conn = self.pool.acquire().await.map_err(pg)?;
-        lookup_in(&mut conn, natural_id, epoch).await
+        lookup_in(&self.namespace, &mut conn, natural_id, epoch).await
     }
 
     /// Every live mapping for a natural identifier, oldest epoch first.
@@ -1130,10 +1196,11 @@ impl SubjectRegistry {
     pub async fn registrations(&self, natural_id: &str) -> Result<Vec<SubjectRegistration>> {
         let rows = sqlx::query_as::<_, (String, i32, PgTimestamp)>(
             "SELECT subject_ref, epoch, registered_at FROM meterstore_subject_map \
-             WHERE natural_id = $1 ORDER BY epoch",
+             WHERE namespace = $2 AND natural_id = $1 ORDER BY epoch",
         )
         .bind(natural_id)
-        .fetch_all(&self.pool)
+        .bind(&self.namespace)
+        .fetch_all(self.pool.as_ref())
         .await
         .map_err(pg)?;
 
@@ -1188,10 +1255,11 @@ impl SubjectRegistry {
             return Ok(std::collections::HashSet::new());
         }
         let found = sqlx::query_scalar::<_, String>(
-            "SELECT subject_ref FROM meterstore_subject_map WHERE subject_ref = ANY($1)",
+            "SELECT subject_ref FROM meterstore_subject_map WHERE namespace = $2 AND subject_ref = ANY($1)",
         )
         .bind(references)
-        .fetch_all(&self.pool)
+        .bind(&self.namespace)
+        .fetch_all(self.pool.as_ref())
         .await
         .map_err(pg)?;
 
@@ -1203,10 +1271,11 @@ impl SubjectRegistry {
     /// `None` once erased — which is the whole point.
     pub async fn resolve(&self, subject: &SubjectRef) -> Result<Option<String>> {
         sqlx::query_scalar::<_, String>(
-            "SELECT natural_id FROM meterstore_subject_map WHERE subject_ref = $1",
+            "SELECT natural_id FROM meterstore_subject_map WHERE namespace = $2 AND subject_ref = $1",
         )
         .bind(subject.as_str())
-        .fetch_optional(&self.pool)
+        .bind(&self.namespace)
+        .fetch_optional(self.pool.as_ref())
         .await
         .map_err(pg)
     }
@@ -1214,9 +1283,8 @@ impl SubjectRegistry {
     /// Destroy the link between a reference and its subject — in **every**
     /// retention epoch that subject has.
     ///
-    /// The lake keeps every reading. What it loses is any way to attribute them
-    /// to a person, which is what Article 17 asks for and what leaves the
-    /// remaining series anonymous.
+    /// The lake keeps the readings. Other identifying joins remain the
+    /// deployment's responsibility.
     ///
     /// A reference names one collection year; an Article 17 request names a
     /// person. So this resolves the reference to its identifier and unlinks
@@ -1236,10 +1304,8 @@ impl SubjectRegistry {
     /// erased by a request, or never registered, is recorded as a repeat, and
     /// the record returned is the one the trail holds.
     ///
-    /// Irreversible by construction: the mapping row is deleted rather than
-    /// flagged, so there is no recovery path to disclose. The audit row that
-    /// replaces it records that erasure happened without recording whom it
-    /// concerned.
+    /// Deletes the live mapping. The audit row omits the natural identifier.
+    /// A backup taken before the deletion may still contain the mapping.
     pub async fn erase(
         &self,
         subject: &SubjectRef,
@@ -1272,6 +1338,7 @@ impl SubjectRegistry {
     /// no reference — [`ErasureRecord::subject`] is `None` — so a later
     /// [`register`](Self::register) of that identifier is refused.
     ///
+    /// If suppression already applies, the request returns its original audit rows.
     /// Without a key there is nothing to record against and nothing that could
     /// refuse the identifier later, so this returns empty and logs that it did.
     pub async fn erase_all(
@@ -1294,8 +1361,7 @@ impl SubjectRegistry {
     /// [`erase`](Self::erase) and [`erase_all`](Self::erase_all) in one
     /// transaction of this registry's own, saying what triggered it.
     ///
-    /// The trigger is a metric attribute and nothing else — the audit row is the
-    /// same either way, because `reason` is what a regulator reads. It exists
+    /// The trigger labels both the audit row and the metric. It exists
     /// because the two triggers have **opposite** readings: a flat `retention`
     /// series is a sweep that is not running, and a flat `request` series is an
     /// ordinary quarter. Summed into one counter, a deployment whose sweep had
@@ -1338,9 +1404,7 @@ impl SubjectRegistry {
         now: Timestamp,
         trigger: ErasureTrigger,
     ) -> Result<(Vec<ErasureRecord>, bool)> {
-        if reason.trim().is_empty() {
-            return Err(Error::config("erasure needs a reason for the audit trail"));
-        }
+        check_audit_context(reason, actor)?;
 
         let tx = conn;
 
@@ -1356,9 +1420,10 @@ impl SubjectRegistry {
                 Some(id.to_string())
             }
             Subject::Reference(reference) => sqlx::query_scalar::<_, String>(
-                "SELECT natural_id FROM meterstore_subject_map WHERE subject_ref = $1",
+                "SELECT natural_id FROM meterstore_subject_map WHERE namespace = $2 AND subject_ref = $1",
             )
             .bind(reference.as_str())
+            .bind(&self.namespace)
             .fetch_optional(&mut *tx)
             .await
             .map_err(pg)?,
@@ -1369,7 +1434,7 @@ impl SubjectRegistry {
         // mapping being destroyed — the one interleaving that ends with a live
         // mapping for a suppressed subject and nothing to report it.
         if let Some(id) = natural_id.as_deref() {
-            lock_natural_id(&mut *tx, id).await?;
+            lock_natural_id(&self.namespace, &mut *tx, id).await?;
         }
 
         // The tombstone has to be computed before the delete, because after it
@@ -1393,10 +1458,11 @@ impl SubjectRegistry {
         // impossible.
         let mut targets: Vec<SubjectRef> = match natural_id.as_deref() {
             Some(id) => sqlx::query_scalar::<_, String>(
-                "SELECT subject_ref FROM meterstore_subject_map WHERE natural_id = $1 \
+                "SELECT subject_ref FROM meterstore_subject_map WHERE namespace = $2 AND natural_id = $1 \
                  ORDER BY epoch FOR UPDATE",
             )
             .bind(id)
+            .bind(&self.namespace)
             .fetch_all(&mut *tx)
             .await
             .map_err(pg)?
@@ -1418,10 +1484,11 @@ impl SubjectRegistry {
         {
             let expired = sqlx::query_scalar::<_, PgTimestamp>(
                 "SELECT erased_at FROM meterstore_erasures \
-                  WHERE subject_ref = $1 AND trigger = $2",
+                  WHERE namespace = $3 AND subject_ref = $1 AND trigger = $2",
             )
             .bind(reference.as_str())
             .bind(ErasureTrigger::Retention.as_str())
+            .bind(&self.namespace)
             .fetch_optional(&mut *tx)
             .await
             .map_err(pg)?;
@@ -1439,19 +1506,22 @@ impl SubjectRegistry {
         // row would leave it unprovable.
         let mut deleted = 0;
         for target in &targets {
-            deleted += sqlx::query("DELETE FROM meterstore_subject_map WHERE subject_ref = $1")
-                .bind(target.as_str())
-                .execute(&mut *tx)
-                .await
-                .map_err(pg)?
-                .rows_affected();
+            deleted += sqlx::query(
+                "DELETE FROM meterstore_subject_map WHERE namespace = $2 AND subject_ref = $1",
+            )
+            .bind(target.as_str())
+            .bind(&self.namespace)
+            .execute(&mut *tx)
+            .await
+            .map_err(pg)?
+            .rows_affected();
         }
 
         // The deployment's cascades, in this transaction: a cascade that fails
         // fails the erasure, so the mapping and the application's rows go
         // together or not at all. Request-triggered only — see
         // `ErasureCascade`.
-        if trigger == ErasureTrigger::Request {
+        if deleted > 0 && trigger == ErasureTrigger::Request {
             for target in &targets {
                 for cascade in &self.cascades {
                     cascade.run(&mut *tx, target).await?;
@@ -1465,34 +1535,17 @@ impl SubjectRegistry {
         // the row as stored, so the return value and the trail never disagree.
         let mut records = Vec::with_capacity(targets.len());
         for target in targets {
-            #[allow(clippy::type_complexity)]
-            let (
-                erased_at,
-                stored_reason,
-                stored_actor,
-                stored_trigger,
-                lifted_at,
-                lifted_by,
-                lift_reason,
-            ): (
-                PgTimestamp,
-                String,
-                String,
-                String,
-                Option<PgTimestamp>,
-                Option<String>,
-                Option<String>,
-            ) = sqlx::query_as(
+            let row = sqlx::query_as::<_, AuditRow>(
                 r#"INSERT INTO meterstore_erasures
                        (subject_ref, erased_at, reason, actor, trigger, natural_id_hmac,
-                        hmac_key_id)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7)
-                   ON CONFLICT (subject_ref) DO UPDATE
+                        hmac_key_id, namespace)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                   ON CONFLICT (namespace, subject_ref) DO UPDATE
                        SET natural_id_hmac =
                            COALESCE(meterstore_erasures.natural_id_hmac, EXCLUDED.natural_id_hmac),
                            hmac_key_id =
                            COALESCE(meterstore_erasures.hmac_key_id, EXCLUDED.hmac_key_id)
-                   RETURNING erased_at, reason, actor, trigger,
+                   RETURNING namespace, subject_ref, erased_at, reason, actor, trigger,
                              lifted_at, lifted_by, lift_reason"#,
             )
             .bind(target.as_str())
@@ -1502,22 +1555,12 @@ impl SubjectRegistry {
             .bind(trigger.as_str())
             .bind(tombstone.as_deref())
             .bind(writing_key.as_deref())
+            .bind(&self.namespace)
             .fetch_one(&mut *tx)
             .await
             .map_err(pg)?;
 
-            records.push(ErasureRecord {
-                subject: Some(target),
-                erased_at: erased_at.0,
-                reason: stored_reason,
-                actor: stored_actor,
-                trigger: stored_trigger.parse()?,
-                lifted: lifted_at.map(|at| SuppressionLift {
-                    at: at.0,
-                    actor: lifted_by.unwrap_or_default(),
-                    reason: lift_reason.unwrap_or_default(),
-                }),
-            });
+            records.push(audit_record(row)?);
         }
 
         if records.is_empty() {
@@ -1527,39 +1570,47 @@ impl SubjectRegistry {
             // most once so a repeated request cannot grow the table.
             match &tombstone {
                 Some(hmac) => {
-                    sqlx::query(
-                        r#"INSERT INTO meterstore_erasures
-                               (subject_ref, erased_at, reason, actor, trigger,
-                                natural_id_hmac, hmac_key_id)
-                           SELECT NULL, $1, $2, $3, $4, $5, $7
-                            WHERE NOT EXISTS (
-                                      SELECT 1 FROM meterstore_erasures
-                                       WHERE natural_id_hmac = ANY($6))"#,
+                    // The natural-ID lock serialises requests and lifts. Return
+                    // the original evidence even for a tag made by a retired key.
+                    let existing = sqlx::query_as::<_, AuditRow>(
+                        r#"SELECT namespace, subject_ref, erased_at, reason, actor, trigger,
+                                  lifted_at, lifted_by, lift_reason
+                             FROM meterstore_erasures
+                            WHERE namespace = $1 AND natural_id_hmac = ANY($2)
+                            ORDER BY id"#,
                     )
-                    .bind(PgTimestamp(now))
-                    .bind(reason)
-                    .bind(actor)
-                    .bind(trigger.as_str())
-                    .bind(hmac.as_slice())
+                    .bind(&self.namespace)
                     .bind(&ring)
-                    .bind(writing_key.as_deref())
-                    .execute(&mut *tx)
+                    .fetch_all(&mut *tx)
                     .await
                     .map_err(pg)?;
 
-                    warn!(
-                        actor,
-                        "erasure requested for an identifier with no mapping: suppressed \
-                         so it cannot be registered later"
-                    );
-                    records.push(ErasureRecord {
-                        subject: None,
-                        erased_at: now,
-                        reason: reason.to_string(),
-                        actor: actor.to_string(),
-                        trigger,
-                        lifted: None,
-                    });
+                    if existing.is_empty() {
+                        let row = sqlx::query_as::<_, AuditRow>(
+                            r#"INSERT INTO meterstore_erasures
+                                   (namespace, erased_at, reason, actor, trigger,
+                                    natural_id_hmac, hmac_key_id)
+                               VALUES ($1, $2, $3, $4, $5, $6, $7)
+                               RETURNING namespace, subject_ref, erased_at, reason, actor, trigger,
+                                         lifted_at, lifted_by, lift_reason"#,
+                        )
+                        .bind(&self.namespace)
+                        .bind(PgTimestamp(now))
+                        .bind(reason)
+                        .bind(actor)
+                        .bind(trigger.as_str())
+                        .bind(hmac.as_slice())
+                        .bind(writing_key.as_deref())
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(pg)?;
+                        records.push(audit_record(row)?);
+                    } else {
+                        records = existing
+                            .into_iter()
+                            .map(audit_record)
+                            .collect::<Result<_>>()?;
+                    }
                 }
                 None => warn!(
                     actor,
@@ -1581,50 +1632,36 @@ impl SubjectRegistry {
         Ok((records, deleted > 0))
     }
 
-    /// The § 60 Abs. 6 sweep: destroy every linkage whose collection year ended
-    /// before `cutoff`.
+    /// Count mappings eligible for expiry in this namespace in one statement.
+    /// No identifiers are returned. This snapshot reserves nothing. Concurrent
+    /// registrations or deletions can change the eventual sweep count.
+    pub async fn preview_mapping_expiry(&self, cutoff: Timestamp) -> Result<MappingExpiryPreview> {
+        let counts = sqlx::query_as::<_, (i32, i64)>(
+            "SELECT epoch, count(*) FROM meterstore_subject_map
+             WHERE namespace = $1 AND epoch < $2 GROUP BY epoch",
+        )
+        .bind(&self.namespace)
+        .bind(sweep_boundary(cutoff))
+        .fetch_all(self.pool.as_ref())
+        .await
+        .map_err(pg)?;
+        Ok(MappingExpiryPreview {
+            namespace: self.namespace.clone(),
+            cutoff,
+            epochs: counts
+                .into_iter()
+                .map(|(year, count)| (year, count as u64))
+                .collect(),
+        })
+    }
+
+    /// Unlink mappings whose collection year ends before the cutoff.
+    /// The cutoff cannot exceed the supplied execution time. Both reason
+    /// and actor must be nonblank. No readings are inspected or deleted.
     ///
-    /// # This looks at no readings at all
-    ///
-    /// The duty is on *"der jeweilige Messwert"* — a value's own collection
-    /// year — so what comes due is a `(subject, epoch)` pair, and the epoch is
-    /// recorded on the mapping row. The sweep is therefore pure registry
-    /// maintenance: one `DELETE … WHERE epoch < …` against an indexed column,
-    /// with no scan of any table, no dependence on which rows a session can see,
-    /// and no way for a restricted read mode to make it destroy a live subject.
-    ///
-    /// An earlier design keyed it to the *latest* reading a subject explained.
-    /// That was wrong in both directions at once: a subject still being metered
-    /// kept its decade-old values attributable for as long as it stayed
-    /// connected, and the cutoff came from a query — so a sweep run through a
-    /// session that could not see the hot window would find a live customer's
-    /// last reading years old and erase it, irreversibly.
-    ///
-    /// Idempotent and **resumable**: an epoch already erased has no mapping row
-    /// left to delete, so a re-run writes no second audit row and counts
-    /// nothing — and an interrupted sweep is completed by running it again.
-    ///
-    /// # Why this is batched, and why it does not return the references
-    ///
-    /// This is the only operation in the crate whose row count is unbounded by
-    /// construction: a deployment's whole 2021 comes due on one January morning,
-    /// which at a metering operator's scale is millions of mapping rows. It ran
-    /// as a single `DELETE … RETURNING` inside one transaction, materialised
-    /// every reference, and built one [`ErasureRecord`] per row — against a
-    /// memory budget the rest of the crate holds *by construction* rather than by
-    /// tuning, and inside the maintenance cycle that is otherwise bounded so a
-    /// store which has been down for a month catches up over several cycles.
-    ///
-    /// So it deletes in bounded batches, each its own transaction.
-    /// Peak memory is the batch, the lock is held for a batch, and a crash
-    /// leaves the epochs already swept durably swept.
-    ///
-    /// It returns a **summary** rather than the references, because the audit
-    /// trail this sweep writes is durable in `meterstore_erasures` before the
-    /// call returns: handing back a row per erasure duplicated durable state
-    /// into an unbounded `Vec` that the caller almost always only counted.
-    /// [`SubjectRegistry::erasures`] reads the trail, with the limit this
-    /// deliberately no longer needs.
+    /// Each bounded batch commits its audit rows with the deletion. Rerun
+    /// after interruption to finish the remaining mappings. The summary
+    /// counts this invocation. Read [`Self::erasures`] for individual records.
     pub async fn expire_epochs_before(
         &self,
         cutoff: Timestamp,
@@ -1632,15 +1669,18 @@ impl SubjectRegistry {
         actor: &str,
         now: Timestamp,
     ) -> Result<SweepOutcome> {
-        if reason.trim().is_empty() {
-            return Err(Error::config("erasure needs a reason for the audit trail"));
+        check_audit_context(reason, actor)?;
+        if cutoff > now {
+            return Err(Error::config(
+                "mapping expiry cutoff exceeds the execution time",
+            ));
         }
         // An epoch is due once the whole year is behind the cutoff: the year
         // containing the cutoff still holds values inside their period.
         let due_before = sweep_boundary(cutoff);
 
         let mut swept = SweepOutcome {
-            subjects: 0,
+            mappings: 0,
             epochs: Vec::new(),
             batches: 0,
             swept_at: now,
@@ -1657,13 +1697,14 @@ impl SubjectRegistry {
                 r#"DELETE FROM meterstore_subject_map
                     WHERE ctid IN (
                         SELECT ctid FROM meterstore_subject_map
-                         WHERE epoch < $1
+                         WHERE namespace = $3 AND epoch < $1
                          LIMIT $2
                     )
                 RETURNING subject_ref, epoch"#,
             )
             .bind(due_before)
             .bind(SWEEP_BATCH)
+            .bind(&self.namespace)
             .fetch_all(&mut *tx)
             .await
             .map_err(pg)?;
@@ -1685,15 +1726,16 @@ impl SubjectRegistry {
                 .collect();
             sqlx::query(
                 r#"INSERT INTO meterstore_erasures
-                       (subject_ref, erased_at, reason, actor, trigger, natural_id_hmac)
-                   SELECT reference, $2, $3, $4, 'retention', NULL
+                       (subject_ref, erased_at, reason, actor, trigger, natural_id_hmac, namespace)
+                   SELECT reference, $2, $3, $4, 'retention', NULL, $5
                      FROM unnest($1::text[]) AS reference
-                   ON CONFLICT (subject_ref) DO NOTHING"#,
+                   ON CONFLICT (namespace, subject_ref) DO NOTHING"#,
             )
             .bind(&refs)
             .bind(PgTimestamp(now))
             .bind(reason)
             .bind(actor)
+            .bind(&self.namespace)
             .execute(&mut *tx)
             .await
             .map_err(pg)?;
@@ -1701,7 +1743,7 @@ impl SubjectRegistry {
 
             let count = due.len();
             epochs.extend(due.into_iter().map(|(_, epoch)| epoch));
-            swept.subjects += count as u64;
+            swept.mappings += count as u64;
             swept.batches += 1;
 
             // Report per batch rather than once at the end, so an interrupted
@@ -1717,9 +1759,9 @@ impl SubjectRegistry {
         }
 
         swept.epochs = epochs.into_iter().collect();
-        if swept.subjects > 0 {
+        if swept.mappings > 0 {
             warn!(
-                subjects = swept.subjects,
+                mappings = swept.mappings,
                 batches = swept.batches,
                 epochs = ?swept.epochs,
                 %cutoff,
@@ -1771,12 +1813,7 @@ impl SubjectRegistry {
         actor: &str,
         now: Timestamp,
     ) -> Result<bool> {
-        if reason.trim().is_empty() {
-            return Err(Error::config(
-                "lifting a suppression needs a reason: it reverses a compliance \
-                 action and must not be an anonymous edit",
-            ));
-        }
+        check_audit_context(reason, actor)?;
         let tombstones = self.tombstones(natural_id);
         if tombstones.is_empty() {
             return Err(Error::config(
@@ -1784,6 +1821,8 @@ impl SubjectRegistry {
             ));
         }
 
+        let mut tx = self.pool.begin().await.map_err(pg)?;
+        lock_natural_id(&self.namespace, &mut tx, natural_id).await?;
         let lifted = sqlx::query(
             r#"UPDATE meterstore_erasures
                   SET natural_id_hmac = NULL,
@@ -1791,17 +1830,19 @@ impl SubjectRegistry {
                       lifted_at       = $2,
                       lifted_by       = $3,
                       lift_reason     = $4
-                WHERE natural_id_hmac = ANY($1)"#,
+                WHERE namespace = $5 AND natural_id_hmac = ANY($1)"#,
         )
         .bind(&tombstones)
         .bind(PgTimestamp(now))
         .bind(actor)
         .bind(reason)
-        .execute(&self.pool)
+        .bind(&self.namespace)
+        .execute(&mut *tx)
         .await
         .map_err(pg)?
         .rows_affected();
 
+        tx.commit().await.map_err(pg)?;
         if lifted > 0 {
             warn!(actor, reason, rows = lifted, "erasure suppression lifted");
         }
@@ -1811,15 +1852,16 @@ impl SubjectRegistry {
     /// Whether a reference has been erased.
     pub async fn is_erased(&self, subject: &SubjectRef) -> Result<bool> {
         sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM meterstore_erasures WHERE subject_ref = $1)",
+            "SELECT EXISTS (SELECT 1 FROM meterstore_erasures WHERE namespace = $2 AND subject_ref = $1)",
         )
         .bind(subject.as_str())
-        .fetch_one(&self.pool)
+        .bind(&self.namespace)
+        .fetch_one(self.pool.as_ref())
         .await
         .map_err(pg)
     }
 
-    /// The audit trail.
+    /// The audit trail for this namespace. The namespace filter precedes ordering and limiting.
     ///
     /// Most recent first, narrowed by [`ErasureQuery`]. A record whose
     /// [`subject`](ErasureRecord::subject) is `None` is a pre-emptive
@@ -1831,23 +1873,12 @@ impl SubjectRegistry {
         // Bound positionally with `IS NULL OR` rather than by assembling a
         // predicate, so the statement text is fixed and every caller value stays
         // a parameter. The planner sees through the constant-null tests.
-        let rows = sqlx::query_as::<
-            _,
-            (
-                Option<String>,
-                PgTimestamp,
-                String,
-                String,
-                String,
-                Option<PgTimestamp>,
-                Option<String>,
-                Option<String>,
-            ),
-        >(
-            r#"SELECT subject_ref, erased_at, reason, actor, trigger,
+        let rows = sqlx::query_as::<_, AuditRow>(
+            r#"SELECT namespace, subject_ref, erased_at, reason, actor, trigger,
                       lifted_at, lifted_by, lift_reason
                  FROM meterstore_erasures
-                WHERE ($1::timestamptz IS NULL OR erased_at >= $1)
+                WHERE namespace = $5
+                  AND ($1::timestamptz IS NULL OR erased_at >= $1)
                   AND ($2::timestamptz IS NULL OR erased_at <  $2)
                   AND ($3::text        IS NULL OR trigger    = $3)
                 ORDER BY erased_at DESC, id DESC
@@ -1857,40 +1888,12 @@ impl SubjectRegistry {
         .bind(query.until.map(PgTimestamp))
         .bind(query.trigger.map(ErasureTrigger::as_str))
         .bind(query.limit)
-        .fetch_all(&self.pool)
+        .bind(&self.namespace)
+        .fetch_all(self.pool.as_ref())
         .await
         .map_err(pg)?;
 
-        rows.into_iter()
-            .map(
-                |(
-                    subject,
-                    erased_at,
-                    reason,
-                    actor,
-                    trigger,
-                    lifted_at,
-                    lifted_by,
-                    lift_reason,
-                )| {
-                    Ok(ErasureRecord {
-                        subject: subject.map(SubjectRef::new).transpose()?,
-                        erased_at: erased_at.0,
-                        reason,
-                        actor,
-                        trigger: trigger.parse()?,
-                        // All three columns move together — a database
-                        // constraint says so — so one being present is enough
-                        // to read the other two.
-                        lifted: lifted_at.map(|at| SuppressionLift {
-                            at: at.0,
-                            actor: lifted_by.unwrap_or_default(),
-                            reason: lift_reason.unwrap_or_default(),
-                        }),
-                    })
-                },
-            )
-            .collect()
+        rows.into_iter().map(audit_record).collect()
     }
 }
 
@@ -1929,6 +1932,24 @@ pub struct ErasureQuery {
 /// `meterstore_subject_map` is never held long and peak memory is a batch.
 const SWEEP_BATCH: i64 = 10_000;
 
+/// Aggregate mapping counts for one registry at query time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappingExpiryPreview {
+    /// Registry namespace used by the aggregate.
+    pub namespace: String,
+    /// Exclusive boundary supplied by the caller.
+    pub cutoff: Timestamp,
+    /// Eligible mappings by collection year, in ascending order.
+    pub epochs: std::collections::BTreeMap<i32, u64>,
+}
+
+impl MappingExpiryPreview {
+    /// Total eligible mappings. One person can account for several epochs.
+    pub fn mappings(&self) -> u64 {
+        self.epochs.values().sum()
+    }
+}
+
 /// What a retention sweep destroyed.
 ///
 /// A summary rather than a row per subject. The sweep writes its audit trail to
@@ -1942,7 +1963,7 @@ const SWEEP_BATCH: i64 = 10_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SweepOutcome {
     /// How many `(subject, epoch)` linkages were destroyed.
-    pub subjects: u64,
+    pub mappings: u64,
     /// The collection years swept, ascending. Bounded by the number of calendar
     /// years past the ceiling, not by the number of subjects.
     pub epochs: Vec<i32>,
@@ -1962,7 +1983,7 @@ impl SweepOutcome {
     /// Whether the sweep found nothing due.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.subjects == 0
+        self.mappings == 0
     }
 }
 
@@ -2066,39 +2087,17 @@ pub(crate) enum Subject<'a> {
 
 /// When personal metering values stop being personal.
 ///
-/// Two shapes, because § 60 Abs. 6 MsbG has two triggers and only one of them is
-/// a clock. The Messstellenbetreiber must erase or anonymise personenbezogene
-/// Messwerte *as soon as* storing them is no longer necessary, *"spätestens
-/// jedoch nach drei Jahren ab dem Schluss des Kalenderjahres, in dem der
-/// jeweilige Messwert erhoben wurde"*. Three years is the **ceiling**; the
-/// operative trigger is earlier and is a business decision.
-///
-/// A policy turns the instant a sweep runs at into the cutoff it applies to the
-/// **collection year on each mapping row** — no reading is consulted, so what
-/// comes due is a calendar fact. See
-/// [`MeterCatalog::anonymise_before`](crate::MeterCatalog::anonymise_before).
+/// Both policies select whole collection years. The operator chooses the
+/// applicable policy and time basis [MsbG § 60 Abs. 6]. See
+/// [`MeterCatalog::expire_mappings_before`](crate::MeterCatalog::expire_mappings_before).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Retention {
-    /// The statutory shape: `years` full calendar years after the end of the one
-    /// a value was collected in.
-    ///
-    /// **Not `now - years`**, which is the tempting spelling and is wrong by up
-    /// to a year in the direction that erases data still within its period. The
-    /// deadline for a value collected on 2 January 2025 is 31 December 2028, not
-    /// 2 January 2028, because the clock starts at the *Schluss des
-    /// Kalenderjahres*. The year is Berlin's, because the statute is.
+    /// Full calendar years after the collection year. With three years,
+    /// 2025 mappings become eligible at the start of 2029 in Berlin.
     CalendarYears(u32),
-    /// A rolling window — the earlier *"nicht mehr erforderlich"* trigger, where
-    /// a deployment has decided what that means.
-    ///
-    /// # It expires whole years, and a window shorter than one is not what it looks like
-    ///
-    /// The sweep deletes mapping rows by `epoch`, and an epoch is a **year** —
-    /// that is [`retention_epoch`], and it is a year on purpose, because § 60
-    /// Abs. 6's clock starts at the *Schluss des Kalenderjahres*. So this window
-    /// does not select values by age; it selects the **calendar years that ended
-    /// more than `window` ago**, and everything inside the current year and the
-    /// most recent complete one stays whatever the window says:
+    /// Select years that ended at least this duration ago. Scheduled
+    /// expiry rejects negative durations. A 30-day window can retain
+    /// individual mappings much longer than 30 days.
     ///
     /// ```rust
     /// use meterstore::Retention;
@@ -2111,18 +2110,6 @@ pub enum Retention {
     /// assert_eq!(cutoff, ts("2027-12-16T00:00Z"));
     /// ```
     ///
-    /// The error is always in the direction that **keeps** data — nothing is ever
-    /// erased before `window` has elapsed, which is the half that matters for an
-    /// irreversible operation. But a deployment that sets `Rolling(30 days)`
-    /// expecting a thirty-day linkage lifetime does not get one, and nothing at
-    /// runtime will say so.
-    ///
-    /// Reaching below the year needs a finer column on the mapping row than the
-    /// one § 60 Abs. 6 is written in. For a genuine sub-year policy, erase by
-    /// request ([`SubjectRegistry::erase`]) on the deployment's own schedule
-    /// instead.
-    ///
-    /// [`SubjectRegistry::erase`]: crate::erasure::SubjectRegistry::erase
     Rolling(jiff::SignedDuration),
 }
 
@@ -2269,6 +2256,27 @@ fn sweep_boundary(cutoff: Timestamp) -> i32 {
     berlin_year(cutoff)
 }
 
+pub(crate) fn check_audit_context(reason: &str, actor: &str) -> Result<()> {
+    if reason.trim().is_empty() {
+        return Err(Error::config("erasure needs a reason for the audit trail"));
+    }
+    if actor.trim().is_empty() {
+        return Err(Error::config(
+            "erasure needs a nonblank actor for the audit trail",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_namespace(namespace: &str) -> Result<()> {
+    if namespace.trim().is_empty() || namespace.chars().any(char::is_control) {
+        return Err(Error::config(
+            "registry namespace must be nonblank and contain no control characters",
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse an identifier that names nobody.
 fn check_natural_id(natural_id: &str) -> Result<()> {
     if natural_id.trim().is_empty() {
@@ -2282,15 +2290,17 @@ fn check_natural_id(natural_id: &str) -> Result<()> {
 /// Shared so the pooled read and the read inside a registration's transaction
 /// cannot drift apart.
 async fn lookup_in(
+    namespace: &str,
     conn: &mut sqlx::PgConnection,
     natural_id: &str,
     epoch: i32,
 ) -> Result<Option<SubjectRef>> {
     let found = sqlx::query_scalar::<_, String>(
-        "SELECT subject_ref FROM meterstore_subject_map WHERE natural_id = $1 AND epoch = $2",
+        "SELECT subject_ref FROM meterstore_subject_map WHERE namespace = $3 AND natural_id = $1 AND epoch = $2",
     )
     .bind(natural_id)
     .bind(epoch)
+    .bind(namespace)
     .fetch_optional(conn)
     .await
     .map_err(pg)?;
@@ -2310,14 +2320,22 @@ async fn lookup_in(
 /// exist first, released by commit or rollback either way. Both paths take it
 /// **before** any row lock so the order is total and they cannot deadlock.
 ///
-/// The key is the first 64 bits of SHA-256 over the identifier rather than
+/// The key is the first 64 bits of SHA-256 over the namespace and identifier rather than
 /// PostgreSQL's `hashtext`, which is an internal function with no compatibility
 /// promise. A collision costs two unrelated identifiers a moment of serialised
 /// registration and nothing else.
-async fn lock_natural_id(conn: &mut sqlx::PgConnection, natural_id: &str) -> Result<()> {
+async fn lock_natural_id(
+    namespace: &str,
+    conn: &mut sqlx::PgConnection,
+    natural_id: &str,
+) -> Result<()> {
     use sha2::{Digest, Sha256};
 
-    let digest = Sha256::digest(natural_id.as_bytes());
+    let digest = Sha256::new()
+        .chain_update(namespace)
+        .chain_update([0])
+        .chain_update(natural_id)
+        .finalize();
     let key = i64::from_be_bytes(digest[..8].try_into().expect("SHA-256 gives 32 bytes"));
 
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -2332,12 +2350,14 @@ async fn lock_natural_id(conn: &mut sqlx::PgConnection, natural_id: &str) -> Res
 ///
 /// The tombstone primitive, shared by the writing key and every retired one so a
 /// tag written under a key is recognised by the same computation that wrote it.
-fn mac(key: &[u8], natural_id: &str) -> Vec<u8> {
+fn mac(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 
     let mut mac = <Hmac<Sha256>>::new_from_slice(key).expect("HMAC accepts keys of any length");
-    mac.update(natural_id.as_bytes());
+    for part in parts {
+        mac.update(part);
+    }
     mac.finalize().into_bytes().to_vec()
 }
 
@@ -2368,7 +2388,7 @@ const KEY_ID_BYTES: usize = 8;
 /// Marktlokations-ID. Both arguments rest on [`MIN_ERASURE_SECRET_BYTES`] of
 /// real entropy, which is what the length floor is there to ask for.
 fn key_id(key: &[u8]) -> Vec<u8> {
-    mac(key, KEY_ID_DOMAIN)[..KEY_ID_BYTES].to_vec()
+    mac(key, &[KEY_ID_DOMAIN.as_bytes()])[..KEY_ID_BYTES].to_vec()
 }
 
 /// Lowercase hex, without pulling in a dependency for sixteen characters.
@@ -2833,6 +2853,7 @@ mod tests {
         // The audit trail outlives the mapping, so anything personal in it would
         // survive the erasure it documents.
         let record = ErasureRecord {
+            namespace: "default".into(),
             subject: Some(SubjectRef::mint(2026)),
             erased_at: Timestamp::UNIX_EPOCH,
             reason: "DSAR-2026-0042".to_string(),

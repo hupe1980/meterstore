@@ -75,8 +75,8 @@ fn the_handles_a_caller_holds_stay_the_size_they_are() {
     // One job each, and the number is the evidence. `MeterStore` reads and
     // writes readings; `StoreAdmin` runs the deployment's operations against a
     // table; `MeterCatalog` is the deployment, which is why the subject API —
-    // one map for the whole of it — lives there and has no per-table form.
-    let expected = [("MeterStore", 33), ("StoreAdmin", 17), ("MeterCatalog", 32)];
+    // including preview and expiry for its shared registry — lives there.
+    let expected = [("MeterStore", 33), ("StoreAdmin", 17), ("MeterCatalog", 33)];
 
     let counts = public_methods();
     let mut wrong = Vec::new();
@@ -92,7 +92,7 @@ fn the_handles_a_caller_holds_stay_the_size_they_are() {
         "a caller-facing handle changed size:\n{}\n\
          If the method belongs here, update the number. If it is a deployment \
          operation, it belongs on `StoreAdmin`; if it is about subjects, the map \
-         is deployment-wide and it belongs on `MeterCatalog`.",
+         can span tables and it belongs on `MeterCatalog`.",
         wrong.join("\n")
     );
 }

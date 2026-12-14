@@ -5,8 +5,7 @@ default_language = "en"
 
 compile_sass = false
 build_search_index = false
-generate_feeds = true
-feed_filenames = ["atom.xml"]
+generate_feeds = false
 
 # Internal links are checked at build time, so a rename cannot quietly leave a
 # 404 behind. External links are not: a third party being down should not fail
@@ -30,4 +29,4 @@ crate = "https://crates.io/crates/meterstore"
 api_docs = "https://docs.rs/meterstore"
 # Shown in the footer and in structured data.
 author = "Frank Hübner"
-tagline = "Tiered storage for German metering time series"
+tagline = "Rust storage for German metering time series"

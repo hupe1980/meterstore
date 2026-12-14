@@ -1,9 +1,6 @@
-//! Article 17 erasure against real PostgreSQL.
-//!
-//! The lake keeps every reading; what erasure destroys is the ability to
-//! attribute them to a person. These tests pin that the destruction is real,
-//! irreversible, and provable — the three conditions regulators attach to
-//! accepting anything short of physically deleting the rows.
+//! Registry unlinking against PostgreSQL. Readings keep their location
+//! identifiers. These tests cover mapping removal, suppression and evidence
+//! within the configured registry.
 
 // Real infrastructure, so the fixtures live behind `testkit` like every other
 // suite that needs them: `testkit::postgres` is what shares one container
@@ -1083,8 +1080,8 @@ async fn a_tombstone_cannot_be_written_without_naming_its_key() {
 
     let half = sqlx::query(
         "INSERT INTO meterstore_erasures \
-             (subject_ref, erased_at, reason, actor, trigger, natural_id_hmac, hmac_key_id) \
-         VALUES ($1, now(), 'r', 'a', 'request', $2, NULL)",
+             (namespace, subject_ref, erased_at, reason, actor, trigger, natural_id_hmac, hmac_key_id) \
+         VALUES ('default', $1, now(), 'r', 'a', 'request', $2, NULL)",
     )
     .bind("s2026_0123456789abcdef0123456789abcdef")
     .bind(vec![1u8; 32])
@@ -1096,8 +1093,8 @@ async fn a_tombstone_cannot_be_written_without_naming_its_key() {
     // ordinary case.
     sqlx::query(
         "INSERT INTO meterstore_erasures \
-             (subject_ref, erased_at, reason, actor, trigger, natural_id_hmac, hmac_key_id) \
-         VALUES ($1, now(), 'r', 'a', 'request', $2, $3)",
+             (namespace, subject_ref, erased_at, reason, actor, trigger, natural_id_hmac, hmac_key_id) \
+         VALUES ('default', $1, now(), 'r', 'a', 'request', $2, $3)",
     )
     .bind("s2026_0123456789abcdef0123456789abcdef")
     .bind(vec![1u8; 32])
@@ -1118,8 +1115,8 @@ async fn the_mapping_row_cannot_disagree_with_the_reference_about_its_epoch() {
     r.create_tables().await.expect("tables");
 
     let refused = sqlx::query(
-        "INSERT INTO meterstore_subject_map (subject_ref, natural_id, epoch) \
-         VALUES ($1, $2, $3)",
+        "INSERT INTO meterstore_subject_map (namespace, subject_ref, natural_id, epoch) \
+         VALUES ('default', $1, $2, $3)",
     )
     .bind("s2026_0123456789abcdef0123456789abcdef")
     .bind("customer-4821")
@@ -1135,8 +1132,8 @@ async fn the_mapping_row_cannot_disagree_with_the_reference_about_its_epoch() {
     // And the agreeing row goes in, so the constraint has not swallowed the
     // ordinary case.
     sqlx::query(
-        "INSERT INTO meterstore_subject_map (subject_ref, natural_id, epoch) \
-         VALUES ($1, $2, $3)",
+        "INSERT INTO meterstore_subject_map (namespace, subject_ref, natural_id, epoch) \
+         VALUES ('default', $1, $2, $3)",
     )
     .bind("s2022_0123456789abcdef0123456789abcdef")
     .bind("customer-4821")
@@ -1147,12 +1144,8 @@ async fn the_mapping_row_cannot_disagree_with_the_reference_about_its_epoch() {
 }
 
 #[tokio::test]
-async fn a_registry_carrying_an_earlier_schema_says_so_at_setup() {
-    // `CREATE TABLE IF NOT EXISTS` is silent against a database holding an
-    // earlier shape of these tables: it creates nothing, reports success, and
-    // the divergence surfaces as `column "trigger" does not exist` at the first
-    // erasure — a compliance operation, from an error that says nothing about
-    // what to do.
+async fn incompatible_registry_setup_reports_missing_columns_and_protects_existing_state() {
+    // Re-registration cannot reproduce the references held in existing readings.
     let (pool, database) = pool().await;
     sqlx::query(
         "CREATE TABLE meterstore_erasures (
@@ -1164,7 +1157,7 @@ async fn a_registry_carrying_an_earlier_schema_says_so_at_setup() {
     )
     .execute(&pool)
     .await
-    .expect("a table of the shape an earlier version created");
+    .expect("registry missing required columns");
 
     let err = SubjectRegistry::new(database)
         .create_tables()
@@ -1174,9 +1167,9 @@ async fn a_registry_carrying_an_earlier_schema_says_so_at_setup() {
 
     assert!(err.contains("meterstore_erasures"), "{err}");
     assert!(err.contains("trigger"), "{err}");
-    // And it says what to do about it, which is the whole point of catching it
-    // here rather than at the first request.
-    assert!(err.contains("drop"), "{err}");
+    assert!(err.contains("namespace"), "{err}");
+    assert!(err.contains("Preserve existing mappings"), "{err}");
+    assert!(!err.to_lowercase().contains("drop"), "{err}");
 }
 
 #[tokio::test]
@@ -1253,4 +1246,239 @@ async fn a_repeated_request_returns_the_record_the_trail_holds() {
     let trail = r.erasures(&ErasureQuery::new()).await.unwrap();
     assert_eq!(repeat, trail, "the return value and the trail disagree");
     assert_eq!(repeat[0].erased_at, ts("2026-07-28T09:00Z"));
+}
+
+#[tokio::test]
+async fn namespaces_isolate_registry_operations() {
+    let (sql, db) = pool().await;
+    let base = SubjectRegistry::with_erasure_secret(db.clone(), SECRET).unwrap();
+    base.create_tables().await.unwrap();
+    for invalid in ["", " ", "north\0south", "north\n"] {
+        assert!(base.clone().with_namespace(invalid).is_err());
+    }
+    let a = base.clone().with_namespace("north").unwrap();
+    let b = base.clone().with_namespace("south").unwrap();
+    let early = ts("2026-07-01T00:00Z");
+    let late = ts("2026-08-01T00:00Z");
+    let x = a.register_in_epoch("same", 2024).await.unwrap();
+    let y = b.register_in_epoch("same", 2024).await.unwrap();
+    assert_ne!(x, y);
+    assert_eq!(a.resolve(&y).await.unwrap(), None);
+    assert!(a.resolvable(&[y.as_str().into()]).await.unwrap().is_empty());
+    assert_eq!(a.references("same").await.unwrap(), vec![x.clone()]);
+
+    // A local request naming an unknown token cannot authorize a cascade.
+    let guarded = a.clone().with_cascade(
+        ErasureCascade::new("DELETE FROM missing_application_table WHERE subject_ref = $1")
+            .unwrap(),
+    );
+    guarded.erase(&y, "foreign", "a", early).await.unwrap();
+    assert!(!b.is_erased(&y).await.unwrap());
+    assert_eq!(b.resolve(&y).await.unwrap().as_deref(), Some("same"));
+    let swept = a
+        .expire_epochs_before(early, "expiry", "a", early)
+        .await
+        .unwrap();
+    assert_eq!(swept.mappings, 1);
+    assert!(a.is_erased(&x).await.unwrap());
+    let expiry = ErasureQuery::new().trigger(ErasureTrigger::Retention);
+    assert_eq!(
+        a.erasures(&expiry).await.unwrap()[0].subject.as_ref(),
+        Some(&x)
+    );
+    assert!(b.erasures(&expiry).await.unwrap().is_empty());
+    assert_eq!(b.epochs("same").await.unwrap(), vec![2024]);
+    let row = b.erase(&y, "local", "b", late).await.unwrap();
+    assert_eq!(row[0].reason, "local");
+    assert_eq!(row[0].namespace, "south");
+    assert!(!a.is_suppressed("same").await.unwrap());
+
+    let first = a.erase_all("pending", "first", "a", early).await.unwrap();
+    assert!(first[0].subject.is_none());
+    assert!(!b.is_suppressed("pending").await.unwrap());
+    b.erase_all("pending", "second", "b", late).await.unwrap();
+    let tags: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT natural_id_hmac) FROM meterstore_erasures WHERE subject_ref IS NULL",
+    )
+    .fetch_one(&sql)
+    .await
+    .unwrap();
+    assert_eq!(tags, 2);
+
+    let new_key = [7u8; 32];
+    let rotated = SubjectRegistry::with_erasure_keys(db.clone(), &[&new_key, SECRET])
+        .unwrap()
+        .with_namespace("north")
+        .unwrap();
+    let repeat = rotated
+        .erase_all("pending", "repeat", "a", late)
+        .await
+        .unwrap();
+    assert_eq!(repeat, first);
+    let q = ErasureQuery::new()
+        .trigger(ErasureTrigger::Request)
+        .limit(1);
+    assert_eq!(rotated.erasures(&q).await.unwrap(), first);
+    assert!(base.erasures(&q).await.unwrap().is_empty());
+    assert_eq!(b.erasures(&q).await.unwrap()[0].reason, "second");
+    let missing = SubjectRegistry::new(db).with_namespace("north").unwrap();
+    assert_eq!(
+        missing.orphaned_suppressions().await.unwrap()[0].suppressions,
+        1
+    );
+    assert!(
+        rotated
+            .lift_suppression("pending", "approved", "a", late)
+            .await
+            .unwrap()
+    );
+    assert!(missing.orphaned_suppressions().await.unwrap().is_empty());
+    assert!(rotated.erasures(&q).await.unwrap()[0].lifted.is_some());
+    assert!(b.erasures(&q).await.unwrap()[0].lifted.is_none());
+    assert!(b.is_suppressed("pending").await.unwrap());
+    let fresh = rotated.register_in_epoch("pending", 2026).await.unwrap();
+    rotated.erase(&fresh, "rotated", "a", late).await.unwrap();
+    assert_eq!(rotated.erasures(&q).await.unwrap()[0].reason, "rotated");
+    assert_eq!(b.erasures(&q).await.unwrap()[0].reason, "second");
+}
+
+#[tokio::test]
+async fn dedicated_schemas_each_have_an_independent_default_namespace() {
+    let url = meterstore::testkit::postgres::fresh_database()
+        .await
+        .unwrap();
+    let sql = PgPool::connect(&url).await.unwrap();
+    sqlx::query("CREATE SCHEMA north")
+        .execute(&sql)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA south")
+        .execute(&sql)
+        .await
+        .unwrap();
+    let north = meterstore::Database::connect(&format!("{url}&options=-csearch_path%3Dnorth"))
+        .await
+        .unwrap();
+    let south = meterstore::Database::connect(&format!("{url}&options=-csearch_path%3Dsouth"))
+        .await
+        .unwrap();
+    let a = SubjectRegistry::with_erasure_secret(north, SECRET).unwrap();
+    let b = SubjectRegistry::with_erasure_secret(south, SECRET).unwrap();
+    a.create_tables().await.unwrap();
+    b.create_tables().await.unwrap();
+    let erased = a
+        .erase_all("pending", "request", "north", IN_2026)
+        .await
+        .unwrap();
+    assert_eq!(erased[0].namespace, "default");
+    assert_eq!(a.erasures(&ErasureQuery::new()).await.unwrap(), erased);
+    assert!(b.erasures(&ErasureQuery::new()).await.unwrap().is_empty());
+    b.register_in_epoch("pending", 2026).await.unwrap();
+    assert!(a.references("pending").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn incomplete_audit_context_and_future_cutoffs_cannot_destroy_mappings() {
+    let (_, db) = pool().await;
+    let r = SubjectRegistry::with_erasure_secret(db, SECRET).unwrap();
+    r.create_tables().await.unwrap();
+    let now = ts("2026-07-01T00:00Z");
+    let reference = r.register_in_epoch("protected", 2024).await.unwrap();
+    for (reason, actor) in [("ticket", "  "), (" ", "job")] {
+        assert!(
+            r.expire_epochs_before(now, reason, actor, now)
+                .await
+                .is_err()
+        );
+        assert!(r.erase(&reference, reason, actor, now).await.is_err());
+        assert!(r.erase_all("pending", reason, actor, now).await.is_err());
+    }
+    assert!(
+        r.expire_epochs_before(ts("2027-01-01T00:00Z"), "expiry", "job", now)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        r.resolve(&reference).await.unwrap().as_deref(),
+        Some("protected")
+    );
+    assert!(r.erasures(&ErasureQuery::new()).await.unwrap().is_empty());
+    r.erase_all("pending", "request", "dpo", now).await.unwrap();
+    assert!(
+        r.lift_suppression("pending", "ticket", " ", now)
+            .await
+            .is_err()
+    );
+    assert!(r.is_suppressed("pending").await.unwrap());
+}
+
+#[tokio::test]
+async fn mapping_expiry_counts_only_the_selected_purpose_without_changing_it() {
+    use meterstore::Retention;
+    let (_, db) = pool().await;
+    let base = SubjectRegistry::with_erasure_secret(db, SECRET).unwrap();
+    base.create_tables().await.unwrap();
+    let billing = base.clone().with_namespace("north-billing").unwrap();
+    let service = base.with_namespace("north-service").unwrap();
+    for r in [&billing, &service] {
+        for year in [2022, 2023, 2024] {
+            r.register_in_epoch("same", year).await.unwrap();
+        }
+    }
+    let now = ts("2025-12-31T23:00Z");
+    let short = Retention::CalendarYears(2).cutoff(now);
+    let long = Retention::CalendarYears(3).cutoff(now);
+    service
+        .erase_all("pending", "request", "dpo", now)
+        .await
+        .unwrap();
+    let preview = billing.preview_mapping_expiry(short).await.unwrap();
+    assert_eq!(preview.namespace, "north-billing");
+    assert_eq!(preview.cutoff, short);
+    assert_eq!(preview.epochs, [(2022, 1), (2023, 1)].into());
+    assert_eq!(preview.mappings(), 2);
+    assert_eq!(
+        billing.epochs("same").await.unwrap(),
+        vec![2022, 2023, 2024]
+    );
+    assert!(
+        billing
+            .erasures(&ErasureQuery::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        service
+            .preview_mapping_expiry(long)
+            .await
+            .unwrap()
+            .mappings(),
+        1
+    );
+    let expired = billing
+        .expire_epochs_before(short, "billing", "job", now)
+        .await
+        .unwrap();
+    assert_eq!(expired.mappings, preview.mappings());
+    assert_eq!(
+        billing
+            .preview_mapping_expiry(short)
+            .await
+            .unwrap()
+            .mappings(),
+        0
+    );
+    assert_eq!(
+        service.epochs("same").await.unwrap(),
+        vec![2022, 2023, 2024]
+    );
+    service
+        .expire_epochs_before(long, "service", "job", now)
+        .await
+        .unwrap();
+    assert_eq!(service.epochs("same").await.unwrap(), vec![2023, 2024]);
+    assert_eq!(billing.epochs("same").await.unwrap(), vec![2024]);
+    assert!(service.is_suppressed("pending").await.unwrap());
+    assert!(!billing.is_suppressed("pending").await.unwrap());
 }

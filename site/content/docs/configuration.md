@@ -1,6 +1,6 @@
 +++
 title = "Configuration"
-description = "The builder is the API and TOML is a front end over the same validated types, so a file and a hand-built configuration pass through identical checks."
+description = "Configure PostgreSQL, HTTPS Iceberg catalogs, storage credentials, registry namespaces and table settings in meterstore.toml."
 weight = 12
 +++
 
@@ -27,6 +27,7 @@ region = "eu-central-1"          # non-secret half of the S3 credentials
 # declares a `subject_column` or the database already holds the subject map;
 # this section supplies the keys and any erasure cascades.
 [privacy]
+# registry_namespace = "north"  # stable tenant name for shared registry tables
 erasure_secret = "${METERSTORE_ERASURE_SECRET}"   # ≥ 32 bytes, turns on suppression
 # Keys that no longer write tombstones and must still recognise them.
 # retired_erasure_secrets = ["${METERSTORE_ERASURE_SECRET_2025}"]
@@ -102,11 +103,17 @@ Turn `sql-catalog` off in a workspace that also links an embedded SQLite
 
 ## `[privacy]`
 
-Optional; it supplies the erasure keys and any `erasure_cascade` statements. `Settings::connect()` builds one
-subject registry for the whole deployment whenever a table declares a
+`registry_namespace` defaults to `"default"`. Choose a stable, non-personal
+name per tenant when sharing registry tables. Blank names and control characters
+are refused. This scopes mappings, suppression, retention and audit history
+independently of the Iceberg namespace.
+[Choosing a registry namespace](@/docs/privacy.md#tenants-sharing-a-registry)
+
+This section also supplies the erasure keys and any `erasure_cascade` statements. `Settings::connect()` builds one
+subject registry for the selected namespace whenever a table declares a
 `subject_column` or the database already holds `meterstore_subject_map` (a
 deployment that stopped declaring one still owes the retention sweep). Two tables
-registering the same natural identifier share a `SubjectRef`, and one erasure
+registering the same natural identifier and epoch in this namespace share a `SubjectRef`, and one erasure
 unlinks both. A library caller building a `MeterStore` with a subject column and
 no registry is refused at `build`.
 
@@ -132,12 +139,16 @@ left alone, and a `#` inside a quoted value is not a comment.
 ## Encrypted connections
 
 Every PostgreSQL connection this crate opens from a URL — `[hot] url` and a SQL
-catalogue's `[cold] uri` — is **verified TLS unless the URL says otherwise**:
+catalogue's `[cold] uri` — defaults to **verified TLS**. A URL setting takes
+precedence over `PGSSLMODE`. Specify the mode once. The spelling `ssl-mode`
+counts as the same option, including percent-encoded names. Remove URL
+fragments and percent-encode reserved characters in credentials.
 
 | `sslmode` (in the URL, or `PGSSLMODE`) | What happens |
 |---|---|
 | *none* | `verify-full`: encrypted, and the server's certificate checked against its host name |
-| `verify-full`, `verify-ca` | Honoured |
+| `verify-full` | Verify certificate chain and host name |
+| `verify-ca` | Verify the chain only. A different host signed by that CA can pass |
 | `require` | Honoured: encrypted, **not** authenticated |
 | `disable` | Honoured: plaintext, chosen explicitly |
 | `prefer`, `allow` | **Refused** at validation — each falls back to plaintext without saying so |
@@ -147,6 +158,29 @@ trust: name it with `sslrootcert=/path/to/ca.pem`. A Unix-socket URL
 (`?host=/var/run/postgresql`) never crosses a network and is left alone. The rule
 holds for every connection the store makes, from a file or from code: the store
 opens its own pool (`Database`), so there is no pool built elsewhere to escape it.
+
+### HTTPS REST catalogue
+
+Use an HTTPS endpoint without embedded credentials, query or fragment.
+The client requires HTTPS on follow-up requests, including endpoints supplied
+by the catalogue. Choose a trusted catalogue because it can select another
+HTTPS host. Platform trust applies by default.
+
+```toml
+[cold]
+catalog = "rest"
+uri = "https://catalog.internal"
+ca_file = "/etc/meterstore/catalog-ca.pem"
+warehouse = "file:///var/lib/meterstore/warehouse"
+namespace = "metering"
+```
+
+`ca_file` **replaces platform trust** for this REST client alone. Include
+the PEM roots for every endpoint it needs. It leaves PostgreSQL and object
+storage trust unchanged. Use an absolute path so a service and a shell read
+the same file. Run `meterstore check` as the service user to check readability
+and PEM parsing. If a live request fails, check the endpoint name against the
+certificate, expiry, server chain and selected roots.
 
 ## `ddl_lock_timeout`
 

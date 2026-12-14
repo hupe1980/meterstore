@@ -1,6 +1,6 @@
 +++
 title = "Storage model"
-description = "The physical columns, the merge key that decides which reading supersedes which, identity versus attribute columns, and the constraints that stop a write producing a wrong number."
+description = "Understand interval and register readings, measurement identity, correction versions and the columns stored in both tiers."
 weight = 3
 +++
 

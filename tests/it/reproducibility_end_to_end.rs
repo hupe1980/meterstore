@@ -1404,3 +1404,201 @@ async fn an_as_of_by_instant_reads_one_snapshot_for_its_whole_life() {
         "the session moved onto a snapshot committed after it was made"
     );
 }
+
+#[tokio::test]
+async fn restored_tiers_require_independent_delivery_and_privacy_evidence() {
+    use meterstore::{Database, ErasureQuery, SubjectRegistry};
+    // This disposable database represents the isolated destination. The
+    // checkpoint and expected deliveries stay outside the restored state.
+    let h = Harness::start().await;
+    let db = Database::connect(&h.url).await.unwrap();
+    let registry = SubjectRegistry::with_erasure_secret(db, &[42; 32])
+        .unwrap()
+        .with_namespace("north")
+        .unwrap();
+    registry.create_tables().await.unwrap();
+    registry.register_in_epoch("fixture", 2026).await.unwrap();
+    sqlx::query("CREATE TABLE before_erasure AS TABLE meterstore_subject_map")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let checkpoint = registry
+        .erase_all("fixture", "request", "operator", D21)
+        .await
+        .unwrap();
+    h.hot
+        .ensure_partitions(TABLE, D18, D21, SignedDuration::from_hours(24))
+        .await
+        .unwrap();
+    h.insert("11111111115", D18, 1, 10, V1).await;
+    h.insert("11111111115", D20, 1, 30, V1).await;
+    let before = h.cold.load(TABLE).await.unwrap();
+    h.archive_through(D20).await;
+    let frozen = h.cold.load(TABLE).await.unwrap();
+    let snapshot = frozen.metadata().current_snapshot_id().unwrap();
+    let corrected = corrected_batch(&h).await;
+    h.cold
+        .append_only(TABLE, stream_of(vec![corrected]), WriteHints::default())
+        .await
+        .unwrap();
+    let current = h.cold.load(TABLE).await.unwrap();
+    let store = h.store(ReadMode::Unified).await;
+    assert_eq!(current.metadata().uuid(), before.metadata().uuid());
+    assert_eq!(
+        current.metadata().current_schema_id(),
+        before.metadata().current_schema_id()
+    );
+    assert!(current.metadata().snapshot_by_id(snapshot).is_some());
+    store.admin().verify_invariant().await.unwrap();
+    assert!(
+        store
+            .admin()
+            .check_schema()
+            .await
+            .unwrap()
+            .unwrap()
+            .is_safe()
+    );
+    // Each expected slot and version is compared separately. The hot delivery
+    // is separated from the cold correction by an intentionally empty day.
+    let verify = async |privacy: Option<&[meterstore::ErasureRecord]>| {
+        use meterstore::arrow::{array::AsArray, datatypes::Int64Type};
+        let raw = store
+            .query(
+                r#"SELECT date_part('epoch',"from")::BIGINT,
+                            version::BIGINT AS receipt_version, value::BIGINT
+                       FROM readings_versions ORDER BY "from",receipt_version"#,
+            )
+            .await
+            .unwrap();
+        let resolved = store
+            .query("SELECT SUM(value)::BIGINT FROM readings")
+            .await
+            .unwrap();
+        let empty = store
+            .query(
+                r#"SELECT count(*) FROM readings
+               WHERE "from" >= TIMESTAMP '2026-07-19 00:00:00'
+                 AND "from" < TIMESTAMP '2026-07-20 00:00:00'"#,
+            )
+            .await
+            .unwrap();
+        let mut expected = vec![(D18.as_second(), V1, 10), (D20.as_second(), V1, 30)];
+        expected.extend((0..96).map(|i| (D18.as_second() + 900 * i, V2, 40)));
+        expected.sort_unstable();
+        let actual: Vec<_> = raw
+            .batches()
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(move |row| {
+                    let cell = |column| batch.column(column).as_primitive::<Int64Type>().value(row);
+                    (cell(0), cell(1), cell(2))
+                })
+            })
+            .collect();
+        if actual != expected || scalar(&resolved) != 96 * 40 + 30 || scalar(&empty) != 0 {
+            return "delivery mismatch";
+        }
+        let Some(evidence) = privacy else {
+            return "insufficient evidence";
+        };
+        if registry.erasures(&ErasureQuery::new()).await.unwrap() != evidence
+            || !registry.is_suppressed("fixture").await.unwrap()
+            || !registry.references("fixture").await.unwrap().is_empty()
+        {
+            return "privacy mismatch";
+        }
+        "consistent"
+    };
+    assert_eq!(verify(Some(&checkpoint)).await, "consistent");
+    assert_eq!(verify(None).await, "insufficient evidence");
+    sqlx::query("INSERT INTO meterstore_subject_map SELECT * FROM before_erasure")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(verify(Some(&checkpoint)).await, "privacy mismatch");
+    sqlx::query("DELETE FROM readings_versions")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    store.admin().verify_invariant().await.unwrap();
+    assert_eq!(verify(Some(&checkpoint)).await, "delivery mismatch");
+    sqlx::query(
+        r#"INSERT INTO meterstore_reclaimed ("table",reclaimed_below) VALUES ($1,$2)
+           ON CONFLICT ("table") DO UPDATE SET reclaimed_below=excluded.reclaimed_below"#,
+    )
+    .bind(TABLE)
+    .bind(crate::Pg(D21))
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store.admin().verify_invariant().await,
+        Err(meterstore::Error::InvariantViolated { .. })
+    ));
+
+    assert!(matches!(
+        store.admin().status(D21).await,
+        Err(meterstore::Error::InvariantViolated { .. })
+    ));
+    assert!(matches!(
+        store.admin().archive(D21, 1).await,
+        Err(meterstore::Error::InvariantViolated { .. })
+    ));
+    assert_eq!(
+        h.cold
+            .load(TABLE)
+            .await
+            .unwrap()
+            .metadata()
+            .current_snapshot_id(),
+        current.metadata().current_snapshot_id()
+    );
+
+    // A snapshot named by a receipt must still be readable after recovery.
+    h.cold
+        .expire_snapshots(TABLE, SignedDuration::ZERO, 1, ts("2099-01-01T00:00Z"))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .as_of(SnapshotSelector::Id(snapshot), None)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn restored_tiers_require_referenced_data_files() {
+    use meterstore::testkit::{MeteringWorkload, TestHarness};
+    let h = TestHarness::start().await.unwrap();
+    let store = h.store().await.unwrap();
+    let batch = MeteringWorkload::new(D18)
+        .malo_ids(1)
+        .days(1)
+        .generate()
+        .unwrap();
+    store.append(&batch).await.unwrap();
+    store.admin().archive(D20, 4).await.unwrap();
+    let query = "SELECT * FROM readings_versions";
+    assert_eq!(store.query(query).await.unwrap().num_rows(), 96);
+    let file = h.parquet_files().pop().unwrap();
+    let missing = file.with_extension("withheld");
+    std::fs::rename(&file, &missing).unwrap();
+    let failed = h.store().await.unwrap().query(query).await;
+    std::fs::rename(&missing, &file).unwrap();
+    assert!(
+        failed.is_err(),
+        "a missing object cannot be treated as an empty period"
+    );
+    assert_eq!(
+        h.store()
+            .await
+            .unwrap()
+            .query(query)
+            .await
+            .unwrap()
+            .num_rows(),
+        96
+    );
+}

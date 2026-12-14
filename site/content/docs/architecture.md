@@ -1,6 +1,6 @@
 +++
 title = "Architecture"
-description = "The tiering watermark, why the two tiers are disjoint by construction, how archival stays crash-safe, and what the design deliberately does not do."
+description = "MeterStore splits SQL queries at a tiering watermark. Iceberg commits the archived readings and their boundary in one snapshot."
 weight = 2
 +++
 
@@ -14,19 +14,10 @@ weight = 2
   epoch                       tiering_watermark            now
 ```
 
-One timestamp per table. Everything below it is in Iceberg; everything at or
-above it is in PostgreSQL.
-
-> **The invariant:** PostgreSQL contains exactly the rows with
-> `from >= tiering_watermark`. Iceberg contains exactly the rows with
-> `from < tiering_watermark`.
-
-The tiers are disjoint by construction — **a row's `from` determines its tier,
-and the watermark is the only boundary** — so a query spanning both is a
-`UNION ALL`: no deduplication by key, no tombstones, no merge operator. A property
-test over generated inputs asserts that every instant of a query's range lands in
-exactly one tier, and the invariant is checked at runtime and exposed in
-`system.tables`.
+For a query planned at watermark `W`, Iceberg supplies starts before `W`
+and PostgreSQL supplies starts at or after `W`. The two ranges combine
+with `UNION ALL`. Detached partitions stay available to pinned readers.
+Version resolution handles corrections within each range.
 
 ## The watermark rides inside the snapshot
 
@@ -131,13 +122,11 @@ reader_grace = "1h"    # hysteresis, kept whatever anybody is reading
 max_pin_age  = "6h"    # above the longest query this deployment runs
 ```
 
-The clock alone is not the safety argument: a plan enumerates hot partitions on
-*first poll*, which for a query drained cold-side-first is however long the cold
-scan takes. So a plan with a hot half registers the boundary it was cut at in the
-hot tier's PostgreSQL, and `drop_partition` consults that registry inside the
-transaction it drops in. `max_pin_age` bounds a registration, because a query
-killed with its process never deregisters; past it, the over-running query fails
-naming the window rather than returning without it.
+The PostgreSQL hot tier registers a pin at planning time. Reclamation checks
+pins in the transaction that drops a partition. A query that outlives its pin
+can fail if the plan loses a required window. Set `max_pin_age` above the
+longest query. A custom hot store without pin support relies on grace alone
+and can silently omit a reclaimed window.
 
 The grace is measured from `meterstore.archived_at` in the snapshot summary, not
 Iceberg's commit timestamp. An interrupted run leaves exactly what a successful one
@@ -181,30 +170,24 @@ moving the boundary.
 
 ## Format version {#format-version}
 
-MeterStore writes **Iceberg v2**, deliberately. What v3 would add here:
+MeterStore writes and verifies **Iceberg format v2** at table creation.
+It stores microsecond timestamps and appends corrections as versioned rows.
+External readers must resolve versions before aggregating.
+[External engine queries](@/docs/interop.md)
 
-| v3 feature | Value here |
-|---|---|
-| Deletion vectors | **None.** The store is append-only; it issues no deletes. |
-| Row lineage | **Negative.** It would duplicate `version`, which is the better identifier: assigned by the network operator, meaningful to an auditor, stable across re-ingestion. |
-| Default column values | Real but small — would make an added column free instead of needing a backfill. |
-| Nanosecond timestamps | None. Fifteen-minute intervals are stored at microsecond precision. |
+## Empty windows
 
-The deciding argument is reader support: as of August 2026 Athena creates and
-reads v2 only, and Trino is not v3-ready. For data under a ten-year retention
-obligation, a format many engines cannot read defeats the point of Iceberg.
+A populated partition can be detached to stop writes. An empty stretch needs
+a different guarantee. A late creator could otherwise insert a row after the
+archiver lists partitions and before the Iceberg commit.
 
-The version is **verified after table creation**, because `format-version` is a
-reserved property: a library default moving to v3 fails loudly instead of
-silently migrating history.
+Each managed table has one row in `meterstore_creation`. Partition creation
+holds a shared lock on that row through attachment. Before publishing a gap,
+the archiver advances `closed_below` under an exclusive row update and checks
+the entire proposed range again in a fresh PostgreSQL statement. An intervening
+partition rolls the reservation back. The upper endpoint stays open.
 
-## What this deliberately is not
-
-| Not this | Why |
-|---|---|
-| A database | PostgreSQL and Iceberg are. No storage engine, no MVCC, no WAL of our own. |
-| A CDC pipeline | Archival is the ingestion path. Logical decoding would spare the heap on a busy primary, but replicating rows out of Postgres does not *remove* them, and the purge is where the cost is. |
-| An ingest transport | A transport parses a wire format, authenticates a producer and decides what a valid reading is. A storage layer does none of those. |
-| A domain library | Validation, substitute values, gas conversion, aggregation and the DST calendar belong to [`metering`](https://crates.io/crates/metering). A second implementation here would drift. |
-| Distributed query execution | Single-process. |
-| Sub-second lake visibility | Metering arrives in batches; hours is correct. |
+PostgreSQL commits this short transaction before the remote request. The
+reservation survives a lost lease or failed response. It governs **new
+partitions only**. Reads use the committed Iceberg watermark and reclamation
+still consults reader pins. All creators must use the managed path.

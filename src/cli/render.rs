@@ -531,6 +531,7 @@ pub fn erasures(rows: &[ErasureRecord], format: Format) -> Result<()> {
         "erasures": rows
             .iter()
             .map(|r| json!({
+                "namespace": r.namespace,
                 "subject_ref": r.subject.as_ref().map(crate::erasure::SubjectRef::as_str),
                 "epoch": r.epoch(),
                 "erased_at": instant(r.erased_at),
@@ -555,12 +556,13 @@ pub fn erasures(rows: &[ErasureRecord], format: Format) -> Result<()> {
             return;
         }
         println!(
-            "{:<26} {:<10} {:<40} {:<20} REASON",
-            "ERASED", "TRIGGER", "SUBJECT", "ACTOR"
+            "{:<16} {:<26} {:<10} {:<40} {:<20} REASON",
+            "NAMESPACE", "ERASED", "TRIGGER", "SUBJECT", "ACTOR"
         );
         for r in rows {
             println!(
-                "{:<26} {:<10} {:<40} {:<20} {}",
+                "{:<16} {:<26} {:<10} {:<40} {:<20} {}",
+                r.namespace,
                 instant(r.erased_at),
                 r.trigger.as_str(),
                 r.subject
@@ -650,6 +652,28 @@ fn fmt_lag(seconds: i64) -> String {
         s => (s, "s"),
     };
     format!("{n}{unit}")
+}
+
+/// Report counts only. No subject or natural identifier belongs in this view.
+pub fn mapping_expiry(preview: &crate::MappingExpiryPreview, format: Format) -> Result<()> {
+    let count = preview.mappings();
+    let json = json!({
+        "namespace": preview.namespace,
+        "cutoff": preview.cutoff.to_string(),
+        "mappings": count,
+        "epochs": preview.epochs,
+    });
+    emit(format, &json, || {
+        println!(
+            "Registry {}  ·  cutoff {}",
+            preview.namespace, preview.cutoff
+        );
+        println!("Mappings due: {count}");
+        for (year, mappings) in &preview.epochs {
+            println!("  {year}  {mappings}");
+        }
+        println!("Preview only. Readings and location identifiers remain after expiry.");
+    })
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 +++
 title = "Reproducibility"
-description = "Reproducing a past settlement: pinned Iceberg snapshots with an enforced version ceiling, and the transaction-time axis that covers the hot window too."
+description = "Reproduce settlements with a pinned Iceberg snapshot and version ceiling, or query both tiers as known at a specific instant."
 weight = 6
 +++
 
@@ -112,7 +112,7 @@ replay, does the reading carry another network operator, what did the write
 displace. Through a pinned handle, a replayed correction invisible in the snapshot
 would be stored twice.
 
-The **retention sweep** (`MeterCatalog::anonymise_before`) is not refused: what
+The **retention sweep** (`MeterCatalog::expire_mappings_before`) is not refused: what
 comes due is a calendar fact stored on the mapping row, not derived from readings,
 so it gives the same answer through any handle. Archival, snapshot expiry and
 `purge_table` (through `admin()`) read the tiers directly and are not refused

@@ -621,3 +621,106 @@ async fn a_catalog_result_carries_every_boundary_rather_than_one() {
         "{metadata:?}"
     );
 }
+
+#[tokio::test]
+async fn flight_limits_cover_stalled_and_cancelled_streams() {
+    use arrow_flight::sql::{TicketStatementQuery, server::FlightSqlService};
+    use futures::{StreamExt, TryStreamExt};
+    use std::time::Duration;
+    let (h, store, _) = split_store().await;
+    let db = sqlx::PgPool::connect(h.url()).await.unwrap();
+    let server = FlightSqlServer::new(store);
+    assert!(
+        server
+            .clone()
+            .with_limits(0, Duration::from_secs(2), 1024)
+            .is_err()
+    );
+    let server = server
+        .with_limits(1, Duration::from_secs(2), 16 * 1024 * 1024)
+        .unwrap();
+    let run = |sql: &'static str| {
+        server.do_get_statement(
+            TicketStatementQuery {
+                statement_handle: sql.into(),
+            },
+            tonic::Request::new(arrow_flight::Ticket::default()),
+        )
+    };
+    let cleanup = || async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let pins: i64 = sqlx::query_scalar("SELECT count(*) FROM meterstore_pins")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+                if pins == 0 && server.available_slots() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("execution slot and pins released");
+    };
+    let sql = "SELECT a.value,b.value FROM readings_versions a CROSS JOIN readings_versions b";
+    let mut stalled = run(sql).await.unwrap().into_inner();
+    assert_eq!(server.available_slots(), 0);
+    assert_eq!(
+        run("SELECT 1").await.err().unwrap().code(),
+        tonic::Code::ResourceExhausted
+    );
+    cleanup().await;
+    assert_eq!(
+        stalled.try_collect::<Vec<_>>().await.unwrap_err().code(),
+        tonic::Code::DeadlineExceeded
+    );
+    stalled = run(sql).await.unwrap().into_inner();
+    assert!(stalled.next().await.unwrap().is_ok());
+    drop(stalled);
+    cleanup().await;
+    run("SELECT 1")
+        .await
+        .unwrap()
+        .into_inner()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    cleanup().await;
+    let tiny = server
+        .clone()
+        .with_limits(1, Duration::from_secs(10), 1024)
+        .unwrap();
+    let sort = tiny
+        .do_get_statement(
+            TicketStatementQuery {
+                statement_handle: "SELECT * FROM readings_versions ORDER BY value".into(),
+            },
+            tonic::Request::new(arrow_flight::Ticket::default()),
+        )
+        .await;
+    let err = match sort {
+        Err(e) => e,
+        Ok(r) => r.into_inner().try_collect::<Vec<_>>().await.unwrap_err(),
+    };
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err}");
+    assert_eq!(tiny.available_slots(), 1);
+    cleanup().await;
+
+    let interrupted = run(sql).await.unwrap().into_inner();
+    server.clone().shutdown();
+    assert_eq!(
+        interrupted
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Cancelled
+    );
+    assert_eq!(
+        run("SELECT 1").await.err().unwrap().code(),
+        tonic::Code::Unavailable
+    );
+    cleanup().await;
+    assert_eq!(server.reserved_bytes(), 0);
+}

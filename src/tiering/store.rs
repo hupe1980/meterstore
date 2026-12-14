@@ -441,6 +441,16 @@ pub trait HotStore: Send + Sync {
         Ok(None)
     }
 
+    /// Atomically confirm the entire window is empty and prevent future
+    /// partition creation there, including after lease loss. A failed cold
+    /// publication retries with the reservation intact. This is solely a
+    /// writer constraint. Readers follow the committed cold watermark.
+    async fn reserve_empty(&self, _table: &str, _window: ArchivalWindow) -> Result<()> {
+        Err(Error::config(
+            "empty archival requires partition creation exclusion",
+        ))
+    }
+
     /// Detach a partition, making it invisible to writers while remaining
     /// readable by the caller.
     ///
@@ -885,6 +895,10 @@ impl<T: HotStore + ?Sized> HotStore for std::sync::Arc<T> {
 
     async fn partition_exists(&self, partition: &PartitionId) -> Result<bool> {
         (**self).partition_exists(partition).await
+    }
+
+    async fn reserve_empty(&self, table: &str, window: ArchivalWindow) -> Result<()> {
+        (**self).reserve_empty(table, window).await
     }
 
     async fn partition_starts(&self, table: &str) -> Result<Option<Vec<Timestamp>>> {
