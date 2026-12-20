@@ -114,6 +114,24 @@ async fn store_with_columns(
     (store, warehouse)
 }
 
+/// Archive what is due at `now`, as a schedule would: a run that defers on the
+/// DDL lock timeout or loses the lease changed nothing and is repeated.
+///
+/// A deferred run is not a failure — detaching a partition gives up rather
+/// than queue an `ACCESS EXCLUSIVE` lock behind live statements — so a test
+/// that archives right after concurrent writes must not read one deferral as
+/// "archived".
+async fn archive_settled(store: &MeterStore, now: Timestamp) {
+    for _ in 0..50 {
+        let outcomes = store.admin().archive(now, 4).await.expect("archive");
+        if !outcomes.iter().any(|o| o.deferred || o.lease_contended) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("archival deferred on every attempt for five seconds");
+}
+
 /// A reading for one tenant at a given version and value.
 fn reading(tenant: &str, kwh: i64, version: u128) -> StoredSeries {
     reading_at(D20, tenant, kwh, version)
@@ -176,11 +194,7 @@ async fn resolved_deliveries_keep_each_slots_version_and_source_attributes() {
     // The same export spans both tiers after the first day settles.
     for archived in [false, true] {
         if archived {
-            store
-                .admin()
-                .archive(D21 + SignedDuration::from_hours(24), 4)
-                .await
-                .unwrap();
+            archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
         }
         let deliveries = scoped
             .series("11111111115")
@@ -494,11 +508,7 @@ async fn identity_columns_survive_archival_into_the_cold_tier() {
         .await
         .expect("seed watermark");
 
-    store
-        .admin()
-        .archive(D21 + SignedDuration::from_hours(24), 4)
-        .await
-        .expect("archive");
+    archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
     assert_eq!(
         store.watermark().await.unwrap().get(),
         D21,
@@ -586,11 +596,7 @@ async fn an_export_under_another_tenants_scope_is_empty() {
 
     for archived in [false, true] {
         if archived {
-            store
-                .admin()
-                .archive(D20 + SignedDuration::from_hours(24), 4)
-                .await
-                .expect("archive");
+            archive_settled(&store, D20 + SignedDuration::from_hours(24)).await;
         }
         let export = |session: &MeterStore| {
             let session = session.clone();
@@ -806,11 +812,7 @@ async fn a_scoped_handle_cannot_store_another_tenants_cold_row_twice() {
         )
         .await
         .expect("seed watermark");
-    store
-        .admin()
-        .archive(D21 + SignedDuration::from_hours(24), 4)
-        .await
-        .expect("archive");
+    archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
 
     let scoped = store.scoped("tenant", "a").await.expect("scope");
     scoped
@@ -984,11 +986,7 @@ async fn assertion_attributes_identify_replays_on_both_tiers() {
             .unwrap_err(),
     );
 
-    store
-        .admin()
-        .archive(D21 + SignedDuration::from_hours(24), 4)
-        .await
-        .unwrap();
+    archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
     for replay in [&original, &priced] {
         let result = site.append(std::slice::from_ref(replay)).await.unwrap();
         assert_eq!((result.hot_rows, result.cold_rows), (0, 0));
@@ -1044,11 +1042,7 @@ async fn single_tier_rejection_and_retry_preserve_both_visible_histories() {
     let scoped = store.scoped("tenant", "a").await.unwrap();
     let originals = [reading_at(D20, "a", 10, 1), reading_at(D21, "a", 20, 1)];
     assert_eq!(scoped.append(&originals).await.unwrap().hot_rows, 2);
-    store
-        .admin()
-        .archive(D21 + SignedDuration::from_hours(24), 4)
-        .await
-        .unwrap();
+    archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
     assert_eq!(store.watermark().await.unwrap().get(), D21);
 
     let both = r#"SELECT "from", version, value FROM readings_versions ORDER BY "from", version"#;
@@ -1181,11 +1175,7 @@ async fn selected_native_terms_identify_a_replay_on_both_tiers() {
 
     for cold in [false, true] {
         if cold {
-            store
-                .admin()
-                .archive(D21 + SignedDuration::from_hours(24), 4)
-                .await
-                .unwrap();
+            archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
             assert!(D20 < store.watermark().await.unwrap().get());
         }
         for (field, delivery) in &changes {
@@ -1269,11 +1259,7 @@ async fn selecting_quality_leaves_unit_and_span_descriptive() {
     ];
     for cold in [false, true] {
         if cold {
-            store
-                .admin()
-                .archive(D21 + SignedDuration::from_hours(24), 4)
-                .await
-                .unwrap();
+            archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
         }
         assert_eq!(
             store
@@ -1350,11 +1336,7 @@ async fn a_predecessor_can_be_consumed_once_per_identity_in_either_tier() {
 
     for archived in [false, true] {
         if archived {
-            store
-                .admin()
-                .archive(D21 + SignedDuration::from_hours(24), 4)
-                .await
-                .unwrap();
+            archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
             assert!(store.watermark().await.unwrap().get() > D20);
         }
         let deliveries = a
@@ -1452,11 +1434,7 @@ async fn a_correction_batch_lands_whole_or_not_at_all_in_either_tier() {
 
     for archived in [false, true] {
         if archived {
-            store
-                .admin()
-                .archive(D21 + SignedDuration::from_hours(24), 4)
-                .await
-                .unwrap();
+            archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
             assert!(store.watermark().await.unwrap().get() > D20);
         }
         let rows = count(&a, "SELECT COUNT(*) FROM readings_versions").await;
@@ -1541,11 +1519,7 @@ async fn overlapping_correction_batches_commit_exactly_one_in_either_tier() {
     let mut version = 7;
     for archived in [false, true] {
         if archived {
-            store
-                .admin()
-                .archive(D21 + SignedDuration::from_hours(24), 4)
-                .await
-                .unwrap();
+            archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
         }
         let rows = count(&a, "SELECT COUNT(*) FROM readings_versions").await;
         let left: Vec<_> = (0..5).map(|n| slot(n, 20, version)).collect();
@@ -1619,11 +1593,7 @@ async fn a_correction_batch_the_store_cannot_make_atomic_is_refused() {
         before
     );
 
-    store
-        .admin()
-        .archive(D21 + SignedDuration::from_hours(24), 4)
-        .await
-        .unwrap();
+    archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
     let watermark = store.watermark().await.unwrap().get();
     let hot = reading_at(watermark, "a", 10, 7);
     a.append(std::slice::from_ref(&hot)).await.unwrap();
@@ -1692,11 +1662,7 @@ async fn tenant_settlement_rehearsal() {
             .await
             .unwrap();
         store.append(&[original()]).await.unwrap();
-        store
-            .admin()
-            .archive(D21 + SignedDuration::from_hours(24), 4)
-            .await
-            .unwrap();
+        archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
         assert_eq!(store.watermark().await.unwrap().get(), D21);
         let id = store.admin().snapshots().await.unwrap()[0].snapshot_id;
         let mut correction = reading("north", 12, 20_260_728_000_002);
