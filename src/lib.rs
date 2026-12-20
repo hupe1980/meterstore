@@ -71,6 +71,7 @@ pub mod planner;
 pub mod serve;
 pub mod session;
 pub mod settings;
+pub mod statement;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod tiering;
@@ -115,12 +116,13 @@ pub use planner::{
     balancing_month_bounds, bilanzierungsmonat, day_boundary, expected_intervals_in_balancing_day,
 };
 pub use session::{
-    AUTHORITATIVE_ATTEMPTS, AttributeAudit, Completeness, CompletenessQuery, HotWriter,
-    Maintenance, MaintenanceOutcome, MeterCatalog, MeterCatalogBuilder, MeterStore,
+    AUTHORITATIVE_ATTEMPTS, AttributeAudit, Completeness, CompletenessDay, CompletenessQuery,
+    HotWriter, Maintenance, MaintenanceOutcome, MeterCatalog, MeterCatalogBuilder, MeterStore,
     MeterStoreBuilder, QueryDescription, QueryResult, RETENTION_LABEL, ReadingsQuery,
     ResolvedSeries, SeriesQuery, SqlSurface, StoreAdmin, TableMaintenance,
 };
 pub use settings::{Deployment, PrivacySettings, Settings};
+pub use statement::{ApplicationStatement, SqlValue};
 pub use tiering::{ArchivalOutcome, Archiver, ColdStore, HotStore, SnapshotInfo};
 pub use version::{ScopedVersion, Version, VersionScope};
 pub use watermark::{Tier, TieringWatermark};

@@ -590,3 +590,106 @@ async fn a_messlokation_is_parsed_rather_than_matched_as_a_string() {
             .is_some()
     );
 }
+
+/// A substitute keeps the VDE FNN procedure that formed it, in both tiers.
+///
+/// The slots come from `metering`'s own Strom chain rather than a literal, and
+/// reach the store through `MeasurementSource::from(&Substitute)`, so a field the
+/// conversion forgets, the encoder drops or the cold writer loses fails here.
+#[tokio::test]
+async fn a_substitute_keeps_its_procedure_in_both_tiers() {
+    use metering::prelude::*;
+    use metering::vee::substitute::{Procedure, SubstitutionReason};
+
+    // 2026-07-20 Strom day, one hour missing at 10:00 local (08:00Z): within
+    // the harness's partitions and above its watermark.
+    let day = DayBoundary::Strom.day(date(2026, 7, 20)).unwrap();
+    let slots = day
+        .intervals(Resolution::QUARTER_HOUR)
+        .enumerate()
+        .filter(|(i, _)| !(40..44).contains(i))
+        .map(|(_, slot)| MeterInterval::quarter_hour(slot.start(), dec!(1), QualityFlag::Measured))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let series = Series::new(Resolution::QUARTER_HOUR, DayBoundary::Strom, slots).unwrap();
+    let report = validate(&series, &Rules::strom(day, ts("2026-08-01T00:00Z"), None));
+    let policy = Policy::strom(
+        Fristenkalender::default(),
+        SubstitutionReason::CommunicationFailure,
+    );
+    let filled = substitute(&series, &report, &policy).unwrap();
+    let slot = &filled.substitutes[0];
+    assert_eq!(
+        slot.procedure,
+        Some(Procedure::Interpolation),
+        "the fixture is MVE008"
+    );
+
+    let intervals: Vec<MeterInterval> = filled
+        .series
+        .iter()
+        .filter(|iv| filled.substitutes.iter().any(|s| s.from == iv.from()))
+        .map(|iv| iv.clone().with_obis("1-0:1.8.0".parse().unwrap()))
+        .collect();
+    assert_eq!(intervals.len(), 4);
+    let stored = meterstore::encode::StoredSeries::new(
+        MeasurementSeries::new(
+            "12345678905".parse().unwrap(),
+            "1-0:1.8.0".parse().ok(),
+            intervals,
+            MeasurementSource::from(slot),
+            ts("2026-07-26T06:00Z"),
+        ),
+        meterstore::ScopedVersion::new(
+            meterstore::VersionScope::for_interval(
+                "9900000000003",
+                START,
+                metering::series::interval::Sparte::Strom,
+            )
+            .unwrap(),
+            meterstore::Version::new(20_260_720_000_001).unwrap(),
+        ),
+        ts("2026-07-26T06:00Z"),
+    );
+
+    let (h, store) = store().await;
+    store.append(&[stored]).await.expect("append");
+
+    let procedure_read = || async {
+        let deliveries = store
+            .series("12345678905")
+            .unwrap()
+            .collect_deliveries()
+            .await
+            .expect("deliveries");
+        assert_eq!(deliveries.len(), 1);
+        match &deliveries[0].series.source {
+            MeasurementSource::AutoSubstitute { procedure, .. } => *procedure,
+            other => panic!("expected a substitute, read {other:?}"),
+        }
+    };
+    assert_eq!(
+        procedure_read().await,
+        Some(Procedure::Interpolation),
+        "hot"
+    );
+
+    h.ensure_partitions(START, START + SignedDuration::from_hours(24 * 10))
+        .await
+        .expect("partitions");
+    let archived = store
+        .admin()
+        .archiver()
+        .catch_up(START + SignedDuration::from_hours(24 * 9), 8)
+        .await
+        .expect("archive");
+    assert!(
+        archived.iter().map(|o| o.rows).sum::<u64>() > 0,
+        "the fixture must archive"
+    );
+    assert_eq!(
+        procedure_read().await,
+        Some(Procedure::Interpolation),
+        "cold"
+    );
+}

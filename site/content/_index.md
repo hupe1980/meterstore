@@ -29,6 +29,24 @@ Pin the Iceberg snapshot and version ceiling for archived data. For a result
 that spans both tiers, use a transaction-time cutoff to see what the store
 knew at that instant. [Reproduce a settlement](@/docs/reproducibility.md)
 
+## How does my application's row commit with the readings?
+
+Pass it as an `ApplicationStatement` to `append_with` or
+`correct_if_current_with`. It runs in the write's PostgreSQL transaction, so the
+audit row and the readings commit together or not at all. A retried correction
+returns `Duplicate`. [Commit application rows](@/docs/writing.md#application-rows)
+
+## Can I start without Iceberg?
+
+Yes. With `catalog = "none"` everything except archival runs on PostgreSQL
+alone. Name a warehouse later and archival starts. [Choose a catalogue](@/docs/configuration.md#catalogue)
+
+## How do I hand a customer their history?
+
+`meterstore export <malo> --output history.parquet` writes the resolved
+intervals with unit, quality code, version and knowledge cut, confined to the
+caller's tenant. CSV works the same way. [Export a location](@/docs/querying.md#export)
+
 ## How do I keep tenant erasure histories separate?
 
 Set `privacy.registry_namespace` per tenant in shared PostgreSQL tables.

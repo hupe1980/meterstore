@@ -142,6 +142,65 @@ impl QueryResult {
         }
     }
 
+    /// Write the rows as one Parquet file.
+    ///
+    /// The file keeps the types the result has: a decimal stays a decimal at its
+    /// declared precision and scale, and a timestamp stays UTC microseconds, so a
+    /// reader in another language gets exact values without parsing text.
+    /// Compressed with zstd. An empty result writes a valid file with the schema
+    /// and no rows.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] when the writer fails or `out` refuses a write.
+    pub fn write_parquet<W: std::io::Write + Send>(&self, out: W) -> Result<()> {
+        use parquet::basic::{Compression, ZstdLevel};
+        use parquet::file::properties::WriterProperties;
+
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .build();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(out, self.schema.clone(), Some(properties))
+                .map_err(|e| Error::Storage(format!("parquet export: {e}")))?;
+        for batch in &self.batches {
+            writer
+                .write(batch)
+                .map_err(|e| Error::Storage(format!("parquet export: {e}")))?;
+        }
+        writer
+            .close()
+            .map_err(|e| Error::Storage(format!("parquet export: {e}")))?;
+        Ok(())
+    }
+
+    /// Write the rows as CSV, with a header row naming each column.
+    ///
+    /// Decimals are written exactly at their declared scale (`0.250000`, never a
+    /// rounded float) and timestamps as RFC 3339 in UTC, so the text round-trips
+    /// to the stored values. A header is written even when there are no rows, so
+    /// an empty export still says what it would have held.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] when the writer fails or `out` refuses a write.
+    pub fn write_csv<W: std::io::Write>(&self, out: W) -> Result<()> {
+        let mut writer = crate::arrow::csv::WriterBuilder::new()
+            .with_header(true)
+            .build(out);
+        if self.batches.is_empty() {
+            writer
+                .write(&RecordBatch::new_empty(self.schema.clone()))
+                .map_err(|e| Error::Storage(format!("csv export: {e}")))?;
+        }
+        for batch in &self.batches {
+            writer
+                .write(batch)
+                .map_err(|e| Error::Storage(format!("csv export: {e}")))?;
+        }
+        Ok(())
+    }
+
     /// The tier boundary this query ran against.
     ///
     /// The number to record alongside any figure that will be reconciled later.
@@ -502,6 +561,83 @@ mod tests {
             tiers,
             ReadMode::Unified,
         )
+    }
+
+    /// One row: an exact decimal that a float would round, and a UTC instant.
+    fn exact() -> QueryResult {
+        use crate::arrow::array::{Decimal128Array, TimestampMicrosecondArray};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Decimal128(18, 6), false),
+            Field::new("from", crate::encode::schema::timestamp_type(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(
+                    Decimal128Array::from(vec![123_456_789_012_345_678_i128])
+                        .with_precision_and_scale(18, 6)
+                        .unwrap(),
+                ),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![ts("2026-07-20T00:15Z").as_microsecond()])
+                        .with_timezone("UTC"),
+                ),
+            ],
+        )
+        .unwrap();
+        QueryResult::new(
+            vec![batch],
+            schema,
+            Vec::new(),
+            vec![Tier::Hot],
+            ReadMode::Unified,
+        )
+    }
+
+    #[test]
+    fn csv_writes_the_decimal_as_stored_and_the_instant_in_utc() {
+        // 123456789012.345678 is past what an f64 holds; a writer that went
+        // through a float would print ...34567.
+        let mut out = Vec::new();
+        exact().write_csv(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("value,from"));
+        let row = lines.next().unwrap();
+        assert!(
+            row.starts_with("123456789012.345678,2026-07-20T00:15:00"),
+            "{row}"
+        );
+        assert!(row.ends_with('Z') || row.ends_with("+00:00"), "{row}");
+    }
+
+    #[test]
+    fn an_empty_csv_still_names_its_columns() {
+        let mut out = Vec::new();
+        empty(vec![]).write_csv(&mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().trim(), "n");
+    }
+
+    #[test]
+    fn parquet_keeps_the_decimal_and_timestamp_types() {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let path = std::env::temp_dir().join(format!(
+            "meterstore-export-{}-{:?}.parquet",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let written = exact();
+        written
+            .write_parquet(std::fs::File::create(&path).unwrap())
+            .unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap();
+        let batches: Vec<RecordBatch> = reader.map(|batch| batch.unwrap()).collect();
+        assert_eq!(batches, written.batches());
     }
 
     #[test]

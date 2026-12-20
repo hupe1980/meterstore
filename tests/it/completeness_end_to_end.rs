@@ -315,3 +315,161 @@ async fn a_column_that_is_not_declared_is_refused_rather_than_interpolated() {
     assert!(store.completeness(D01, D02).melo(MELO).is_ok());
     assert!(store.completeness(D01, D02).melo(MELO.to_string()).is_ok());
 }
+
+// ── per balancing day ────────────────────────────────────────────────────────
+
+fn berlin(y: i16, m: i8, d: i8, h: i8) -> Timestamp {
+    date(y, m, d)
+        .at(h, 0, 0, 0)
+        .in_tz("Europe/Berlin")
+        .expect("a Berlin instant")
+        .timestamp()
+}
+
+/// Quarter hours `[from, to)` on `sparte`, each quality from `quality(index)`.
+fn channel(
+    sparte: Sparte,
+    obis: &str,
+    from: Timestamp,
+    to: Timestamp,
+    quality: impl Fn(usize) -> QualityFlag,
+) -> StoredSeries {
+    let intervals: Vec<MeterInterval> =
+        std::iter::successors(Some(from), |t| Some(*t + SignedDuration::from_mins(15)))
+            .take_while(|t| *t < to)
+            .enumerate()
+            .map(|(i, t)| {
+                MeterInterval::new(
+                    t,
+                    t + SignedDuration::from_mins(15),
+                    rust_decimal::Decimal::new(1, 0),
+                    quality(i),
+                )
+                .expect("a non-empty interval")
+                .with_obis(obis.parse().unwrap())
+            })
+            .collect();
+    let mut series = MeasurementSeries::new(
+        MALO.parse().expect("a valid MaLo-ID"),
+        obis.parse().ok(),
+        intervals,
+        MeasurementSource::Mscons {
+            pid: 13_005,
+            message_ref: None,
+            sender_mp_id: "9900000000003".parse().expect("Marktpartner-ID"),
+        },
+        from,
+    );
+    series.resolution = Some(metering::Resolution::QUARTER_HOUR);
+    StoredSeries::of(
+        sparte,
+        series,
+        meterstore::ScopedVersion::new(
+            meterstore::VersionScope::for_interval("9900000000003", from, sparte).expect("scope"),
+            meterstore::Version::new(20_260_727_000_001).expect("version"),
+        ),
+        ts("2027-04-27T06:00Z"),
+    )
+}
+
+/// `(day, expected, actual, missing, not_billable)` per day, and the check that
+/// every counter's days sum to the row's total.
+fn days_of(row: &meterstore::Completeness) -> Vec<(jiff::civil::Date, u64, u64, u64, u64)> {
+    let sum = |f: fn(&meterstore::CompletenessDay) -> u64| row.days.iter().map(f).sum::<u64>();
+    assert_eq!(sum(|d| d.expected), row.expected, "{row:?}");
+    assert_eq!(sum(|d| d.actual), row.actual, "{row:?}");
+    assert_eq!(sum(|d| d.missing), row.missing, "{row:?}");
+    assert_eq!(sum(|d| d.surplus), row.surplus, "{row:?}");
+    assert_eq!(sum(|d| d.substituted), row.substituted, "{row:?}");
+    assert_eq!(sum(|d| d.not_billable), row.not_billable, "{row:?}");
+    row.days
+        .iter()
+        .map(|d| (d.day, d.expected, d.actual, d.missing, d.not_billable))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_report_by_day_follows_the_autumn_clock_change() {
+    // Three Berlin days around 25 October 2026, the 100-quarter-hour one in the
+    // middle: the first delivered whole with four unbillable values, the second
+    // half, the third not at all.
+    let (from, to) = (berlin(2026, 10, 24, 0), berlin(2026, 10, 27, 0));
+    let long_day = berlin(2026, 10, 25, 0);
+    let delivered = [
+        channel(Sparte::Strom, OBIS, from, long_day, |i| {
+            if i < 4 {
+                QualityFlag::Faulty
+            } else {
+                QualityFlag::Measured
+            }
+        }),
+        channel(
+            Sparte::Strom,
+            OBIS,
+            long_day,
+            long_day + SignedDuration::from_mins(15 * 50),
+            |_| QualityFlag::Measured,
+        ),
+    ];
+    let (_h, store) = store_with(from, to, &delivered).await;
+
+    let plain = store.completeness(from, to).await.expect("completeness");
+    assert!(plain[0].days.is_empty(), "the breakdown is asked for");
+
+    let report = store.completeness(from, to).by_day().await.expect("by day");
+    assert_eq!(report.len(), 1, "{report:?}");
+    assert_eq!(
+        days_of(&report[0]),
+        [
+            (date(2026, 10, 24), 96, 96, 0, 4),
+            (date(2026, 10, 25), 100, 50, 50, 0),
+            (date(2026, 10, 26), 96, 0, 96, 0),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_report_by_day_puts_the_short_gas_day_on_the_gastag() {
+    // Spring 2027: the clock jumps at 02:00 on 28 March. The Berlin calendar
+    // day 28 March holds 92 quarter hours; the Gastag holding the jump is the
+    // one that *starts* 06:00 on 27 March. A day boundary taken from calendar
+    // midnight would put gas's short day a day late.
+    let (from, to) = (berlin(2027, 3, 27, 0), berlin(2027, 3, 30, 0));
+    let gas_from = berlin(2027, 3, 27, 6);
+    let gas_to = berlin(2027, 3, 29, 6);
+    let delivered = [
+        channel(Sparte::Strom, OBIS, from, to, |_| QualityFlag::Measured),
+        channel(Sparte::Gas, "7-1:99.33.0", gas_from, gas_to, |_| {
+            QualityFlag::Measured
+        }),
+    ];
+    let (_h, store) = store_with(from, to, &delivered).await;
+
+    let report = store.completeness(from, to).by_day().await.expect("by day");
+    let row = |sparte: Sparte| {
+        report
+            .iter()
+            .find(|r| r.sparte == sparte)
+            .unwrap_or_else(|| panic!("a {sparte:?} row: {report:?}"))
+    };
+
+    assert_eq!(
+        days_of(row(Sparte::Strom)),
+        [
+            (date(2027, 3, 27), 96, 96, 0, 0),
+            (date(2027, 3, 28), 92, 92, 0, 0),
+            (date(2027, 3, 29), 96, 96, 0, 0),
+        ]
+    );
+    // The range clips the first Gastag to its last six hours and the last one
+    // to its first eighteen; both were left undelivered on purpose.
+    assert_eq!(
+        days_of(row(Sparte::Gas)),
+        [
+            (date(2027, 3, 26), 24, 0, 24, 0),
+            (date(2027, 3, 27), 92, 92, 0, 0),
+            (date(2027, 3, 28), 96, 96, 0, 0),
+            (date(2027, 3, 29), 72, 0, 72, 0),
+        ]
+    );
+}

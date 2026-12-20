@@ -131,6 +131,28 @@ sweep has already expired is **refused** with `Error::SubjectUnresolvable` and
 nothing is written — use `erase_subject_by_id`. A reference already erased by a
 request returns the record the trail holds.
 
+**The receipt commits with the unlinking.** The application's own rows an
+erasure rewrites, and the receipt it keeps, are evidence only if they cannot
+exist without the unlinking. `erase_all_with` (and `erase_with`) hand the
+records about to commit to a closure, and run the statements it returns in the
+registry's transaction, after the unlinking and before the commit:
+
+```rust
+registry.erase_all_with("customer-4821", "DSAR-2026-0042", "privacy-team", now, |records| {
+    let pseudonym = records.last().and_then(|r| r.subject.as_ref());
+    Ok(vec![
+        ApplicationStatement::new("UPDATE invoices SET customer = $2 WHERE customer = $1")?
+            .bind("customer-4821")
+            .bind(pseudonym.map(|s| s.as_str().to_owned())),
+        ApplicationStatement::new("INSERT INTO dsar_receipts (ticket) VALUES ($1)")?
+            .bind("DSAR-2026-0042"),
+    ])
+}).await?;
+```
+
+A failing statement commits nothing — the mapping is intact and the request can
+be repeated. A rule with no per-request value belongs in a cascade below.
+
 **A request may arrive before the delivery does.** With a suppression key, the
 tombstone is written anyway and the later delivery is refused
 (`ErasureRecord::subject` is `None`). Without a key, nothing is recorded and the
@@ -294,11 +316,18 @@ subject_column = "subject_ref"
 `create_tables` rejects incompatible registry columns during setup.
 `Settings::connect()` builds one registry for the configured namespace.
 Declare dependent rows as cascades. Each request binds the erased reference
-as `$1`. A failing cascade rolls back the erasure.
+as `$1`, the natural identifier it mapped as `$2` and the namespace as `$3`; a
+cascade addresses the subject through `$1` or `$2`, because one naming only the
+namespace would reach every subject in it. A failing cascade rolls back the
+erasure.
 
 ```toml
 [privacy]
-erasure_cascade = ["DELETE FROM billing_periods WHERE subject_ref = $1"]
+erasure_cascade = [
+  "DELETE FROM billing_periods WHERE subject_ref = $1",
+  # Rows the application keys by what it knows, registered as "tenant:malo".
+  "DELETE FROM meter_read_corrections WHERE tenant = split_part($2, ':', 1) AND malo_id = split_part($2, ':', 2)",
+]
 ```
 
 Expiry skips request cascades. Configure `erasure_secret` to suppress
@@ -367,5 +396,10 @@ the systems that retain these other links.
 | At rest | Object-store SSE. Per-subject encryption is deliberately not used |
 | Serving surfaces | Read-only — the endpoints refuse mutating calls *and* the query path refuses non-query statements — and both hand back a service rather than binding a port, so authentication is yours to supply |
 | Supply chain | `cargo-deny` in CI with a pinned lockfile. Every licence and advisory exception carries a written reason and a revisit condition |
+
+Report a vulnerability privately through
+[GitHub security advisories](https://github.com/hupe1980/meterstore/security/advisories/new),
+never as a public issue; the [security policy](https://github.com/hupe1980/meterstore/blob/main/SECURITY.md)
+states the supported versions and the scope.
 
 Nothing here is legal advice. Deployments take their own.

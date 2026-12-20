@@ -76,7 +76,7 @@ fn the_handles_a_caller_holds_stay_the_size_they_are() {
     // writes readings; `StoreAdmin` runs the deployment's operations against a
     // table; `MeterCatalog` is the deployment, which is why the subject API —
     // including preview and expiry for its shared registry — lives there.
-    let expected = [("MeterStore", 33), ("StoreAdmin", 17), ("MeterCatalog", 33)];
+    let expected = [("MeterStore", 36), ("StoreAdmin", 17), ("MeterCatalog", 33)];
 
     let counts = public_methods();
     let mut wrong = Vec::new();

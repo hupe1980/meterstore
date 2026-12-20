@@ -2,6 +2,68 @@
 
 MeterStore is pre-1.0. Releases can change the Rust API and SQL schema.
 
+## [0.24.0] — 2026-12-20
+
+### Breaking changes
+
+- `metering` 0.39. Its breaking changes (`Policy::strom`, `Policy::days`,
+  `Rules::laengsvergleich`, the reordered `Procedure`, `Method::Calculated`) do
+  not reach MeterStore's API.
+- A retried `correct_if_current` succeeds: a slot already holding the
+  correction's successor with the same values returns `Duplicate`, in both
+  tiers. Of two identical concurrent corrections, one is `Superseded` and the
+  other `Duplicate`; a successor with other values is still
+  `PredecessorMismatch`.
+- `MeasurementSource::AutoSubstitute` has a `procedure` field; build it with
+  `MeasurementSource::from(&substitute)`.
+- `HotStore::append_single_tier` takes the application statements to run in
+  its transaction; a backend that cannot run them refuses a non-empty list.
+- `ColdSettings::build` returns `Option<ColdTier>` and `Deployment::cold` is an
+  `Option` (`None` for `catalog = "none"`). `TableStatus::watermark_lag_seconds`
+  is an `Option`, and `system.tables` has a `warehouse` column.
+- `Completeness` has a `days` field.
+
+### Features
+
+- **Application rows in the store's transaction.** `append_with`,
+  `append_readings_with` and `correct_if_current_with` run an
+  `ApplicationStatement` (one statement, values bound as `$1..$n`) after the rows
+  and before the commit; `SubjectRegistry::erase_with` and `erase_all_with` do
+  the same for an erasure. A failing statement commits nothing, a write that
+  publishes nothing runs none, and `Debug` never prints a bound value. Erasure
+  cascades also bind the natural identifier as `$2` and the namespace as `$3`.
+- **PostgreSQL alone.** `catalog = "none"` (`MeterStoreBuilder::without_warehouse`)
+  runs everything but archival; naming a warehouse later starts it.
+- **Location export.** `SeriesQuery::export()` returns a location's resolved
+  history with unit, resolution, quality code, version, source and `known_at`,
+  on the session's knowledge cut and tenant scope. `QueryResult::write_parquet`
+  and `write_csv` write any result exactly; `meterstore export <malo> --output
+  <file>` does both from the shell.
+- **Completeness per day.** `CompletenessQuery::by_day()` breaks each row down
+  by the stored Sparte's balancing day (`CompletenessDay`), each counter summing
+  to the row's total.
+- `SeriesQuery::collect_series()` returns a `metering::Series` on the stored
+  grid and day boundary.
+- A substitute stores its VDE FNN procedure as its `MVE` id (MVE001–MVE040) and
+  the method `CALCULATED`; `MeasurementSource::from(&ReadingSubstitute)` covers
+  register readings. Rows from earlier releases read as no procedure.
+- `SECURITY.md`: reporting channel, supported versions and the security
+  boundaries.
+
+### Fixes
+
+- A cold correction appends only the slots it publishes.
+- `Deployment::open` without a warehouse names `meterstore create` when the
+  table was never created.
+
+### Platform
+
+- DataFusion 54.2 and Arrow 58.4.2, inside the iceberg-rust ceiling.
+- PostgreSQL 19 is the default test server; CI keeps running the floor, 15.
+- Citations name EDI@Energy Allgemeine Festlegungen v6.1d Kap. 3.1, in force
+  since 1 October 2026; the clause is unchanged.
+- 1160 tests pass (616 unit, 506 integration and 38 doc).
+
 ## [0.23.0] — 2026-12-14
 
 ### Breaking changes

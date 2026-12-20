@@ -3,6 +3,7 @@
 pub mod catalog;
 mod conditional;
 pub mod iceberg;
+mod none;
 pub mod parquet;
 
 #[cfg(feature = "rest-catalog")]
@@ -13,3 +14,4 @@ pub use catalog::IcebergSqlCatalog;
 pub use catalog::S3TablesCatalog;
 pub use catalog::{ColdTier, WarehouseAuth};
 pub use iceberg::IcebergCold;
+pub use none::NoWarehouse;

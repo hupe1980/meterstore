@@ -57,6 +57,7 @@ pub fn status(rows: &[TableStatus], format: Format) -> Result<()> {
                 "table": r.table,
                 "watermark": instant(r.watermark),
                 "watermark_lag_seconds": r.watermark_lag_seconds,
+                "warehouse": r.warehouse,
                 "hot_partitions": r.hot_partitions,
                 "partitions_ahead": r.partitions_ahead,
                 "invariant_violations": r.invariant_violations,
@@ -76,7 +77,8 @@ pub fn status(rows: &[TableStatus], format: Format) -> Result<()> {
                 "{:<28} {:<26} {:>10} {:>10} {:>10} {:>10}  {}",
                 r.table,
                 instant(r.watermark),
-                fmt_lag(r.watermark_lag_seconds),
+                r.watermark_lag_seconds
+                    .map_or_else(|| "-".to_string(), fmt_lag),
                 r.hot_partitions,
                 r.partitions_ahead,
                 r.invariant_violations,
@@ -84,6 +86,12 @@ pub fn status(rows: &[TableStatus], format: Format) -> Result<()> {
                     true => "ok",
                     false => "DEGRADED",
                 },
+            );
+        }
+        if rows.iter().any(|r| !r.warehouse) {
+            println!(
+                "\nLAG is - where no warehouse is configured: nothing archives, and every \
+                 row stays in PostgreSQL."
             );
         }
         // Said in words rather than left to a reader to infer from a zero: these
@@ -397,6 +405,37 @@ pub fn query(result: &QueryResult, format: Format) -> Result<()> {
             Err(e) => println!("(cannot render {} row(s): {e})", result.num_rows()),
         }
         println!();
+        print_provenance(
+            result.watermarks(),
+            result.tiers_scanned(),
+            result.touched_hot_tier(),
+        );
+    })
+}
+
+/// What an export wrote, and the cut and boundary it answers to.
+pub fn export(
+    result: &QueryResult,
+    malo: &str,
+    output: &std::path::Path,
+    format: Format,
+) -> Result<()> {
+    let document = json!({
+        "malo_id": malo,
+        "output": output.display().to_string(),
+        "row_count": result.num_rows(),
+        "provenance": provenance(
+            result.watermarks(),
+            result.tiers_scanned(),
+            result.touched_hot_tier(),
+        ),
+    });
+    emit(format, &document, || {
+        println!(
+            "{} row(s) of {malo} written to {}",
+            result.num_rows(),
+            output.display()
+        );
         print_provenance(
             result.watermarks(),
             result.tiers_scanned(),
@@ -730,6 +769,7 @@ mod tests {
             first_gap: None,
             substituted: 0,
             not_billable: 0,
+            days: Vec::new(),
         };
 
         assert_eq!(

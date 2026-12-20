@@ -115,14 +115,18 @@ transaction is an `ErasureCascade`, never the caller's transaction.
 
 Arrow is reached **through DataFusion** (`crate::arrow`), never by a direct
 `arrow::` path, so a single `use` cannot introduce skew. `Cargo.toml` does
-declare `arrow` — the copy DataFusion already pulls, for the `json` feature
-`QueryResult::to_json` needs — and `just deps` fails the build if it diverges.
+declare `arrow` — the copy DataFusion already pulls, for the `json` and `csv`
+features `QueryResult` writes with — and `just deps` fails the build if it
+diverges.
 
 **`iceberg-rust` sets the ceiling.** `iceberg-datafusion` 0.11 requires
 `datafusion = "^54"` and `iceberg` 0.11 requires `arrow-array = "^58.4"`, and
-single-sourcing makes both binding on the whole crate. DataFusion 55 and Arrow
-59–60 exist and are unreachable while `iceberg-datafusion` is in the graph. That
-is not a maintenance lag — do not "update" it.
+single-sourcing makes both binding on the whole crate. DataFusion 55–56 and
+Arrow 59–60 exist and are unreachable while `iceberg-datafusion` 0.11 is in the
+graph. That is not a maintenance lag — do not "update" it. Patch releases inside
+the ceiling (`cargo update`) are fine. The adapter's successor is published from
+apache/datafusion-iceberg, and its 0.12 (DataFusion 56, Arrow 60) waits on
+`iceberg` 0.12; the move is one breaking step taken when both are on crates.io.
 
 ## Where things are
 

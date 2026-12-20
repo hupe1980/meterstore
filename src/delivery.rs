@@ -18,14 +18,15 @@
 //! wrote.
 //!
 //! Where a payload nests a vocabulary the domain publishes —
-//! [`Method`] and
-//! [`SubstitutionReason`] — the
-//! domain's own strings are stored. [`VirtualMeterKind`] has no upstream
+//! [`Method`], [`SubstitutionReason`] and [`Procedure`] — the domain's own
+//! strings are stored. [`VirtualMeterKind`] has no upstream
 //! home, so it is owned here with its spelling frozen.
 
 use jiff::Timestamp;
 use metering::ids::BdewCode;
-use metering::vee::substitute::{Method, SubstitutionReason};
+use metering::vee::substitute::{
+    Method, Procedure, ReadingSubstitute, Substitute, SubstitutionReason,
+};
 use metering::{MaloId, MeloId, MeterInterval, ObisCode, QualityFlag, Resolution};
 use serde::{Deserialize, Serialize};
 
@@ -34,7 +35,7 @@ use serde::{Deserialize, Serialize};
 /// Externally tagged with `SCREAMING_SNAKE_CASE` tags, so a payload reads
 /// `{"MSCONS": {…}}` and the encoder takes `source_kind` from that tag rather
 /// than from a second spelling. An `Option` field serialises as `null`, never as
-/// an absent key.
+/// an absent key — except `AutoSubstitute::procedure`, whose field doc says why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum MeasurementSource {
@@ -62,9 +63,23 @@ pub enum MeasurementSource {
         reason: String,
     },
     /// A substitute value formed by `metering::vee::substitute`.
+    ///
+    /// Build it from the slot with [`From<&Substitute>`](#impl-From%3C%26Substitute%3E-for-MeasurementSource),
+    /// which carries all three fields, rather than restating them.
     AutoSubstitute {
-        /// The procedure that formed it.
+        /// The method that formed it.
         method: Method,
+        /// The VDE FNN procedure, stored as its `MVE` id: what
+        /// [`Procedure`] names, with its meaning and clause. `None` where
+        /// `metering` gives none — outside the Strom chain and for an outage.
+        ///
+        /// The one `Option` written as an **absent key** rather than `null`:
+        /// a substitute without a procedure is then spelled exactly as every
+        /// substitute row written before the field existed, so one stored
+        /// value keeps one spelling and the stored-form corpus holds those rows
+        /// byte for byte. A JSON path reads an absent key and `null` alike.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        procedure: Option<Procedure>,
         /// Why a substitute was needed.
         reason: SubstitutionReason,
     },
@@ -138,6 +153,83 @@ impl MeasurementSource {
             Self::ChargeDetailRecord { .. } => "Ladevorgang (CDR)",
             Self::ClockAlignedMeterValue { .. } => "Ladepunkt-Zählwert",
             Self::DeviceLog { .. } => "Gerätelog",
+        }
+    }
+}
+
+/// The stored origin of one substitute slot: its method, reason and procedure.
+///
+/// ```
+/// use metering::prelude::*;
+/// use metering::vee::substitute::{Procedure, SubstitutionReason};
+/// use meterstore::delivery::MeasurementSource;
+///
+/// let day = DayBoundary::Strom.day(date(2026, 6, 1)).unwrap();
+/// let slots = day
+///     .intervals(Resolution::QUARTER_HOUR)
+///     .enumerate()
+///     .filter(|(i, _)| !(40..44).contains(i)) // one hour missing
+///     .map(|(_, slot)| MeterInterval::quarter_hour(slot.start(), dec!(1), QualityFlag::Measured))
+///     .collect::<Result<Vec<_>, _>>()?;
+/// let series = Series::new(Resolution::QUARTER_HOUR, DayBoundary::Strom, slots)?;
+/// let report = validate(&series, &Rules::strom(day, "2026-07-01T00:00Z".parse()?, None));
+/// let policy = Policy::strom(Fristenkalender::default(), SubstitutionReason::CommunicationFailure);
+/// let filled = substitute(&series, &report, &policy)?;
+///
+/// let source = MeasurementSource::from(&filled.substitutes[0]);
+/// assert!(matches!(
+///     source,
+///     MeasurementSource::AutoSubstitute { procedure: Some(Procedure::Interpolation), .. }
+/// ));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+impl From<&Substitute> for MeasurementSource {
+    fn from(slot: &Substitute) -> Self {
+        Self::AutoSubstitute {
+            method: slot.method,
+            procedure: slot.procedure,
+            reason: slot.reason,
+        }
+    }
+}
+
+/// The stored provenance of a register reading `metering` formed after the
+/// Zählerstand chain (MVE016–MVE029, or the held value MVE031): the procedure
+/// always, and the method it implies, so neither is restated by hand.
+///
+/// ```
+/// use metering::prelude::*;
+/// use metering::series::reading::MeterReading;
+/// use metering::vee::substitute::{
+///     Method, Procedure, ReadingPolicy, SubstitutionReason, substitute_readings,
+/// };
+/// use meterstore::delivery::MeasurementSource;
+///
+/// // The Hinweis's example for MVE024: three months between two readings.
+/// let readings = [
+///     MeterReading::measured("2025-09-30T22:00Z".parse()?, dec!(1203.802)),
+///     MeterReading::measured("2026-01-31T23:00Z".parse()?, dec!(11219.422)),
+/// ];
+/// let needed = ["2025-10-31T23:00Z".parse()?];
+/// let policy = ReadingPolicy::strom(SubstitutionReason::CommunicationFailure);
+/// let filled = substitute_readings(&readings, &needed, &policy)?;
+///
+/// assert_eq!(
+///     MeasurementSource::from(&filled.substitutes[0]),
+///     MeasurementSource::AutoSubstitute {
+///         method: Method::Interpolation,
+///         procedure: Some(Procedure::ReadingInterpolation),
+///         reason: SubstitutionReason::CommunicationFailure,
+///     }
+/// );
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+impl From<&ReadingSubstitute> for MeasurementSource {
+    fn from(reading: &ReadingSubstitute) -> Self {
+        Self::AutoSubstitute {
+            method: reading.procedure.method(),
+            procedure: Some(reading.procedure),
+            reason: reading.reason,
         }
     }
 }

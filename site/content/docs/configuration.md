@@ -14,7 +14,7 @@ max_connections = 16
 ddl_lock_timeout = "3s"          # how long DDL waits for a lock before giving up
 
 [cold]
-catalog = "rest"                 # or "sql", or "s3tables"
+catalog = "rest"                 # or "sql", "s3tables", or "none"
 uri = "https://catalog.internal" # endpoint (rest) or connection URL (sql)
 warehouse = "s3://edm/meterstore"
 namespace = "metering"
@@ -84,19 +84,29 @@ An EIC may name its **object type** — `"EIC:X"` a party (a Bilanzkreis),
 the database enforces too. A letter this build does not list is refused at
 `meterstore check`.
 
-## Which catalogue `[cold]` names
+## Which catalogue `[cold]` names {#catalogue}
 
-Three, and each is a cargo feature as well as a `catalog =` value.
+Three warehouses, each a cargo feature as well as a `catalog =` value, and
+`"none"` for a store that has no warehouse at all.
 
 | `catalog =` | Feature | `uri` | `warehouse` |
 |---|---|---|---|
 | `"rest"` *(default)* | `rest-catalog` *(default)* | Catalogue endpoint | Warehouse URI |
 | `"sql"` | `sql-catalog` *(default)* | PostgreSQL URL, normally `[hot] url` | Warehouse URI |
 | `"s3tables"` | `s3tables` | unused | Table bucket **ARN** |
+| `"none"` | always compiled | must be absent | must be absent |
 
 For S3 Tables, `warehouse` holds `arn:aws:s3tables:<region>:<account>:bucket/<name>`;
 anything else is refused at `meterstore check`. Naming a catalogue whose feature
 was not compiled in is an error that says so.
+
+With `catalog = "none"`, PostgreSQL holds everything and nothing archives:
+reads, writes, corrections, erasure and SQL all work, maintenance keeps
+partitions ahead and skips archival and expiry, `system.tables` reports
+`warehouse = false` with no lag, and an explicit archival run is refused as a
+configuration error before it touches a partition. Naming a warehouse later is
+the whole migration — the next maintenance run starts archiving the settled
+windows.
 
 Turn `sql-catalog` off in a workspace that also links an embedded SQLite
 ([why](@/docs/getting-started.md#install)).

@@ -33,8 +33,14 @@ pub struct TableStatus {
     pub table: String,
     /// Where cold ends and hot begins.
     pub watermark: Timestamp,
-    /// How far behind wall clock the watermark sits.
-    pub watermark_lag_seconds: i64,
+    /// How far behind wall clock the watermark sits, or `None` without a
+    /// warehouse: nothing archives, so there is no lag to measure, and one
+    /// measured against the empty watermark would page an operator for a
+    /// configuration.
+    pub watermark_lag_seconds: Option<i64>,
+    /// Whether a warehouse holds the settled history. `false` for a store on
+    /// PostgreSQL alone ([`NoWarehouse`](crate::cold::NoWarehouse)).
+    pub warehouse: bool,
     /// Hot partitions that exist, attached or detached.
     ///
     /// Partitions rather than rows: counting rows means scanning the hot tier,
@@ -64,7 +70,8 @@ fn status_schema() -> SchemaRef {
             DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             false,
         ),
-        Field::new("watermark_lag_seconds", DataType::Int64, false),
+        Field::new("watermark_lag_seconds", DataType::Int64, true),
+        Field::new("warehouse", DataType::Boolean, false),
         Field::new("hot_partitions", DataType::Int64, false),
         Field::new("partitions_ahead", DataType::Int64, false),
         Field::new("invariant_violations", DataType::Int64, false),
@@ -127,6 +134,7 @@ impl<'a> SystemTables<'a> {
         )
         .await?;
         let violations = self.hot.invariant_violations(table, watermark).await? as i64;
+        let warehouse = self.cold.has_warehouse();
 
         crate::observe::metrics()
             .invariant_violations
@@ -149,7 +157,8 @@ impl<'a> SystemTables<'a> {
         Ok(TableStatus {
             table: table.to_string(),
             watermark: watermark.get(),
-            watermark_lag_seconds: (now - watermark.get()).as_secs(),
+            watermark_lag_seconds: warehouse.then(|| (now - watermark.get()).as_secs()),
+            warehouse,
             hot_partitions,
             partitions_ahead,
             invariant_violations: violations,
@@ -477,6 +486,9 @@ pub fn status_batch(rows: &[TableStatus]) -> Result<RecordBatch> {
                     .map(|r| r.watermark_lag_seconds)
                     .collect::<Vec<_>>(),
             )),
+            Arc::new(BooleanArray::from(
+                rows.iter().map(|r| r.warehouse).collect::<Vec<_>>(),
+            )),
             Arc::new(Int64Array::from(
                 rows.iter().map(|r| r.hot_partitions).collect::<Vec<_>>(),
             )),
@@ -553,7 +565,8 @@ mod tests {
         TableStatus {
             table: "readings_versions".to_string(),
             watermark: ts("2026-07-20T00:00Z"),
-            watermark_lag_seconds: 86_400,
+            watermark_lag_seconds: Some(86_400),
+            warehouse: true,
             hot_partitions: 21,
             partitions_ahead: 14,
             invariant_violations: violations,

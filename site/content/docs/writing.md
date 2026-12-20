@@ -217,6 +217,60 @@ approved predecessor. The next attempt checks it against the current tier.
 After a lost acknowledgement, read the slot and its history to establish
 whether the correction committed.
 
+### Committing the application's own rows {#application-rows}
+
+The row an application writes because of a write — the audit record of a
+correction, the receipt of a delivery — is evidence only if it cannot exist
+without the readings, nor they without it. A second transaction after the
+store's leaves a window where one is durable and the other is not, and the
+store owns its connection. So the store runs the statement for you, in its own
+transaction, after the rows and before the commit:
+
+```rust
+use meterstore::ApplicationStatement;
+
+let audit = ApplicationStatement::new(
+    "INSERT INTO meter_read_corrections (correction_id, malo_id, corrected_by, reason)
+     VALUES ($1::uuid, $2, $3, $4)",
+)?
+.bind(correction_id.to_string())
+.bind(malo_id)
+.bind(operator)
+.bind(reason);
+store.correct_if_current_with(&approved, &[audit]).await?;
+```
+
+`append_with` does the same for a plain append, and `append_readings_with` for
+a Zählerstandsgang — the log of a register reading `metering` formed after the
+Zählerstand chain commits with the reading. A stale predecessor, a refused
+row or a failing statement leaves neither the readings nor the row.
+
+The statement is yours, trusted like a migration; data reaches it only as bound
+values. It is one statement whose placeholders are exactly `$1..$n` for the
+`n` values bound — `text`, `bigint`, `numeric`, `boolean` and `timestamptz`,
+each nullable — and any other column type takes a cast (`$1::uuid`). A
+mismatch is a configuration error before the transaction opens. `Debug` prints
+the statement and the type of each value, never a value.
+
+Both writes need one PostgreSQL transaction, so every interval must be at or
+above the watermark. A batch below it is Iceberg's, which shares no
+transaction: `append_with` refuses it with `MixedTierBatch` or a configuration
+error, and `correct_if_current_with` refuses statements for a cold correction.
+Archival advancing past the batch meanwhile is the retryable `BoundaryMoved`.
+
+**A retry is the recovery.** A correction whose acknowledgement was lost — a
+timeout, a crash — is retried with the same call. A slot already holding the
+correction's successor with the same values is answered `Duplicate` and written
+nothing; only `Superseded` says this call made the transition. A successor with
+other values is someone else's correction and refused with
+`PredecessorMismatch`. The commit lands only on the snapshot its check ran
+against, so a retry never appends a slot twice. A write that publishes nothing
+runs no statement, because the attempt that published committed them.
+
+Below the watermark Iceberg shares no transaction with PostgreSQL, so order the
+application's row around the correction: commit it as *pending*, call
+`correct_if_current`, mark it done. After a crash, retry the pending ones.
+
 ### Recovering an interrupted append
 
 A routed append can commit hot rows before a cold write fails. An authoritative

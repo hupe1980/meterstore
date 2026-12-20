@@ -136,6 +136,51 @@ pub struct Completeness {
     pub substituted: u64,
     /// Intervals whose quality bars them from billing.
     pub not_billable: u64,
+    /// The same counts per balancing day, ascending — only when the query asked
+    /// for them ([`CompletenessQuery::by_day`]), empty otherwise.
+    ///
+    /// Every day the row judged or delivered on, so each counter's days sum to
+    /// the row's total. The day is the stored Sparte's: the Gastag for gas, the
+    /// Berlin calendar day otherwise, 92 or 100 quarter hours on a DST day.
+    pub days: Vec<CompletenessDay>,
+}
+
+/// One balancing day of a [`Completeness`] row.
+///
+/// What a coverage view draws per day: `missing` is a gap, `not_billable` a day
+/// that is present but cannot be invoiced as delivered, `substituted` a day
+/// carried by Ersatzwerte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompletenessDay {
+    /// The balancing day.
+    pub day: Date,
+    /// Intervals the day should hold within the queried range; zero on a grid
+    /// with no fixed count per day.
+    pub expected: u64,
+    /// Intervals stored.
+    pub actual: u64,
+    /// Intervals the day should hold and does not.
+    pub missing: u64,
+    /// Rows beyond the expectation.
+    pub surplus: u64,
+    /// Intervals carrying a substitute value.
+    pub substituted: u64,
+    /// Intervals whose quality bars them from billing.
+    pub not_billable: u64,
+}
+
+impl CompletenessDay {
+    const fn empty(day: Date) -> Self {
+        Self {
+            day,
+            expected: 0,
+            actual: 0,
+            missing: 0,
+            surplus: 0,
+            substituted: 0,
+            not_billable: 0,
+        }
+    }
 }
 
 impl Completeness {
@@ -484,6 +529,8 @@ pub(crate) struct Request<'a> {
     pub seen_since: Option<Timestamp>,
     /// Equality predicates conjoined onto both scans.
     pub narrowing: &'a [(String, ScalarValue)],
+    /// Whether each row carries its per-day breakdown.
+    pub by_day: bool,
 }
 
 /// Run the aggregate and roll it up to one row per channel.
@@ -518,6 +565,7 @@ async fn compute_traced(
         to,
         seen_since,
         narrowing,
+        by_day,
     } = request;
     if to <= from {
         return Err(Error::config(format!(
@@ -574,7 +622,7 @@ async fn compute_traced(
         coverage_of(spans, &mixed, from, to)
     };
 
-    let mut rows = roll_up_covered(daily, from, to, &coverage);
+    let mut rows = roll_up_covered(daily, from, to, &coverage, by_day);
 
     if let Some(since) = seen_since {
         let plan = roster_plan(resolved, table, discriminators, since, from, narrowing)?;
@@ -590,7 +638,7 @@ async fn compute_traced(
         for batch in &batches {
             roster.extend(decode_roster(batch, discriminators)?);
         }
-        rows.extend(silent_rows(&rows, roster, from, to));
+        rows.extend(silent_rows(&rows, roster, from, to, by_day));
         // The report is otherwise ordered by the roll-up's `BTreeMap`, and a
         // silent channel appended at the end would read as a different kind of
         // row rather than as one more channel. Sorted on the reported key.
@@ -907,6 +955,7 @@ fn silent_rows(
     roster: Vec<Channel>,
     from: Timestamp,
     to: Timestamp,
+    by_day: bool,
 ) -> Vec<Completeness> {
     use std::collections::BTreeSet;
 
@@ -931,6 +980,18 @@ fn silent_rows(
         .map(|c| {
             let (expected, first_gap) =
                 expected_over_range(from, to, c.resolution.as_deref(), c.sparte);
+            let days = if by_day {
+                expectations(from, to, c.resolution.as_deref(), c.sparte)
+                    .into_iter()
+                    .map(|(day, expected)| CompletenessDay {
+                        expected,
+                        missing: expected,
+                        ..CompletenessDay::empty(day)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             Completeness {
                 malo_id: c.malo_id,
                 obis_code: c.obis_code,
@@ -944,6 +1005,7 @@ fn silent_rows(
                 first_gap,
                 substituted: 0,
                 not_billable: 0,
+                days,
             }
         })
         .collect()
@@ -1109,7 +1171,7 @@ fn decode_daily(batch: &RecordBatch, discriminators: &[String]) -> Result<Vec<Da
 /// whole range".
 #[cfg(test)]
 fn roll_up(daily: Vec<DailyRow>, from: Timestamp, to: Timestamp) -> Vec<Completeness> {
-    roll_up_covered(daily, from, to, &Default::default())
+    roll_up_covered(daily, from, to, &Default::default(), false)
 }
 
 /// The roll-up, with the days several grids delivered on judged by
@@ -1119,6 +1181,7 @@ fn roll_up_covered(
     from: Timestamp,
     to: Timestamp,
     coverage: &std::collections::BTreeMap<(DayKey, Date), Coverage>,
+    by_day: bool,
 ) -> Vec<Completeness> {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -1147,10 +1210,10 @@ fn roll_up_covered(
         actual: u64,
         substituted: u64,
         not_billable: u64,
-        /// Days this grid produced rows on, and how many. Bounded by the data
-        /// rather than by the range, so a decade-long report over a channel that
-        /// delivered a week holds a week.
-        delivered: BTreeMap<Date, u64>,
+        /// Days this grid produced rows on, and what they held. Bounded by the
+        /// data rather than by the range, so a decade-long report over a channel
+        /// that delivered a week holds a week.
+        delivered: BTreeMap<Date, CompletenessDay>,
     }
 
     let mut cells: BTreeMap<ChannelKey, Cell> = BTreeMap::new();
@@ -1185,8 +1248,14 @@ fn roll_up_covered(
         cell.substituted += row.substituted;
         cell.not_billable += row.not_billable;
         // A day is visited once per quality flag, so its rows arrive in several
-        // pieces and the count is a sum rather than an assignment.
-        *cell.delivered.entry(row.day).or_insert(0) += row.actual;
+        // pieces and the counts are sums rather than assignments.
+        let day = cell
+            .delivered
+            .entry(row.day)
+            .or_insert_with(|| CompletenessDay::empty(row.day));
+        day.actual += row.actual;
+        day.substituted += row.substituted;
+        day.not_billable += row.not_billable;
 
         reported
             .entry(attribution)
@@ -1225,6 +1294,30 @@ fn roll_up_covered(
         missing: u64,
         surplus: u64,
         first_gap: Option<Date>,
+        /// What each judged day was charged, when the breakdown is asked for.
+        days: BTreeMap<Date, CompletenessDay>,
+    }
+
+    impl Tally {
+        fn charge(&mut self, day: Date, expected: u64, missing: u64, surplus: u64, by_day: bool) {
+            self.expected += expected;
+            self.missing += missing;
+            self.surplus += surplus;
+            // The span is ascending, so the first day that is short is the
+            // earliest one.
+            if missing > 0 && self.first_gap.is_none() {
+                self.first_gap = Some(day);
+            }
+            if by_day {
+                let entry = self
+                    .days
+                    .entry(day)
+                    .or_insert_with(|| CompletenessDay::empty(day));
+                entry.expected += expected;
+                entry.missing += missing;
+                entry.surplus += surplus;
+            }
+        }
     }
 
     // `cells` is ordered and `Attribution` leads its key, so every grid of one
@@ -1288,12 +1381,13 @@ fn roll_up_covered(
                     .position(|(key, _)| key.1 == covered.closing)
                     .map(|i| &mut tallies[i])
                 {
-                    slot.expected += covered.expected;
-                    slot.missing += covered.missing;
-                    slot.surplus += covered.surplus;
-                    if covered.missing > 0 && slot.first_gap.is_none() {
-                        slot.first_gap = Some(*day);
-                    }
+                    slot.charge(
+                        *day,
+                        covered.expected,
+                        covered.missing,
+                        covered.surplus,
+                        by_day,
+                    );
                 }
                 continue;
             }
@@ -1308,7 +1402,7 @@ fn roll_up_covered(
                 in_force = next.clone();
             }
             for ((slot, (key, cell)), values) in tallies.iter_mut().zip(group).zip(&expectations) {
-                let actual = cell.delivered.get(day).copied();
+                let actual = cell.delivered.get(day).map(|d| d.actual);
                 // A grid judges a day it delivered on. A day nobody delivered on
                 // is judged once, by the grid that was in force.
                 let judges = actual.is_some() || (delivered_by.is_none() && in_force == key.1);
@@ -1325,24 +1419,37 @@ fn roll_up_covered(
                     continue;
                 }
                 let actual = actual.unwrap_or(0);
-                slot.expected += expected;
                 // Both directions are summed **per day** and neither is derived
                 // from the channel totals. Over the totals a surplus on one day
                 // would net against a shortfall on another and the channel would
                 // report as complete — which is exactly the answer completeness says
                 // surplus must never be able to produce, since the two are
                 // different conditions rather than opposite signs of one.
-                slot.missing += expected.saturating_sub(actual);
-                slot.surplus += actual.saturating_sub(expected);
-                // The span is ascending, so the first day that is short is the
-                // earliest one.
-                if expected > actual && slot.first_gap.is_none() {
-                    slot.first_gap = Some(*day);
-                }
+                slot.charge(
+                    *day,
+                    expected,
+                    expected.saturating_sub(actual),
+                    actual.saturating_sub(expected),
+                    by_day,
+                );
             }
         }
 
-        for ((key, cell), tally) in group.iter().zip(tallies) {
+        for ((key, cell), mut tally) in group.iter().zip(tallies) {
+            let days = if by_day {
+                for (day, delivered) in &cell.delivered {
+                    let entry = tally
+                        .days
+                        .entry(*day)
+                        .or_insert_with(|| CompletenessDay::empty(*day));
+                    entry.actual += delivered.actual;
+                    entry.substituted += delivered.substituted;
+                    entry.not_billable += delivered.not_billable;
+                }
+                tally.days.into_values().collect()
+            } else {
+                Vec::new()
+            };
             out.push(Completeness {
                 malo_id: key.0.0.clone(),
                 obis_code: key.0.1.clone(),
@@ -1356,6 +1463,7 @@ fn roll_up_covered(
                 first_gap: tally.first_gap,
                 substituted: cell.substituted,
                 not_billable: cell.not_billable,
+                days,
             });
         }
     }
@@ -1479,6 +1587,7 @@ pub struct CompletenessQuery<'a> {
     seen_since: Option<Timestamp>,
     /// Equality predicates conjoined onto **both** scans, in declaration order.
     narrowing: Vec<(String, ScalarValue)>,
+    by_day: bool,
 }
 
 impl std::fmt::Debug for CompletenessQuery<'_> {
@@ -1488,6 +1597,7 @@ impl std::fmt::Debug for CompletenessQuery<'_> {
             .field("to", &self.to)
             .field("seen_since", &self.seen_since)
             .field("narrowing", &self.narrowing)
+            .field("by_day", &self.by_day)
             .finish_non_exhaustive()
     }
 }
@@ -1504,6 +1614,7 @@ impl<'a> CompletenessQuery<'a> {
             to,
             seen_since: None,
             narrowing: Vec::new(),
+            by_day: false,
         }
     }
 
@@ -1613,6 +1724,20 @@ impl<'a> CompletenessQuery<'a> {
         self
     }
 
+    /// Break each row down by balancing day ([`Completeness::days`]).
+    ///
+    /// The view a coverage ribbon draws: per day, what was expected, what is
+    /// stored, what is missing and what cannot be billed — on the stored grid,
+    /// per channel identity, and on the stored Sparte's day, so a gas day runs
+    /// 06:00 to 06:00 and a DST day holds 92 or 100 quarter hours. Opt-in,
+    /// because a portfolio-wide report over years would otherwise carry a row
+    /// per channel per day nobody asked for.
+    #[must_use]
+    pub const fn by_day(mut self) -> Self {
+        self.by_day = true;
+        self
+    }
+
     /// Run the report.
     ///
     /// The same thing `.await` does; spelled out for a caller that wants the
@@ -1629,6 +1754,7 @@ impl<'a> CompletenessQuery<'a> {
                 to: self.to,
                 seen_since: self.seen_since,
                 narrowing: &self.narrowing,
+                by_day: self.by_day,
             },
         )
         .await
@@ -1883,6 +2009,7 @@ impl TableProvider for CompletenessProvider {
                 to: self.to,
                 seen_since: self.seen_since,
                 narrowing: &[],
+                by_day: false,
             },
         )
         .await
@@ -2403,7 +2530,7 @@ mod tests {
         let judge = |rows: Vec<Span>, daily: Vec<DailyRow>| {
             let mixed = mixed_days(&daily);
             let coverage = coverage_of(rows, &mixed, from, to);
-            roll_up_covered(daily, from, to, &coverage)
+            roll_up_covered(daily, from, to, &coverage, false)
         };
 
         // A clean conversion at noon: the day is covered once, so complete,
@@ -2827,7 +2954,13 @@ mod tests {
         // channel with no rows, so the most severe incompleteness there is — a
         // meter that stopped entirely — is *absent* from the report rather than
         // reported as empty. The roster is the only thing that can supply it.
-        let silent = silent_rows(&[], vec![channel(Sparte::Strom, Some("PT15M"))], FROM, TO);
+        let silent = silent_rows(
+            &[],
+            vec![channel(Sparte::Strom, Some("PT15M"))],
+            FROM,
+            TO,
+            false,
+        );
 
         assert_eq!(silent.len(), 1);
         let row = &silent[0];
@@ -2859,6 +2992,7 @@ mod tests {
             vec![channel(Sparte::Strom, Some("PT1H"))],
             FROM,
             TO,
+            false,
         );
         assert!(silent.is_empty(), "{silent:?}");
     }
@@ -2867,7 +3001,13 @@ mod tests {
     fn a_silent_gas_channel_is_measured_on_the_gastag() {
         // The Gastag runs 06:00 to 06:00, so a month-long range clips six hours
         // off each end day rather than expecting two whole extra days.
-        let silent = silent_rows(&[], vec![channel(Sparte::Gas, Some("PT15M"))], FROM, TO);
+        let silent = silent_rows(
+            &[],
+            vec![channel(Sparte::Gas, Some("PT15M"))],
+            FROM,
+            TO,
+            false,
+        );
         assert_eq!(silent.len(), 1);
         // The Gastage tile the timeline exactly as the calendar days do, so the
         // range holds the same number of quarter-hours however it is cut into
@@ -2881,7 +3021,7 @@ mod tests {
     fn a_silent_channel_with_no_grid_reports_nothing_to_judge() {
         // No declared resolution means no expectation, in both directions: the
         // row must not claim a month-long gap it cannot measure.
-        let silent = silent_rows(&[], vec![channel(Sparte::Strom, None)], FROM, TO);
+        let silent = silent_rows(&[], vec![channel(Sparte::Strom, None)], FROM, TO, false);
         assert_eq!(silent.len(), 1);
         assert_eq!(silent[0].expected, 0);
         assert_eq!(silent[0].missing, 0);
@@ -2901,6 +3041,7 @@ mod tests {
             ],
             FROM,
             TO,
+            false,
         );
         assert_eq!(silent.len(), 1);
     }
@@ -2922,7 +3063,7 @@ mod tests {
             TO,
         );
 
-        let silent = silent_rows(&reported, vec![tenant("a"), tenant("b")], FROM, TO);
+        let silent = silent_rows(&reported, vec![tenant("a"), tenant("b")], FROM, TO, false);
         assert_eq!(silent.len(), 1);
         assert_eq!(silent[0].identity, vec![("tenant".into(), "b".into())]);
     }

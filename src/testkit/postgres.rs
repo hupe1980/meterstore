@@ -75,11 +75,14 @@ pub const FLOOR: u32 = 15;
 /// there, so the lock properties the tests assert would have been asserted
 /// against the one server where they do not hold.
 ///
-/// **18, because it is the release a new deployment installs.** Fast-path lock
-/// slots there are sized from `max_locks_per_transaction` rather than sixteen per
+/// **19, because it is the release a new deployment installs.** Fast-path lock
+/// slots are sized from `max_locks_per_transaction` rather than sixteen per
 /// backend, which matters to a statement reaching many partitions through the
-/// parent; this crate's own hot scan reads one partition per statement.
-pub const IMAGE_TAG: &str = "18-alpine";
+/// parent; this crate's own hot scan reads one partition per statement. None of
+/// 19's incompatibilities reaches this crate: it keeps no `inet` column under a
+/// btree_gist index, binds every value rather than writing escaped literals, and
+/// matches no wait-event name.
+pub const IMAGE_TAG: &str = "19-alpine";
 
 /// Override the server every suite runs against.
 ///

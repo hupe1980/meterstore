@@ -277,6 +277,42 @@ impl<'a> SeriesQuery<'a> {
         Ok(self.collect_with_provenance().await?.0)
     }
 
+    /// Run the read and return `metering`'s own [`Series`](metering::Series).
+    ///
+    /// The type `metering`'s computations take — `allocate`, `validate`,
+    /// `substitute` — built from what the store holds: the declared grid and the
+    /// day boundary of the stored Sparte ([`day_boundary`](crate::planner::day_boundary)),
+    /// so a gas series is cut on the Gastag without the caller restating it.
+    ///
+    /// `None` has the meaning it has in [`collect`](Self::collect): the range held
+    /// no rows. The intervals are not completed: a gap stays a gap, which is what
+    /// `metering`'s validation is there to find.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`collect`](Self::collect) refuses — two channels or two
+    /// readings folded into one — and [`Error::Decode`] when the stored rows
+    /// declare no grid or do not lie on it.
+    pub async fn collect_series(self) -> Result<Option<metering::Series>> {
+        let Some(resolved) = self.resolve().await?.0 else {
+            return Ok(None);
+        };
+        let what = format!("series of {}", resolved.series.malo_id);
+        let resolution = resolved.series.resolution.ok_or_else(|| {
+            Error::decode(
+                &what,
+                "the delivery declares no grid and its channel has no default",
+            )
+        })?;
+        metering::Series::new(
+            resolution,
+            crate::planner::day_boundary(resolved.sparte),
+            resolved.series.intervals,
+        )
+        .map(Some)
+        .map_err(|e| Error::decode(&what, e.to_string()))
+    }
+
     /// As [`collect`](Self::collect), but also naming the commodity.
     ///
     /// A [`MeasurementSeries`] is deliberately a channel of numbers and carries no
@@ -300,6 +336,86 @@ impl<'a> SeriesQuery<'a> {
     /// Use this when exporting provenance or taking a predecessor version for a correction.
     pub async fn collect_deliveries(self) -> Result<Vec<crate::encode::StoredSeries>> {
         Ok(self.scan().await?.0)
+    }
+
+    /// The location's version-resolved history, ready to hand to someone else.
+    ///
+    /// One row per interval in force, with the columns that make it readable
+    /// without this crate — `malo_id`, `melo_id`, `obis_code`, `sparte`, `from`,
+    /// `to`, `value`, `unit`, `resolution`, `quality`, `source_kind`,
+    /// `source_detail`, `version`, `recorded_at` — and `known_at`, the knowledge
+    /// cut the rows answer to. Units, quality and provenance are `metering`'s
+    /// stored codes, not prose: interpreting them is the reader's, with the
+    /// published code lists. Write the result with
+    /// [`write_parquet`](super::QueryResult::write_parquet) or
+    /// [`write_csv`](super::QueryResult::write_csv).
+    ///
+    /// The cut is the session's. On a session from
+    /// [`as_known_at`](crate::MeterStore::as_known_at) `known_at` is that
+    /// instant and a later correction is invisible; on an ordinary session it is
+    /// the instant the export ran. The scope is the session's too: under
+    /// [`scoped`](crate::MeterStore::scoped), another party's location exports
+    /// no rows rather than an error that would confirm it exists.
+    ///
+    /// ```no_run
+    /// # async fn demo(store: meterstore::MeterStore) -> Result<(), Box<dyn std::error::Error>> {
+    /// use jiff::Timestamp;
+    /// let from: Timestamp = "2025-01-01T00:00Z".parse().unwrap();
+    /// let to: Timestamp = "2027-01-01T00:00Z".parse().unwrap();
+    /// let history = store.series("50820849851")?.range(from, to).export().await?;
+    /// history.write_parquet(std::fs::File::create("50820849851.parquet")?)?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] on a session that reads one tier or a pinned snapshot
+    /// ([`Historical`](crate::planner::ReadMode::Historical),
+    /// [`Operational`](crate::planner::ReadMode::Operational),
+    /// [`AsOf`](crate::planner::ReadMode::AsOf)): a history missing a tier, or cut
+    /// at a commit rather than at a knowledge instant, would carry a `known_at`
+    /// that misstates it. Use [`as_known_at`](crate::MeterStore::as_known_at).
+    pub async fn export(self) -> Result<super::QueryResult> {
+        use crate::planner::ReadMode;
+        let known_at = match self.store.read_mode() {
+            ReadMode::AsKnownAt(at) => at,
+            ReadMode::Unified => Timestamp::now(),
+            other => {
+                return Err(Error::config(format!(
+                    "an export reads both tiers at a knowledge instant, and a {other:?} session \
+                     reads one tier or a pinned snapshot, so known_at would misstate it. \
+                     Export from the store itself, or from MeterStore::as_known_at"
+                )));
+            }
+        };
+        let (conditions, mut params) = self.predicate();
+        params.push(crate::encode::schema::timestamp_scalar(known_at));
+        let columns = [
+            col::MALO_ID,
+            col::MELO_ID,
+            col::OBIS_CODE,
+            col::SPARTE,
+            col::FROM,
+            col::TO,
+            col::VALUE,
+            col::UNIT,
+            col::RESOLUTION,
+            col::QUALITY,
+            col::SOURCE_KIND,
+            col::SOURCE_DETAIL,
+            col::VERSION,
+            col::RECORDED_AT,
+        ]
+        .map(|name| format!(r#""{name}""#))
+        .join(", ");
+        let sql = format!(
+            r#"SELECT {columns}, ${known} AS known_at FROM "{table}" WHERE {conditions} ORDER BY {order}"#,
+            known = params.len(),
+            table = self.store.resolved_table(),
+            conditions = conditions.join(" AND "),
+            order = merge_key_order(&self.store.config().merge_key()),
+        );
+        self.store.query_with_params(&sql, params).await
     }
 
     /// As [`collect`](Self::collect), but also returning the commodity **and** the

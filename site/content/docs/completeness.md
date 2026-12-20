@@ -85,6 +85,28 @@ rows is a day whose whole expectation is missing, so a meter that stopped on
 > mid-month reports the remainder as missing; it consults no clock. Ask about
 > periods that are over, or end the range at the last settled instant.
 
+### Day by day {#by-day}
+
+A coverage view draws a day at a time. `.by_day()` keeps the totals and adds
+`days` to every row: per balancing day, what was expected, stored, missing,
+surplus, substituted and not billable.
+
+```rust
+for row in store.completeness(from, to).malo(malo)?.by_day().await? {
+    for day in &row.days {
+        ribbon.paint(day.day, day.missing, day.not_billable, day.substituted);
+    }
+}
+```
+
+The day is the stored Sparte's, never re-derived: a gas day runs 06:00 to 06:00
+and a DST day holds 92 or 100 quarter hours, so the short gas day of spring is
+the Gastag that *starts* on the Saturday. Each counter's days sum to the row's
+total. A day clipped by the range expects only the part inside it. `not_billable`
+follows `metering`'s `QualityFlag::is_billable`. Without `.by_day()` the list is
+empty, because a portfolio report over years has no use for one row per
+channel per day.
+
 ### Which grid an absent day belongs to
 
 There is one row per channel **per grid**. A day nobody delivered on is charged

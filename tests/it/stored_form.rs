@@ -61,7 +61,7 @@ fn mscons() -> MeasurementSource {
 /// `MeasurementSource` fails to compile here rather than leaving a shape of
 /// `source_detail` no corpus has recorded.
 fn every_source() -> Vec<MeasurementSource> {
-    use metering::vee::substitute::{Method, SubstitutionReason};
+    use metering::vee::substitute::{Method, Procedure, SubstitutionReason};
     use meterstore::delivery::VirtualMeterKind;
 
     let mut all = vec![
@@ -107,13 +107,22 @@ fn every_source() -> Vec<MeasurementSource> {
     for method in Method::ALL {
         all.push(MeasurementSource::AutoSubstitute {
             method,
+            procedure: None,
             reason: SubstitutionReason::CommunicationFailure,
         });
     }
     for reason in SubstitutionReason::ALL {
         all.push(MeasurementSource::AutoSubstitute {
             method: Method::Interpolation,
+            procedure: None,
             reason,
+        });
+    }
+    for procedure in Procedure::ALL {
+        all.push(MeasurementSource::AutoSubstitute {
+            method: procedure.method(),
+            procedure: Some(procedure),
+            reason: SubstitutionReason::CommunicationFailure,
         });
     }
     for rule in VirtualMeterKind::ALL {

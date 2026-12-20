@@ -34,7 +34,7 @@
 //! # And the Bilanzierungsmonat
 //!
 //! The boundary carries **up to the month**, which is the market's own rule
-//! rather than an extrapolation — EDI@Energy *Allgemeine Festlegungen* v6.1c,
+//! rather than an extrapolation — EDI@Energy *Allgemeine Festlegungen* v6.1d,
 //! Kap. 3.1 spells the Bilanzierungsmonat Juni 2021 out as 01.06 00:00 to 01.07
 //! 00:00 for Strom and 01.06 **06:00** to 01.07 **06:00** for Gas. That is what
 //! [`balancing_month`] returns, and it is the month an MSCONS version scope is
@@ -172,7 +172,7 @@ pub fn balancing_month_bounds(day: Date, sparte: Sparte) -> Option<(Timestamp, T
 /// UTC range.
 ///
 /// [`balancing_month_bounds`] addressed by name rather than by a date inside it.
-/// Both boundaries are EDI@Energy *Allgemeine Festlegungen* v6.1c, Kap. 3.1:
+/// Both boundaries are EDI@Energy *Allgemeine Festlegungen* v6.1d, Kap. 3.1:
 /// Strom runs 00:00 to 00:00 and Gas 06:00 to 06:00.
 ///
 /// ```rust
@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn the_bilanzierungsmonat_carries_the_boundary_up() {
-        // EDI@Energy Allgemeine Festlegungen v6.1c Kap. 3.1: the gas
+        // EDI@Energy Allgemeine Festlegungen v6.1d Kap. 3.1: the gas
         // Bilanzierungsmonat runs 06:00 on the first to 06:00 on the first of
         // the next, so the first six hours of a calendar month belong to the
         // previous one.

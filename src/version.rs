@@ -187,7 +187,7 @@ impl fmt::Display for Version {
 /// It is a local month, because German market processes are defined in local
 /// time: an interval starting 2026-07-31T23:00Z is already August in Berlin.
 /// For gas it is not the calendar month at all. EDI@Energy *Allgemeine
-/// Festlegungen* v6.1c, Kap. 3.1 defines the Bilanzierungsmonat Juni 2021 as
+/// Festlegungen* v6.1d, Kap. 3.1 defines the Bilanzierungsmonat Juni 2021 as
 /// 01.06 00:00 to 01.07 00:00 for Strom and 01.06 **06:00** to 01.07 **06:00**
 /// for Gas, so an interval at 02:00 local on 1 March belongs to February's gas
 /// scope.
@@ -784,7 +784,7 @@ mod tests {
     fn the_gas_bilanzierungsmonat_is_cut_at_the_gastag_boundary() {
         use crate::ts;
 
-        // EDI@Energy Allgemeine Festlegungen v6.1c Kap. 3.1: the gas
+        // EDI@Energy Allgemeine Festlegungen v6.1d Kap. 3.1: the gas
         // Bilanzierungsmonat Juni 2021 covers 01.06 06:00 to 01.07 06:00, so the
         // first six hours of a calendar month belong to the previous one.
         //

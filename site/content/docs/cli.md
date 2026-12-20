@@ -157,6 +157,22 @@ the schema and the same provenance without running the statement. A statement of
 meterstore query - < settlement.sql
 ```
 
+## Handing over a location's history
+
+```bash
+meterstore export 41373559241 --output 41373559241.parquet \
+    --from 2025-01-01T00:00:00Z --to 2027-01-01T00:00:00Z
+meterstore export 41373559241 --output before.csv --known-at 2026-11-30T00:00:00Z
+```
+
+One row per interval in force, with the unit, resolution, quality code, version,
+source and `known_at`, the knowledge cut the rows answer to. The extension picks
+the format: `.parquet` keeps exact decimal types, `.csv` writes them as exact
+text under a header. Anything else is refused before a connection is opened.
+`--known-at` exports what was known then, so a later correction is left out. The
+file is written beside the target and renamed into place, so a failed export
+leaves nothing behind. See [Exporting a location](@/docs/querying.md#export).
+
 ## Asking whether a month is complete
 
 ```bash

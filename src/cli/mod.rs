@@ -262,6 +262,41 @@ pub enum Command {
         gaps_only: bool,
     },
 
+    /// Export one location's version-resolved history to a file.
+    ///
+    /// The file a final customer or an eligible party is handed: one row per
+    /// interval in force, with unit, resolution, quality code, version, source
+    /// and `known_at`, the knowledge cut the rows answer to. The format follows
+    /// the extension — `.parquet` keeps exact decimal types, `.csv` writes them
+    /// as exact text under a header. `--known-at` exports what was known then,
+    /// so a later correction is left out.
+    ///
+    /// Written beside the target and renamed into place, so a failed export
+    /// leaves no truncated file behind.
+    Export {
+        /// The Marktlokation.
+        #[arg(value_name = "MALO")]
+        malo: String,
+        /// Where to write: `history.parquet` or `history.csv`.
+        #[arg(long, short, value_name = "FILE")]
+        output: PathBuf,
+        /// Only this table; required when the deployment configures several.
+        #[arg(long, value_name = "NAME")]
+        table: Option<String>,
+        /// Range start, RFC 3339, inclusive.
+        #[arg(long, value_name = "TS")]
+        from: Option<String>,
+        /// Range end, RFC 3339, exclusive.
+        #[arg(long, value_name = "TS")]
+        to: Option<String>,
+        /// Only this OBIS channel.
+        #[arg(long, value_name = "OBIS")]
+        obis: Option<String>,
+        /// Export what was known at this instant, RFC 3339.
+        #[arg(long, value_name = "TS")]
+        known_at: Option<String>,
+    },
+
     /// Show the query plan and the tiers it would read, without running it.
     ///
     /// What a slow query is actually doing: which tiers, over what range, and
@@ -521,6 +556,25 @@ async fn run(cli: &Cli) -> Result<()> {
             )
             .await
         }
+        Command::Export {
+            malo,
+            output,
+            table,
+            from,
+            to,
+            obis,
+            known_at,
+        } => {
+            export(
+                cli,
+                malo,
+                output,
+                table.as_deref(),
+                [from.as_deref(), to.as_deref(), known_at.as_deref()],
+                obis.as_deref(),
+            )
+            .await
+        }
         Command::Explain { sql } => explain(cli, sql).await,
         Command::Snapshots { table } => snapshots(cli, table.as_deref()).await,
         Command::Audit { table, column } => audit(cli, table.as_deref(), column.as_deref()).await,
@@ -597,6 +651,7 @@ fn check(path: &std::path::Path) -> Result<()> {
         CatalogKind::Rest if settings.cold.ca_file.is_some() => "HTTPS (private CA bundle)",
         CatalogKind::Rest => "HTTPS (platform trust)",
         CatalogKind::S3Tables => "AWS SDK transport",
+        CatalogKind::None => "none: PostgreSQL alone, nothing archives",
     };
     println!("{}: valid", path.display());
     println!("  hot: {hot}\n  catalog: {cold}");
@@ -933,6 +988,92 @@ async fn completeness(
     render::completeness(&rows, from, to, cli.format)
 }
 
+/// The file kinds `export` writes, named by the output's extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportFile {
+    Parquet,
+    Csv,
+}
+
+impl ExportFile {
+    fn of(path: &std::path::Path) -> Result<Self> {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some(e) if e.eq_ignore_ascii_case("parquet") => Ok(Self::Parquet),
+            Some(e) if e.eq_ignore_ascii_case("csv") => Ok(Self::Csv),
+            _ => Err(Error::config(format!(
+                "--output {} names no format this export writes. End it in .parquet \
+                 (exact decimal types) or .csv (exact text under a header)",
+                path.display()
+            ))),
+        }
+    }
+}
+
+async fn export(
+    cli: &Cli,
+    malo: &str,
+    output: &std::path::Path,
+    only: Option<&str>,
+    [from, to, known_at]: [Option<&str>; 3],
+    obis: Option<&str>,
+) -> Result<()> {
+    // Everything that can be refused without a connection is refused first.
+    let kind = ExportFile::of(output)?;
+    let from = from.map(|t| parse_instant("--from", t)).transpose()?;
+    let to = to.map(|t| parse_instant("--to", t)).transpose()?;
+    let known_at = known_at
+        .map(|t| parse_instant("--known-at", t))
+        .transpose()?;
+
+    let catalog = open(cli).await?;
+    let store = match selected(&catalog, only)?.as_slice() {
+        [store] => (*store).clone(),
+        several => {
+            return Err(Error::config(format!(
+                "this deployment configures {} tables; name the one to export with --table",
+                several.len()
+            )));
+        }
+    };
+    let store = match known_at {
+        Some(at) => store.as_known_at(at).await?,
+        None => store,
+    };
+    let mut query = store.series(malo)?;
+    if let Some(obis) = obis {
+        query = query.obis(obis)?;
+    }
+    if let Some(from) = from {
+        query = query.since(from);
+    }
+    if let Some(to) = to {
+        query = query.until(to);
+    }
+    let result = query.export().await?;
+
+    let mut partial = output.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    let file = std::fs::File::create(&partial)
+        .map_err(|e| Error::config(format!("cannot write {}: {e}", partial.display())))?;
+    let written = match kind {
+        ExportFile::Parquet => result.write_parquet(std::io::BufWriter::new(file)),
+        ExportFile::Csv => result.write_csv(std::io::BufWriter::new(file)),
+    };
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
+    std::fs::rename(&partial, output).map_err(|e| {
+        Error::config(format!(
+            "cannot move {} to {}: {e}",
+            partial.display(),
+            output.display()
+        ))
+    })?;
+    render::export(&result, malo, output, cli.format)
+}
+
 async fn explain(cli: &Cli, sql: &str) -> Result<()> {
     let sql = read_sql(sql)?;
     let catalog = open(cli).await?;
@@ -1001,7 +1142,15 @@ async fn serve(
     use crate::serve::FlightSqlServer;
 
     let deployment = Settings::from_path(&cli.config)?.connect().await?;
-    let facade = deployment.cold.catalog_facade();
+    let facade = match (&deployment.cold, catalog_addr) {
+        (Some(tier), _) => Some(tier.catalog_facade()),
+        (None, Some(_)) => {
+            return Err(Error::config(
+                "--catalog serves the Iceberg tables, and [cold] catalog = \"none\" has none",
+            ));
+        }
+        (None, None) => None,
+    };
     let catalog = deployment.open().await?;
 
     let flight_addr = bind_address(addr)?;
@@ -1029,7 +1178,7 @@ async fn serve(
             let _ = flight_stop.changed().await;
         });
 
-    let Some(catalog_addr) = catalog_addr else {
+    let (Some(catalog_addr), Some(facade)) = (catalog_addr, facade) else {
         return flight
             .await
             .map_err(|e| Error::Storage(format!("Flight SQL server: {e}")));

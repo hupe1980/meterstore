@@ -125,6 +125,60 @@ fn no_document_names_a_floor_the_code_does_not_declare() {
 }
 
 #[test]
+fn the_support_statement_names_the_floor_and_the_default_server() {
+    // "Integration-tested on 15 and N" is two claims: the floor CI runs, and the
+    // server every other run uses. The second is a pinned image tag, and moving
+    // it leaves the sentence naming a server the suite no longer starts — the
+    // floor check above cannot see that, because 15 stays right.
+    let source = repo("src/testkit/postgres.rs");
+    let declared = |prefix: &str| -> u32 {
+        let rest = source.split_once(prefix).expect("a declared constant").1;
+        rest.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .expect("a major version")
+    };
+    let floor = declared("pub const FLOOR: u32 = ");
+    let default = declared("pub const IMAGE_TAG: &str = \"");
+
+    let mut wrong = Vec::new();
+    for file in ["README.md", "site/content/docs/getting-started.md"] {
+        let text = repo(file);
+        let pair = format!(" {floor} and ");
+        let named: Vec<u32> = text
+            .match_indices(&pair)
+            .filter_map(|(index, _)| {
+                let rest = &text[index + pair.len()..];
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        if named.is_empty() {
+            wrong.push(format!(
+                "  {file}: names no \"{floor} and N\" support statement"
+            ));
+        }
+        for version in named {
+            if version != default {
+                wrong.push(format!(
+                    "  {file}: says tested on {floor} and {version}, the default image is {default}"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        wrong.is_empty(),
+        "a support statement disagrees with the constants:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
 fn ci_and_the_local_gate_check_the_same_feature_sets() {
     // `--all-features` hides a broken feature combination entirely, so the point
     // of both lists is the narrow sets. Spelled twice — once for the matrix CI

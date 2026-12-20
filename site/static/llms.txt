@@ -6,8 +6,10 @@
 
 - [Getting started](https://hupe1980.github.io/meterstore/docs/getting-started/): Install the library or CLI and configure a store.
 - [Storage model](https://hupe1980.github.io/meterstore/docs/storage-model/): Interpret interval identity, correction versions and energy-sharing provenance.
-- [Writing readings](https://hupe1980.github.io/meterstore/docs/writing/): Append deliveries, replay a batch and correct an interval.
-- [Querying](https://hupe1980.github.io/meterstore/docs/querying/): Read resolved measurements and inspect which tiers contributed.
+- [Writing readings](https://hupe1980.github.io/meterstore/docs/writing/): Append deliveries, correct an interval and commit the application's own rows in the same transaction.
+- [Querying](https://hupe1980.github.io/meterstore/docs/querying/): Read resolved measurements, see which tiers contributed and export a location's history as Parquet or CSV.
+- [Completeness](https://hupe1980.github.io/meterstore/docs/completeness/): Find missing and surplus intervals per channel and per balancing day, DST and Gastag included.
+- [Configuration](https://hupe1980.github.io/meterstore/docs/configuration/): Declare tables, TLS, catalogues, and run on PostgreSQL alone with `catalog = "none"`.
 - [Reproducibility](https://hupe1980.github.io/meterstore/docs/reproducibility/): Reproduce a settlement using a snapshot, version ceiling or transaction-time cutoff.
 - [Tenant privacy](https://hupe1980.github.io/meterstore/docs/privacy/): Separate registry namespaces, preview mapping expiry and audit erasure history.
 - [CLI](https://hupe1980.github.io/meterstore/docs/cli/): Run SQL, schedule archival and interpret JSON reports.

@@ -9,8 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// Every documentation-bearing file: `src/`, `tests/`, the site pages, and
-/// `README.md`.
+/// Every documentation-bearing file: `src/`, `tests/`, the site pages,
+/// `README.md` and `SECURITY.md`.
 ///
 /// Two root Markdown files are deliberately absent, for different reasons.
 /// `CHANGELOG.md` is the one place history belongs, and the whole point of the
@@ -38,7 +38,7 @@ fn documented_files() -> Vec<(PathBuf, String)> {
     for dir in ["src", "tests", "site/content"] {
         walk(&root.join(dir), &mut paths);
     }
-    paths.push(root.join("README.md"));
+    paths.extend(ROOT_PAGES.map(|page| root.join(page)));
 
     assert!(paths.len() > 40, "the file walk found almost nothing");
     paths
@@ -48,6 +48,87 @@ fn documented_files() -> Vec<(PathBuf, String)> {
             (p, text)
         })
         .collect()
+}
+
+/// The Markdown files at the repository root that GitHub renders as pages and
+/// whose relative links therefore resolve against the checkout.
+const ROOT_PAGES: [&str; 2] = ["README.md", "SECURITY.md"];
+
+/// Every relative link in a root page names a file that exists and, where it
+/// carries a fragment into a site page, a heading that page has.
+///
+/// `SECURITY.md` states no boundary itself; it points at the page that does.
+/// A pointer to a moved page or a renamed heading leaves a reporter with a
+/// policy that names a defence and links nothing.
+#[test]
+fn every_relative_link_in_a_root_page_resolves() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut broken = Vec::new();
+    for page in ROOT_PAGES {
+        let text = std::fs::read_to_string(root.join(page)).expect("read");
+        for target in markdown_link_targets(&text) {
+            if target.contains("://") || target.starts_with('#') || target.starts_with("mailto:") {
+                continue;
+            }
+            let (path, fragment) = target.split_once('#').unwrap_or((target, ""));
+            let file = root.join(path);
+            if !file.exists() {
+                broken.push(format!("{page}: {target} (no such file)"));
+            } else if !fragment.is_empty() {
+                let body = std::fs::read_to_string(&file).expect("read link target");
+                if !heading_anchors(&body).iter().any(|a| a == fragment) {
+                    broken.push(format!("{page}: {target} (no such heading)"));
+                }
+            }
+        }
+    }
+    assert!(broken.is_empty(), "broken links:\n{}", broken.join("\n"));
+}
+
+/// The `(target)` of every inline Markdown link `[text](target)`.
+fn markdown_link_targets(text: &str) -> Vec<&str> {
+    text.match_indices("](")
+        .filter_map(|(at, _)| {
+            let rest = &text[at + 2..];
+            rest.find(')').map(|end| rest[..end].trim())
+        })
+        .collect()
+}
+
+/// The anchors a site page's headings produce: an explicit `{#id}`, or the
+/// heading text slugified as the site generator does — lowercase, punctuation
+/// dropped, whitespace runs joined by `-`.
+fn heading_anchors(page: &str) -> Vec<String> {
+    page.lines()
+        .filter(|l| l.starts_with('#'))
+        .map(|l| {
+            let heading = l.trim_start_matches('#').trim();
+            if let Some((_, id)) = heading.split_once("{#") {
+                return id.trim_end_matches('}').to_owned();
+            }
+            heading
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '-' || *c == '_')
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join("-")
+        })
+        .collect()
+}
+
+#[test]
+fn the_link_check_catches_a_missing_page_and_a_renamed_heading() {
+    let page = "## Errors, and which to retry\n## Locks {#locks-and-ddl}\n";
+    let anchors = heading_anchors(page);
+    assert!(anchors.contains(&"errors-and-which-to-retry".to_owned()));
+    assert!(anchors.contains(&"locks-and-ddl".to_owned()));
+    assert!(!anchors.contains(&"errors".to_owned()));
+    assert_eq!(
+        markdown_link_targets("see [a](x.md#y) and [b](https://e.org)"),
+        ["x.md#y", "https://e.org"]
+    );
 }
 
 /// The longest a single `///` block may run.

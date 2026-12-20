@@ -68,7 +68,7 @@ day. Both produce a plausible daily curve. The column is computed at write time
 because SQL dialects differ on timestamp arithmetic.
 
 The same boundary carries up to the **month**: EDI@Energy *Allgemeine
-Festlegungen* v6.1c, Kap. 3.1 defines the gas Bilanzierungsmonat as 01.06 06:00
+Festlegungen* v6.1d, Kap. 3.1 defines the gas Bilanzierungsmonat as 01.06 06:00
 to 01.07 06:00, so `version_scope`'s `YYYY-MM` for a gas row is cut at 06:00 too.
 A row at 02:00 local on 1 March carries February's scope. A Bilanzierungsmonat is
 a whole number of balancing days, so the monthly roll-up is a `DATE` operation on

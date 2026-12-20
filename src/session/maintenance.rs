@@ -462,7 +462,28 @@ impl Maintenance {
         store: &crate::session::MeterStore,
         now: Timestamp,
     ) -> Result<TableMaintenance> {
-        let archival = store.admin().archive(now, self.max_windows).await?;
+        // A table without a warehouse has nothing to archive into and no
+        // snapshot to expire. Asked directly, both refuse; the cycle skips them,
+        // because what else archival does — keeping the write frontier supplied
+        // with partitions — and the sweep and invariant check are owed on
+        // PostgreSQL alone too.
+        let archival = match store.admin().cold_store().has_warehouse() {
+            true => store.admin().archive(now, self.max_windows).await?,
+            false => {
+                let config = store.config();
+                store
+                    .admin()
+                    .hot_store()
+                    .ensure_partitions(
+                        config.name(),
+                        now,
+                        now + config.partition_headroom(),
+                        config.archival_step(),
+                    )
+                    .await?;
+                Vec::new()
+            }
+        };
 
         // Expiry is a **metadata mutation**, so it belongs to the replica that
         // won the archive lease and to no other. Every replica runs the same

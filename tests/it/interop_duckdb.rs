@@ -517,3 +517,144 @@ async fn a_foreign_engine_can_read_the_audit_trail() {
         "the timestamp should read as a date, not as an ordinal tuple: {first}"
     );
 }
+
+#[tokio::test]
+async fn duckdb_reads_a_location_history_export_exactly_on_both_knowledge_cuts() {
+    // A final customer's 24 months [MsbG § 61 Abs. 1 Nr. 4] handed over as a
+    // file, read by an engine that shares no code with the writer. Exact means
+    // the decimal sum DuckDB computes from each file is the one the export holds,
+    // to the last of six places — a CSV that wrote floats, or a Parquet decimal
+    // only `parquet-rs` reads, fails here. Two cuts, because a correction inside
+    // the window is the case where "the history" has two right answers.
+    const DAYS: i64 = 730;
+    const CORRECTED: u128 = 20_280_101_000_001;
+    let harness = TestHarness::start().await.expect("harness");
+    let end = START + SignedDuration::from_hours(24 * DAYS);
+    harness
+        .ensure_partitions(START, end + SignedDuration::from_hours(24))
+        .await
+        .expect("partitions");
+    harness.seed_watermark(START).await.expect("watermark");
+    let store = harness.store().await.expect("store");
+
+    let history = MeteringWorkload::new(START)
+        .seed(0x6066)
+        .malo_ids(1)
+        .days(DAYS)
+        .generate()
+        .expect("workload");
+    let malo = history[0].series.malo_id.to_string();
+    // One batch, as a backfill arrives; a day per call would time the call.
+    store.append(&history).await.expect("ingest");
+    // Two days into the cold tier, so the export crosses the watermark.
+    store
+        .admin()
+        .archive(START + SignedDuration::from_hours(48), 2)
+        .await
+        .expect("archive");
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let before = Timestamp::now();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let correction = MeteringWorkload::new(START + SignedDuration::from_hours(24 * 400))
+        .seed(0xC0FFEE)
+        .malo_ids(1)
+        .days(1)
+        .version(CORRECTED)
+        .generate()
+        .expect("correction");
+    harness.ingest(&store, &correction).await.expect("correct");
+
+    let now = store
+        .series(malo.as_str())
+        .expect("malo")
+        .range(START, end)
+        .export()
+        .await
+        .expect("export now");
+    let then_store = store.as_known_at(before).await.expect("cut");
+    let then = then_store
+        .series(malo.as_str())
+        .expect("malo")
+        .range(START, end)
+        .export()
+        .await
+        .expect("export before");
+    assert!(now.spans_tiers(), "the export crosses the watermark");
+
+    // What the export holds, summed here from the Arrow decimals.
+    let tally = |result: &meterstore::QueryResult| {
+        use meterstore::arrow::array::AsArray;
+        use meterstore::arrow::datatypes::Decimal128Type;
+        let (mut rows, mut sum, mut corrected) = (0_usize, 0_i128, 0_usize);
+        for batch in result.batches() {
+            let value = batch.column_by_name("value").expect("value");
+            let version = batch.column_by_name("version").expect("version");
+            let (value, version) = (
+                value.as_primitive::<Decimal128Type>(),
+                version.as_primitive::<Decimal128Type>(),
+            );
+            for i in 0..batch.num_rows() {
+                rows += 1;
+                sum += value.value(i);
+                corrected += usize::from(version.value(i) == CORRECTED as i128);
+            }
+        }
+        format!(
+            "{rows},{},{corrected}",
+            Decimal::from_i128_with_scale(sum, 6)
+        )
+    };
+    let (now_tally, then_tally) = (tally(&now), tally(&then));
+    assert_eq!(now_tally.split(',').next_back(), Some("96"), "{now_tally}");
+    assert_eq!(then_tally.split(',').next_back(), Some("0"), "{then_tally}");
+    assert_ne!(now_tally, then_tally, "the correction changes the history");
+
+    let dir = harness.warehouse().join("export");
+    std::fs::create_dir_all(&dir).expect("export dir");
+    for (name, result) in [("now", &now), ("then", &then)] {
+        result
+            .write_parquet(
+                std::fs::File::create(dir.join(format!("{name}.parquet"))).expect("file"),
+            )
+            .expect("parquet");
+        result
+            .write_csv(std::fs::File::create(dir.join(format!("{name}.csv"))).expect("file"))
+            .expect("csv");
+    }
+
+    let read = |file: &str| {
+        let path = dir.join(file).display().to_string();
+        if file.ends_with(".csv") {
+            format!(
+                "read_csv('{path}', header = true, \
+                 types = {{'value': 'DECIMAL(18,6)', 'version': 'DECIMAL(20,0)'}})"
+            )
+        } else {
+            format!("read_parquet('{path}')")
+        }
+    };
+    let script = ["now.parquet", "now.csv", "then.parquet", "then.csv"]
+        .iter()
+        .enumerate()
+        .map(|(order, file)| {
+            format!(
+                "SELECT {order} AS o, count(*) AS n, sum(value) AS s, \
+                 count(*) FILTER (WHERE version = {CORRECTED}) AS c FROM {}",
+                read(file)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let rows = duckdb(
+        harness.warehouse(),
+        &format!("SELECT n, s, c FROM ({script}) ORDER BY o;"),
+    )
+    .await;
+
+    assert_eq!(
+        rows[1..],
+        [now_tally.clone(), now_tally, then_tally.clone(), then_tally],
+        "DuckDB read each file to the export's exact figures: {rows:?}"
+    );
+}

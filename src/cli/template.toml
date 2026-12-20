@@ -18,6 +18,7 @@ ddl_lock_timeout = "3s"
 [cold]
 # "sql" uses a PostgreSQL-backed catalog. "rest" connects to an Iceberg REST
 # catalog. For "s3tables", set warehouse to the AWS table bucket ARN.
+# "none" keeps everything in PostgreSQL (no uri, no warehouse, nothing archives).
 catalog = "sql"
 # SQL follows the [hot] TLS rule. For REST, use an https:// endpoint.
 # REST only, replace platform trust with a PEM bundle for this client

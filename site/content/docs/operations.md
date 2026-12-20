@@ -154,7 +154,7 @@ quarantined table and `INVALID_ARGUMENT` for a statement the client got wrong.
 ## System tables
 
 ```sql
-SELECT "table", watermark, watermark_lag_seconds,
+SELECT "table", watermark, watermark_lag_seconds, warehouse,
        hot_partitions, partitions_ahead, invariant_violations, healthy
 FROM system.tables;
 ```
@@ -167,6 +167,10 @@ FROM system.tables;
   hold a row written now or later; at zero the next insert fails. A table with
   **no partitions at all** is exempt (a new table has no frontier to run out of).
   A store that cannot enumerate its partitions reports `-1` and is *not* healthy.
+
+`warehouse` is false for a store configured with `catalog = "none"`; its
+`watermark_lag_seconds` is `NULL`, because nothing is meant to archive and a
+growing lag would page somebody for a deployment working as configured.
 
 Three more relations answer questions that otherwise need Iceberg metadata by
 hand:

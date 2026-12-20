@@ -1,6 +1,6 @@
 [package]
 name = "meterstore"
-version = "0.23.0"
+version = "0.24.0"
 edition = "2024"
 authors = ["hupe1980"]
 description = "Query German metering time series across PostgreSQL and Apache Iceberg with one SQL statement in Rust."
@@ -8,8 +8,8 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/meterstore"
 homepage = "https://hupe1980.github.io/meterstore"
 documentation = "https://docs.rs/meterstore"
-keywords = ["metering", "iceberg", "timeseries", "postgres", "datafusion"]
-categories = ["database", "data-structures"]
+keywords = ["metering", "energy", "iceberg", "postgres", "timeseries"]
+categories = ["database", "database-implementations"]
 readme = "README.md"
 # Iceberg 0.11 sets the minimum toolchain.
 rust-version = "1.95"
@@ -34,8 +34,8 @@ url = "2.5"
 # iceberg-datafusion 0.11 requires DataFusion 54. Keep one Arrow graph.
 datafusion = "54.1"
 async-trait = "0.1"
-# Enable JSON on the Arrow version DataFusion uses.
-arrow = { version = "58.4", default-features = false, features = ["json"] }
+# Enable JSON and CSV on the Arrow version DataFusion uses.
+arrow = { version = "58.4", default-features = false, features = ["json", "csv"] }
 
 iceberg = "0.11"
 iceberg-datafusion = "0.11"
@@ -52,7 +52,7 @@ sqlx = { version = "0.9", default-features = false, features = ["postgres", "run
 # Enable decimals on the driver to avoid pulling in SQLite. pgtime handles dates.
 sqlx-postgres = { version = "0.9", default-features = false, features = ["rust_decimal"] }
 
-metering = { version = "0.36.0", features = ["serde"] }
+metering = { version = "0.39.0", features = ["serde"] }
 
 # Keep serde off jiff and rust_decimal. Stored formats use explicit codecs.
 jiff = { version = "1", default-features = false, features = ["std"] }

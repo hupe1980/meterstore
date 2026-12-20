@@ -630,14 +630,17 @@ impl PostgresHot {
         batch: &RecordBatch,
         guard: Option<(SignedDuration, &dyn ColdStore)>,
         expected: Option<&[crate::ScopedVersion]>,
+        statements: &[crate::ApplicationStatement],
     ) -> Result<Vec<crate::session::Displacement>> {
         // The reporting snapshot is valid only for a committed transaction.
-        // Both a serialization failure and a deadlock confirm a complete abort.
+        // Both a serialization failure and a deadlock confirm a complete abort,
+        // so the application's statements run again in the next attempt: the
+        // aborted one committed none of them.
         let mut attempts = 0;
         loop {
             attempts += 1;
             match self
-                .insert_reporting_once(table, merge_key, batch, guard, expected)
+                .insert_reporting_once(table, merge_key, batch, guard, expected, statements)
                 .await
             {
                 Err(Error::ConcurrentWrite) if attempts < 3 => {
@@ -655,6 +658,7 @@ impl PostgresHot {
         batch: &RecordBatch,
         guard: Option<(SignedDuration, &dyn ColdStore)>,
         expected: Option<&[crate::ScopedVersion]>,
+        statements: &[crate::ApplicationStatement],
     ) -> Result<Vec<crate::session::Displacement>> {
         use crate::session::{Displacement, Effect, StoredValue};
 
@@ -840,10 +844,14 @@ impl PostgresHot {
         // transaction: one stale slot refuses the whole correction.
         if let Some(expected) = expected {
             for ((key, written), expected) in rows.iter().zip(expected) {
-                expected.require_current(
-                    current.get(key).map(|held| &held.version),
-                    (&key.0, &key.1, key.2),
-                )?;
+                // A retry whose first attempt committed finds its own successor:
+                // that slot is answered, not stale, and the insert below
+                // reports it `Duplicate`.
+                let held = current.get(key);
+                if !held.is_some_and(|held| held.already_publishes(written)) {
+                    expected
+                        .require_current(held.map(|held| &held.version), (&key.0, &key.1, key.2))?;
+                }
                 if written.version != expected.next()? {
                     return Err(Error::encode(
                         col::VERSION,
@@ -853,6 +861,16 @@ impl PostgresHot {
             }
         }
         let inserted = self.insert_rows(&mut tx, table, merge_key, batch).await?;
+
+        // The application's rows, on this connection and before the commit, so
+        // they and the readings are durable together or not at all — and only
+        // when this write published something. A batch that inserted nothing is
+        // a replay or a retry whose first attempt committed, and that attempt
+        // committed its statements with it: running them again would record
+        // one write twice.
+        if inserted > 0 {
+            crate::statement::run_all(&mut tx, statements).await?;
+        }
 
         // Folded in ascending version order, so a batch carrying two versions of
         // one reading reports the second as superseding the first rather than
@@ -2779,6 +2797,7 @@ impl HotStore for PostgresHot {
         batch: &RecordBatch,
         cold: &dyn ColdStore,
         expected: Option<&[crate::ScopedVersion]>,
+        statements: &[crate::ApplicationStatement],
     ) -> Result<Vec<crate::session::Displacement>> {
         self.insert_reporting(
             config.name(),
@@ -2786,6 +2805,7 @@ impl HotStore for PostgresHot {
             batch,
             Some((config.archival_step(), cold)),
             expected,
+            statements,
         )
         .await
     }
@@ -2799,7 +2819,7 @@ impl HotStore for PostgresHot {
         let mut out = Vec::new();
         for batch in batches {
             out.extend(
-                self.insert_reporting(table, merge_key, batch, None, None)
+                self.insert_reporting(table, merge_key, batch, None, None, &[])
                     .await?,
             );
         }
@@ -3231,8 +3251,8 @@ mod tests {
 
     #[test]
     fn only_checked_statements_reach_sqlx() {
-        // A built statement reaches `sqlx` through `checked`, or through an
-        // `ErasureCascade`, which holds the deployment's own SQL. A third
+        // A built statement reaches `sqlx` through `checked`, or through
+        // `statement::execute`, which runs the deployment's own SQL. A third
         // `AssertSqlSafe` would be a statement nothing checked.
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).expect("read src") {
@@ -3267,13 +3287,16 @@ mod tests {
         assert_eq!(
             sites.len(),
             2,
-            "AssertSqlSafe outside `checked` and `ErasureCascade::run`: {sites:#?}"
+            "AssertSqlSafe outside `checked` and `statement::execute`: {sites:#?}"
         );
         assert!(
             sites.iter().any(|s| s.contains("hot/postgres.rs")),
             "{sites:#?}"
         );
-        assert!(sites.iter().any(|s| s.contains("erasure.rs")), "{sites:#?}");
+        assert!(
+            sites.iter().any(|s| s.contains("statement.rs")),
+            "{sites:#?}"
+        );
     }
 
     use super::*;

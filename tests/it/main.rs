@@ -15,6 +15,7 @@
 //! fixtures, and test names, while the dependency graph is linked only once.
 
 mod api_surface;
+mod application_rows;
 mod archival_end_to_end;
 mod calendar_delegation;
 mod catalog_facade;
@@ -34,6 +35,7 @@ mod engine_errors;
 mod erasure;
 mod flight_sql;
 mod foreign_catalog;
+mod hot_only;
 mod hot_postgres;
 mod hot_writer;
 mod interop;
@@ -47,6 +49,7 @@ mod query_end_to_end;
 mod reproducibility_end_to_end;
 mod schema_evolution;
 mod settings_deployment;
+mod sharing_months;
 mod stored_form;
 mod sub_quarter_hour;
 mod subject_erasure_store;

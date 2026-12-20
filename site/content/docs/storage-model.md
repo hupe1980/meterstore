@@ -86,7 +86,12 @@ distribution keys and rounding policy. If you also archive the settlement
 output, deserialize it as `metering::allocation::sharing::SharingAllocation`.
 Restoration checks quarter balances and rejects archived totals that disagree
 with the quarters. To reproduce the allocation itself, rerun `allocate` with
-the agreement and original input series.
+the agreement and original input series: `collect_series()` reads each one as
+the `metering::Series` it takes, and `as_known_at` reads them as they were known
+when the allocation ran. The test suite does exactly that with `metering`'s
+published energy-sharing months — two plants, three members, both DST days and a
+corrected first delivery — and every total matches the file to the last decimal
+whether the month is read from PostgreSQL, from Iceberg or across the watermark.
 
 When a revised agreement changes a share, append a correction
 with the new revision. A read with `as_known_at` returns the agreement revision
@@ -102,9 +107,40 @@ delivery's origin and its audit trail are process state, which `metering` does
 not model — and every derive there states its spelling.
 
 `source_detail` carries **nested** vocabularies — `AutoSubstitute` holds
-`metering`'s `Method` and `SubstitutionReason`, `VirtualMeter` a
-`VirtualMeterKind` — so retagging one of those leaves `source_kind` correct and
-only the payload stops decoding.
+`metering`'s `Method`, `SubstitutionReason` and VDE FNN `Procedure`,
+`VirtualMeter` a `VirtualMeterKind` — so retagging one of those leaves
+`source_kind` correct and only the payload stops decoding.
+
+### A substitute names its procedure {#substitute-procedure}
+
+A substitute formed by `metering`'s Strom chain carries the VDE FNN procedure
+that formed it as its `MVE` id; what each id means, and the clause that defines
+it, is `metering`'s
+[`Procedure`](https://docs.rs/metering/latest/metering/vee/substitute/enum.Procedure.html).
+Build the source from the slot rather than restating its fields, so the
+procedure cannot be left behind:
+
+```rust
+let source = MeasurementSource::from(&filled.substitutes[0]);
+```
+
+A register reading formed after the Zählerstand chain (`substitute_readings`,
+MVE016–MVE029) converts the same way, from its `ReadingSubstitute`. Every id
+from MVE001 to MVE040 is stored as written, including those `metering` reads
+from another Messwertverarbeiter but never forms, and a value calculated from
+other registers carries the method `CALCULATED`.
+
+```json
+{"AUTO_SUBSTITUTE":{"method":"INTERPOLATION","procedure":"MVE008","reason":"COMMUNICATION_FAILURE"}}
+```
+
+The key is absent where `metering` gives no procedure — a gas substitute, which
+follows the MeteringCode chain, and an outage — so such a row is spelled exactly
+as every substitute row written before the field existed. A JSON path reads the
+absent key as `NULL`. To select every interpolated value in an external engine, filter
+`source_kind = 'AUTO_SUBSTITUTE'` and the payload's `procedure`, for example
+`json_extract_string(source_detail, '$.AUTO_SUBSTITUTE.procedure') = 'MVE008'` in
+DuckDB.
 
 `provenance` carries RFC 3339 timestamps, which is what lets an external engine
 cast one straight out of the JSON:
@@ -118,7 +154,7 @@ feature-gated `serde` impl: the on-disk shape is this crate's, whatever else the
 build enables.
 
 A typed read returns `Error::Decode` for an `AUTO_SUBSTITUTE` payload with an
-unknown procedure code, a noncanonical resolution such as `PT60S`, or a
+unknown method or procedure code, a noncanonical resolution such as `PT60S`, or a
 Marktpartner-ID that fails both check-digit procedures. External engines can
 inspect the raw text.
 
@@ -203,7 +239,7 @@ month.
 
 It is a *local* month: an interval starting `2026-07-31T23:00Z` is already August
 in Berlin. For gas it is not the calendar month at all. EDI@Energy *Allgemeine Festlegungen*
-v6.1c, Kap. 3.1 spells out the Bilanzierungsmonat Juni 2021 as 01.06 00:00 to
+v6.1d, Kap. 3.1 spells out the Bilanzierungsmonat Juni 2021 as 01.06 00:00 to
 01.07 00:00 for Strom and 01.06 **06:00** to 01.07 **06:00** for Gas — the Gastag
 boundary carries all the way up, so a gas month is a whole number of Gastage
 rather than a calendar month shifted. An interval at 02:00 local on 1 March

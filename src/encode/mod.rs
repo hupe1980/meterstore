@@ -2314,7 +2314,7 @@ mod tests {
     /// a list that is complete and one that was complete when it was written.
     fn every_source_variant() -> Vec<MeasurementSource> {
         use crate::delivery::VirtualMeterKind;
-        use metering::vee::substitute::{Method, SubstitutionReason};
+        use metering::vee::substitute::{Method, Procedure, SubstitutionReason};
 
         let all = vec![
             source(),
@@ -2327,7 +2327,8 @@ mod tests {
                 reason: "dispute".into(),
             },
             MeasurementSource::AutoSubstitute {
-                method: Method::Zero,
+                method: Method::Interpolation,
+                procedure: Some(Procedure::Interpolation),
                 reason: SubstitutionReason::CommunicationFailure,
             },
             MeasurementSource::RetroactiveCorrection {
@@ -2471,7 +2472,7 @@ mod tests {
                 r#"{"MSCONS":{"message_ref":"MSG-1","pid":13005,"sender_mp_id":"9900000000003"}}"#,
                 r#"{"SMGW_DIRECT_PUSH":{"device_id":"d","session_id":"s"}}"#,
                 r#"{"MANUAL_ENTRY":{"operator_id":"op","reason":"dispute"}}"#,
-                r#"{"AUTO_SUBSTITUTE":{"method":"ZERO","reason":"COMMUNICATION_FAILURE"}}"#,
+                r#"{"AUTO_SUBSTITUTE":{"method":"INTERPOLATION","procedure":"MVE008","reason":"COMMUNICATION_FAILURE"}}"#,
                 r#"{"RETROACTIVE_CORRECTION":{"corrected_by":"clearing","correction_ref":"COR-42"}}"#,
                 r#"{"VIRTUAL_METER":{"rule":"PV_SELF_CONSUMPTION","source_ids":["12345678905"]}}"#,
                 r#"{"ENERGY_SHARING":{"agreement_ref":"pool-7","agreement_version":"v2"}}"#,
@@ -2629,6 +2630,129 @@ mod tests {
         // for it, and a grid finer than a minute is not a grid storage holds.
         assert!(decode_resolution("PT60S").is_err());
         assert!(decode_resolution("PT1S").is_err());
+    }
+
+    /// Every VDE FNN procedure, spelled as the `MVE` id `source_detail` holds.
+    ///
+    /// The ids are literals, not `Procedure::as_str`: a test that asked the
+    /// type how it spells itself would follow an upstream rename, and the rows
+    /// already written would stop decoding with this test still green.
+    #[test]
+    fn every_procedure_is_stored_as_its_mve_id() {
+        use metering::vee::substitute::{Method, Procedure, SubstitutionReason};
+
+        let stored: Vec<serde_json::Value> = Procedure::ALL
+            .into_iter()
+            .map(Some)
+            .chain([None])
+            .map(|procedure| {
+                let source = MeasurementSource::AutoSubstitute {
+                    method: Method::Zero,
+                    procedure,
+                    reason: SubstitutionReason::CommunicationFailure,
+                };
+                let (_, detail) = encode_source(&source).unwrap();
+                assert_eq!(
+                    decode_source("AUTO_SUBSTITUTE", Some(&detail)).unwrap(),
+                    source
+                );
+                serde_json::from_str::<serde_json::Value>(&detail).unwrap()["AUTO_SUBSTITUTE"]
+                    ["procedure"]
+                    .clone()
+            })
+            .collect();
+
+        assert_eq!(
+            stored,
+            [
+                "MVE001", "MVE002", "MVE003", "MVE004", "MVE005", "MVE006", "MVE007", "MVE008",
+                "MVE009", "MVE010", "MVE011", "MVE012", "MVE013", "MVE014", "MVE015", "MVE016",
+                "MVE017", "MVE018", "MVE019", "MVE020", "MVE021", "MVE022", "MVE023", "MVE024",
+                "MVE025", "MVE026", "MVE027", "MVE028", "MVE029", "MVE030", "MVE031", "MVE032",
+                "MVE033", "MVE034", "MVE035", "MVE036", "MVE037", "MVE038", "MVE039", "MVE040",
+            ]
+            .map(serde_json::Value::from)
+            .into_iter()
+            .chain([serde_json::Value::Null]) // absent: indexing a missing key yields Null
+            .collect::<Vec<_>>(),
+            "the stored spelling of a VDE FNN procedure changed — rows already \
+             written stop decoding"
+        );
+    }
+
+    /// Every substitution method, spelled as the code `source_detail` holds.
+    /// Literals for the same reason as the procedure ids above.
+    #[test]
+    fn every_method_is_stored_as_its_code() {
+        use metering::vee::substitute::{Method, SubstitutionReason};
+
+        let stored: Vec<String> = Method::ALL
+            .into_iter()
+            .map(|method| {
+                let source = MeasurementSource::AutoSubstitute {
+                    method,
+                    procedure: None,
+                    reason: SubstitutionReason::CommunicationFailure,
+                };
+                let (_, detail) = encode_source(&source).unwrap();
+                assert_eq!(
+                    decode_source("AUTO_SUBSTITUTE", Some(&detail)).unwrap(),
+                    source
+                );
+                serde_json::from_str::<serde_json::Value>(&detail).unwrap()["AUTO_SUBSTITUTE"]
+                    ["method"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+
+        assert_eq!(
+            stored,
+            [
+                "INTERPOLATION",
+                "VERGLEICHSWERT",
+                "HOLD",
+                "ZERO",
+                "CALCULATED"
+            ],
+            "the stored spelling of a substitution method changed — rows already \
+             written stop decoding"
+        );
+    }
+
+    /// A substitute without a procedure is written exactly as the rows written
+    /// before the field existed, and they read back as no procedure; an id
+    /// `metering` does not define is refused
+    /// rather than dropped, because a dropped id is a provenance that silently
+    /// says less than what was written.
+    #[test]
+    fn a_substitute_without_a_procedure_keeps_the_spelling_rows_already_have_and_an_unknown_id_is_refused()
+     {
+        use metering::vee::substitute::{Method, SubstitutionReason};
+
+        let before = r#"{"AUTO_SUBSTITUTE":{"method":"ZERO","reason":"COMMUNICATION_FAILURE"}}"#;
+        let none = MeasurementSource::AutoSubstitute {
+            method: Method::Zero,
+            procedure: None,
+            reason: SubstitutionReason::CommunicationFailure,
+        };
+        assert_eq!(
+            decode_source("AUTO_SUBSTITUTE", Some(before)).unwrap(),
+            none
+        );
+        assert_eq!(
+            encode_source(&none).unwrap().1,
+            before,
+            "no procedure is spelled as the rows written before the field: one value, one spelling"
+        );
+
+        let unknown = r#"{"AUTO_SUBSTITUTE":{"method":"ZERO","procedure":"MVE999","reason":"COMMUNICATION_FAILURE"}}"#;
+        let err = decode_source("AUTO_SUBSTITUTE", Some(unknown)).unwrap_err();
+        assert!(
+            matches!(err, Error::Decode { ref what, ref reason } if what == col::SOURCE_DETAIL && reason.contains("MVE999")),
+            "{err:?}"
+        );
     }
 
     #[test]

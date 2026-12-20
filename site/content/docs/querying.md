@@ -156,6 +156,7 @@ cannot enter the typed path as an identifier it is not.
 |---|---|
 | `.collect()` | `Option<MeasurementSeries>` |
 | `.collect_with_sparte()` | …plus the commodity |
+| `.collect_series()` | `metering::Series` on the stored grid and the Sparte's day boundary — the input `validate`, `substitute` and `allocate` take |
 | `.collect_resolved()` | A channel summary with attributes from the newest contributing delivery |
 | `.collect_deliveries()` | Winning intervals grouped by their own scoped version, transaction time and delivery attributes |
 | `.collect_by_channel()` | `BTreeMap<ObisCode, ResolvedSeries>` — **every** channel, one scan |
@@ -265,6 +266,42 @@ let registers = store.readings(malo)?.melo(melo)?.channels().await?;
 let all       = store.readings(malo)?.melo(melo)?.collect_by_channel().await?;
 ```
 
+### Exporting a location {#export}
+
+A final customer's history [MsbG § 61 Abs. 1 Nr. 3–4], or an eligible party's
+request under the Data Act [VO (EU) 2023/2854 Art. 4 Abs. 1], leaves the store
+as a file any engine reads:
+
+```rust
+let history = store.series(malo)?.range(from, to).export().await?;
+history.write_parquet(std::fs::File::create("history.parquet")?)?;
+
+let before = store.as_known_at(cut).await?
+    .series(malo)?.range(from, to).export().await?;
+before.write_csv(std::fs::File::create("before.csv")?)?;
+```
+
+The columns are fixed: `malo_id`, `melo_id`, `obis_code`, `sparte`, `from`, `to`,
+`value`, `unit`, `resolution`, `quality`, `source_kind`, `source_detail`,
+`version`, `recorded_at` and `known_at`. Units, quality and provenance are
+`metering`'s stored codes, not prose, so a reader interprets them against the
+published code lists.
+
+- **The cut is the session's.** Under `as_known_at` the rows are what was known
+  then and `known_at` is that instant. On an ordinary session it is the instant
+  the export ran. A session that reads one tier (`Historical`, `Operational`) or
+  a pinned snapshot (`as_of`) is refused, because its file would misstate what
+  it holds.
+- **The scope is the session's.** Under `scoped`, another party's location
+  exports no rows. It does not return an error, which would confirm that the
+  location exists.
+- **The values are exact.** Parquet keeps `DECIMAL(18,6)` and UTC microseconds.
+  CSV writes the decimal at its scale and the instant in RFC 3339. DuckDB reads
+  both files to the same sum, to the last of six places.
+
+`write_parquet` and `write_csv` belong to every `QueryResult`, so any SQL answer
+can be written to a file the same way.
+
 ## Calendar functions
 
 Daily and monthly aggregation must use **local** calendar days: the UTC day
@@ -324,7 +361,7 @@ the calendar day.
 
 ### The boundary carries up to the month
 
-EDI@Energy *Allgemeine Festlegungen* v6.1c, Kap. 3.1
+EDI@Energy *Allgemeine Festlegungen* v6.1d, Kap. 3.1
 defines the Bilanzierungsmonat Juni 2021 as 01.06 00:00 to 01.07 00:00 for Strom
 and 01.06 **06:00** to 01.07 **06:00** for Gas, so a gas month is a whole number
 of Gastage rather than a calendar month shifted.

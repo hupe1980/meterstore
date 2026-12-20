@@ -736,3 +736,98 @@ async fn mapping_expiry_preview_is_an_aggregate_and_the_schedule_requires_a_reas
         .is_ok()
     );
 }
+
+#[tokio::test]
+async fn export_writes_a_locations_history_to_the_named_file() {
+    // The shell is where a final customer's request lands [MsbG § 61 Abs. 1].
+    // The file's kind follows its extension; anything else is refused before a
+    // connection is opened, and a refused export leaves nothing behind.
+    let url = meterstore::testkit::postgres::fresh_database()
+        .await
+        .expect("postgres");
+    let warehouse = tempfile::tempdir().expect("temp warehouse");
+    let file = config_file(&url, warehouse.path());
+    let path = file.path();
+    cli(path, Command::Create).run().await.expect("create");
+    // An archival cycle moves the boundary to the settlement lag and creates
+    // the partitions ahead of it that today's readings land in.
+    cli(
+        path,
+        Command::Archive {
+            table: None,
+            max_windows: 4,
+        },
+    )
+    .run()
+    .await
+    .expect("archive");
+
+    let now = jiff::Timestamp::now().as_second();
+    let today = jiff::Timestamp::from_second(now - now.rem_euclid(86_400)).expect("today");
+    let day = meterstore::testkit::MeteringWorkload::new(today)
+        .seed(0xE7)
+        .malo_ids(1)
+        .days(1)
+        .generate()
+        .expect("workload");
+    let malo = day[0].series.malo_id.to_string();
+    let deployment = meterstore::Settings::from_path(path)
+        .expect("settings")
+        .connect()
+        .await
+        .expect("connect");
+    let catalog = deployment.catalog().await.expect("catalog");
+    catalog
+        .table("readings_versions")
+        .expect("table")
+        .append(&day)
+        .await
+        .expect("append");
+
+    let out = tempfile::tempdir().expect("output dir");
+    let export = |output: std::path::PathBuf| Command::Export {
+        malo: malo.clone(),
+        output,
+        table: None,
+        from: None,
+        to: None,
+        obis: None,
+        known_at: None,
+    };
+
+    let csv = out.path().join("history.csv");
+    cli(path, export(csv.clone())).run().await.expect("csv");
+    let text = std::fs::read_to_string(&csv).expect("read csv");
+    let mut lines = text.lines();
+    assert_eq!(
+        lines.next(),
+        Some(
+            "malo_id,melo_id,obis_code,sparte,from,to,value,unit,resolution,quality,\
+             source_kind,source_detail,version,recorded_at,known_at"
+        )
+    );
+    assert_eq!(lines.count(), 96, "one row per quarter hour of the day");
+
+    let parquet = out.path().join("history.parquet");
+    cli(path, export(parquet.clone()))
+        .run()
+        .await
+        .expect("parquet");
+    assert!(std::fs::metadata(&parquet).expect("parquet written").len() > 0);
+
+    let json = out.path().join("history.json");
+    let err = cli(path, export(json.clone()))
+        .run()
+        .await
+        .expect_err("a format the export does not write");
+    assert!(err.to_string().contains(".parquet"), "{err}");
+    let left: Vec<_> = std::fs::read_dir(out.path())
+        .expect("list")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert_eq!(
+        left.len(),
+        2,
+        "no partial or refused file is left: {left:?}"
+    );
+}

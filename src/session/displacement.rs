@@ -65,6 +65,26 @@ pub struct StoredValue {
 }
 
 impl StoredValue {
+    /// Whether `self`, the current row of a slot, is `written` already
+    /// published: the same version, and everything a reader sees — value,
+    /// quality, unit, span and the declared attributes — equal.
+    ///
+    /// What makes a conditional correction's retry an answer rather than a
+    /// mismatch. The version alone is not enough, because a competing
+    /// correction against the same predecessor claims the same successor;
+    /// `recorded_at` is left out, because two approvals that publish the same
+    /// values leave the slot holding exactly what each asked for.
+    pub(crate) fn already_publishes(&self, written: &Self) -> bool {
+        use crate::ReplayField;
+        self.version == written.version
+            && self
+                .differing_assertion_field(
+                    written,
+                    &[ReplayField::Quality, ReplayField::Span, ReplayField::Unit],
+                )
+                .is_none()
+    }
+
     /// Both values belong to the same table and carry its declared attributes.
     pub(crate) fn differing_assertion_field(
         &self,

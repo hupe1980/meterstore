@@ -590,7 +590,7 @@ async fn single_tier_hot_writes_share_the_archival_guard_with_the_insert_transac
     let hot = PostgresHot::new(database);
     let batch =
         meterstore::encode::to_record_batch(&[reading(10, 1, QualityFlag::Measured)]).unwrap();
-    let write = || hot.append_single_tier(h.config(), &batch, h.cold().as_ref(), None);
+    let write = || hot.append_single_tier(h.config(), &batch, h.cold().as_ref(), None, &[]);
 
     let lease = h
         .hot()

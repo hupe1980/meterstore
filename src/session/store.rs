@@ -1044,6 +1044,137 @@ impl MeterStore {
         Ok(())
     }
 
+    /// Append readings and commit the application's own `statements` with them.
+    ///
+    /// The row an application writes **because** of a delivery — a receipt, an
+    /// audit record, a booking — has to be durable exactly when the readings are.
+    /// Written in a second transaction it is not: a crash between the two
+    /// leaves one without the other, and the caller cannot close that window,
+    /// because the store owns the connection. So the store runs the statements
+    /// in its own transaction, after the readings and before the commit; a
+    /// statement that fails writes nothing. See
+    /// [`ApplicationStatement`](crate::ApplicationStatement) for what a statement
+    /// may be.
+    ///
+    /// **Every interval must be at or above the watermark.** One PostgreSQL
+    /// transaction holds the archival guard, re-reads the boundary and publishes
+    /// the batch — the [single-tier](crate::TableConfig::require_single_tier)
+    /// write — because a routed [`append`](Self::append) commits its tiers
+    /// separately and may write its hot half twice, and neither can carry a
+    /// statement atomically. A batch reaching the cold tier is refused before
+    /// anything is written: [`Error::MixedTierBatch`] when part of it does, a
+    /// configuration error when all of it does, and a retryable
+    /// [`Error::BoundaryMoved`] when archival advances past it meanwhile.
+    ///
+    /// ```no_run
+    /// use meterstore::{ApplicationStatement, MeterStore, Result};
+    /// use meterstore::prelude::StoredSeries;
+    ///
+    /// async fn ingest(store: &MeterStore, delivery: &[StoredSeries], message_ref: &str) -> Result<()> {
+    ///     let receipt = ApplicationStatement::new(
+    ///         "INSERT INTO mscons_receipts (message_ref, received_at) VALUES ($1, now())",
+    ///     )?
+    ///     .bind(message_ref);
+    ///     store.append_with(delivery, &[receipt]).await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub async fn append_with(
+        &self,
+        series: &[crate::encode::StoredSeries],
+        statements: &[crate::ApplicationStatement],
+    ) -> Result<AppendOutcome> {
+        self.require_current_knowledge("append_with")?;
+        self.require_time_model(crate::config::TimeModel::Interval, "append_with")?;
+        crate::statement::check_all(statements)?;
+        self.require_melo(
+            series
+                .iter()
+                .map(|s| (&s.series.malo_id, s.series.melo_id.is_some())),
+        )?;
+        self.require_in_scope(series.iter().map(|s| (s.series.melo_id.as_ref(), &s.extra)))?;
+        self.check_subject_refs(series).await?;
+
+        let starts = series
+            .iter()
+            .flat_map(|s| s.series.intervals.iter().map(|i| i.from()));
+        self.append_hot_with(starts, statements, || {
+            crate::encode::to_record_batch_for(series, &self.config)
+        })
+        .await
+    }
+
+    /// [`append_readings`](Self::append_readings), committing the application's
+    /// own `statements` in the same PostgreSQL transaction, as
+    /// [`append_with`](Self::append_with) does for intervals: the provenance
+    /// log of a register reading `metering` formed after the Zählerstand chain
+    /// is evidence only if it commits with the reading.
+    pub async fn append_readings_with(
+        &self,
+        readings: &[crate::encode::StoredReadings],
+        statements: &[crate::ApplicationStatement],
+    ) -> Result<AppendOutcome> {
+        self.require_current_knowledge("append_readings_with")?;
+        self.require_time_model(crate::config::TimeModel::Point, "append_readings_with")?;
+        crate::statement::check_all(statements)?;
+        self.require_melo(readings.iter().map(|d| (&d.malo_id, d.melo_id.is_some())))?;
+        self.require_in_scope(readings.iter().map(|d| (d.melo_id.as_ref(), &d.extra)))?;
+        self.check_reading_subject_refs(readings).await?;
+
+        let starts = readings
+            .iter()
+            .flat_map(|d| d.readings.iter().map(|r| r.at));
+        self.append_hot_with(starts, statements, || {
+            crate::encode::readings_to_record_batch_for(readings, &self.config)
+        })
+        .await
+    }
+
+    /// The single-tier hot write both `_with` forms share: every instant at or
+    /// above the watermark, or nothing is written.
+    async fn append_hot_with(
+        &self,
+        starts: impl Iterator<Item = jiff::Timestamp>,
+        statements: &[crate::ApplicationStatement],
+        batch: impl FnOnce() -> Result<crate::arrow::array::RecordBatch>,
+    ) -> Result<AppendOutcome> {
+        let starts: Vec<jiff::Timestamp> = starts.collect();
+        if starts.is_empty() {
+            return Err(Error::encode(
+                "intervals",
+                "a write with statements names at least one interval or reading",
+            ));
+        }
+        let watermark = self.watermark().await?;
+        let cold = starts
+            .iter()
+            .filter(|from| **from < watermark.get())
+            .count();
+        if cold == starts.len() {
+            return Err(cold_has_no_transaction(self.table(), watermark));
+        }
+        if cold != 0 {
+            return Err(Error::MixedTierBatch {
+                table: self.table().to_owned(),
+                watermark,
+            });
+        }
+
+        let batch = batch()?;
+        let displacements = self
+            .hot
+            .append_single_tier(&self.config, &batch, self.cold.as_ref(), None, statements)
+            .await?;
+        Ok(AppendOutcome {
+            hot_rows: displacements
+                .iter()
+                .filter(|d| d.effect != crate::session::Effect::Duplicate)
+                .count() as u64,
+            cold_rows: 0,
+            displacements,
+        })
+    }
+
     /// Publish an approved correction if every slot it names is still at the
     /// version the approval was made against — all of it, or none.
     ///
@@ -1067,8 +1198,13 @@ impl MeterStore {
     /// [`Error::MixedTierBatch`] before anything is written. An empty
     /// correction, or one naming a slot twice, is an [`Error::Encode`].
     ///
-    /// An exact repeat after success finds every predecessor changed. Read the
-    /// current values to decide whether a further correction is necessary.
+    /// **A retry is safe.** A slot already holding this correction's successor
+    /// with the same values — the first attempt committed and its
+    /// acknowledgement was lost, or another caller published the identical
+    /// change — is answered [`Effect::Duplicate`](super::Effect::Duplicate) and
+    /// written nothing; only [`Effect::Superseded`](super::Effect::Superseded)
+    /// says this call made the transition. A successor with other values is
+    /// someone else's correction, and refused as above.
     ///
     /// ```no_run
     /// use meterstore::{Error, Result};
@@ -1089,7 +1225,47 @@ impl MeterStore {
         &self,
         corrections: &[crate::encode::StoredSeries],
     ) -> Result<Vec<super::Displacement>> {
+        self.correct_if_current_with(corrections, &[]).await
+    }
+
+    /// [`correct_if_current`](Self::correct_if_current), committing the
+    /// application's own `statements` in the same transaction.
+    ///
+    /// The audit record of a correction — who approved which change to which
+    /// value — is only evidence if it cannot exist without the change, nor the
+    /// change without it. The statements run in the PostgreSQL transaction that
+    /// checks the predecessors and publishes the successors, after the rows and
+    /// before the commit: a stale slot, a refused row or a failing statement
+    /// leaves neither. A retry that finds the correction already published
+    /// publishes nothing and runs no statement: the first attempt committed
+    /// its statements with it. See [`ApplicationStatement`](crate::ApplicationStatement)
+    /// for what a statement may be.
+    ///
+    /// A correction below the watermark is an Iceberg commit, which has no
+    /// transaction to share, so statements with one are refused before anything
+    /// is written. Without statements this is `correct_if_current`.
+    ///
+    /// ```no_run
+    /// use meterstore::{ApplicationStatement, MeterStore, Result};
+    /// use meterstore::prelude::StoredSeries;
+    ///
+    /// async fn publish(store: &MeterStore, approved: &[StoredSeries], by: &str) -> Result<()> {
+    ///     let audit = ApplicationStatement::new(
+    ///         "INSERT INTO correction_audit (approved_by, slots) VALUES ($1, $2)",
+    ///     )?
+    ///     .bind(by)
+    ///     .bind(approved.iter().map(|s| s.series.intervals.len() as i64).sum::<i64>());
+    ///     store.correct_if_current_with(approved, &[audit]).await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub async fn correct_if_current_with(
+        &self,
+        corrections: &[crate::encode::StoredSeries],
+        statements: &[crate::ApplicationStatement],
+    ) -> Result<Vec<super::Displacement>> {
         self.require_current_knowledge("correct_if_current")?;
+        crate::statement::check_all(statements)?;
         self.require_time_model(crate::config::TimeModel::Interval, "correct_if_current")?;
         let slots: usize = corrections.iter().map(|c| c.series.intervals.len()).sum();
         if slots == 0 {
@@ -1153,8 +1329,17 @@ impl MeterStore {
         if hot != 0 {
             return self
                 .hot
-                .append_single_tier(&self.config, &batch, self.cold.as_ref(), Some(&expected))
+                .append_single_tier(
+                    &self.config,
+                    &batch,
+                    self.cold.as_ref(),
+                    Some(&expected),
+                    statements,
+                )
                 .await;
+        }
+        if !statements.is_empty() {
+            return Err(cold_has_no_transaction(self.table(), watermark));
         }
 
         let lease = self.hot.cold_append_lease(self.table()).await?;
@@ -1198,27 +1383,37 @@ impl MeterStore {
         let decisions = pinned
             .reconcile_cold(incoming, &identity, &assertions, Some(expected))
             .await?;
-        // Conditional on `head`: a commit since the check fails this one, so
-        // every predecessor checked above is still the current version.
-        self.cold
-            .append_if_snapshot(
-                table,
-                head,
-                crate::tiering::store::stream_of(vec![batch]),
-                crate::tiering::store::WriteHints {
-                    distinct_malo_ids: Some(
-                        decisions
-                            .iter()
-                            .map(|d| &d.displacement.malo_id)
-                            .collect::<std::collections::HashSet<_>>()
-                            .len() as u64,
-                    ),
-                },
-            )
-            .await?;
+        // Only the slots not already published: a retry whose first commit
+        // landed decides every slot `Duplicate` and has nothing to append, and
+        // appending them anyway would store each successor twice.
+        let keep = crate::arrow::array::BooleanArray::from(
+            decisions.iter().map(|d| d.write).collect::<Vec<_>>(),
+        );
+        if keep.true_count() > 0 {
+            let fresh = crate::arrow::compute::filter_record_batch(&batch, &keep)?;
+            // Conditional on `head`: a commit since the check fails this one, so
+            // every predecessor checked above is still the current version.
+            self.cold
+                .append_if_snapshot(
+                    table,
+                    head,
+                    crate::tiering::store::stream_of(vec![fresh]),
+                    crate::tiering::store::WriteHints {
+                        distinct_malo_ids: Some(
+                            decisions
+                                .iter()
+                                .filter(|d| d.write)
+                                .map(|d| &d.displacement.malo_id)
+                                .collect::<std::collections::HashSet<_>>()
+                                .len() as u64,
+                        ),
+                    },
+                )
+                .await?;
+        }
         crate::observe::metrics()
             .late_corrections
-            .add(decisions.len() as u64, &crate::observe::table(table));
+            .add(keep.true_count() as u64, &crate::observe::table(table));
         Ok(decisions.into_iter().map(|d| d.displacement).collect())
     }
 
@@ -1370,7 +1565,7 @@ impl MeterStore {
         if self.config.requires_single_tier() {
             return self
                 .hot
-                .append_single_tier(&self.config, &batch, self.cold.as_ref(), None)
+                .append_single_tier(&self.config, &batch, self.cold.as_ref(), None, &[])
                 .await;
         }
         let table = self.config.name();
@@ -2005,10 +2200,15 @@ impl MeterStore {
         let mut out = Vec::with_capacity(incoming.len());
         for (position, row) in incoming.into_iter().enumerate() {
             if let Some(expected) = expected.and_then(|e| e.get(position)) {
-                expected.require_current(
-                    current.get(&row.key).map(|held| &held.version),
-                    (&row.key.malo_id, &row.key.obis_code, row.key.from),
-                )?;
+                // A retry whose first commit landed finds its own successor:
+                // answered as the replay below, not refused as stale.
+                let held = current.get(&row.key);
+                if !held.is_some_and(|held| held.already_publishes(&row.written)) {
+                    expected.require_current(
+                        held.map(|held| &held.version),
+                        (&row.key.malo_id, &row.key.obis_code, row.key.from),
+                    )?;
+                }
             }
             let version = row.written.version.version().get();
 
@@ -3306,6 +3506,19 @@ impl MeterStoreBuilder {
         self
     }
 
+    /// No cold tier: the store runs on PostgreSQL alone.
+    ///
+    /// Every interval is hot, and reads, writes, SQL, completeness and status
+    /// work as anywhere else; archival refuses with a configuration error
+    /// naming the missing warehouse. See [`NoWarehouse`](crate::cold::NoWarehouse).
+    /// Replaces any [`cold`](Self::cold) given before.
+    #[must_use]
+    pub fn without_warehouse(mut self) -> Self {
+        self.cold = Some(Arc::new(crate::cold::NoWarehouse));
+        self.cold_provider = None;
+        self
+    }
+
     /// The table configuration.
     pub fn table(mut self, config: ValidatedTableConfig) -> Self {
         self.config = Some(config);
@@ -3394,15 +3607,22 @@ impl MeterStoreBuilder {
         let hot = self
             .hot
             .ok_or_else(|| Error::config("hot tier is required"))?;
-        let cold = self
-            .cold
-            .ok_or_else(|| Error::config("cold tier is required"))?;
-        let provider = self
-            .cold_provider
-            .ok_or_else(|| Error::config("cold table provider is required"))?;
+        let cold = self.cold.ok_or_else(|| {
+            Error::config("cold tier is required: give one, or build without_warehouse()")
+        })?;
         let config = self
             .config
             .ok_or_else(|| Error::config("table configuration is required"))?;
+        // Without a warehouse the cold half is an empty relation of the table's
+        // own schema, so the tiered provider, resolution and every SQL surface
+        // are the ones a store with a warehouse runs.
+        let provider = match self.cold_provider {
+            Some(provider) => provider,
+            None if !cold.has_warehouse() => Arc::new(
+                datafusion::datasource::empty::EmptyTable::new(config.storage_schema()),
+            ) as Arc<dyn TableProvider>,
+            None => return Err(Error::config("cold table provider is required")),
+        };
 
         // A subject column without a registry is a column of strings nobody can
         // resolve and erasure cannot act on. Caught here rather than at the
@@ -3561,6 +3781,15 @@ impl MeterStoreBuilder {
             pinned_watermark: None,
         })
     }
+}
+
+/// The refusal for application statements on a write below the watermark.
+fn cold_has_no_transaction(table: &str, watermark: TieringWatermark) -> Error {
+    Error::config(format!(
+        "{table}: application statements commit in PostgreSQL's transaction, and these \
+         intervals are below the watermark {watermark}, in the Iceberg tier, which shares \
+         none. Commit the application's rows separately for a late correction"
+    ))
 }
 
 #[cfg(test)]

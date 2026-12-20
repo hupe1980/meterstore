@@ -14,7 +14,7 @@ pub mod udf;
 
 pub use catalog::{MeterCatalog, MeterCatalogBuilder};
 pub use completeness::{
-    Completeness, CompletenessBinding, CompletenessFunction, CompletenessQuery,
+    Completeness, CompletenessBinding, CompletenessDay, CompletenessFunction, CompletenessQuery,
 };
 pub use displacement::{Displacement, Effect, StoredValue};
 pub use maintenance::{Maintenance, MaintenanceOutcome, RETENTION_LABEL, TableMaintenance};

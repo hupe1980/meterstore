@@ -248,7 +248,8 @@ pub struct PrivacySettings {
     pub retired_erasure_secrets: Vec<String>,
 
     /// Statements an Article 17 erasure also runs, in the transaction that
-    /// destroys the mapping, with the erased subject reference bound as `$1`.
+    /// destroys the mapping, with the erased subject reference bound as `$1`,
+    /// the natural identifier it mapped as `$2` and the namespace as `$3`.
     ///
     /// Where the application's own tables hold rows a request must reach —
     /// billing periods, substitute-value logs — so they go with the mapping or
@@ -572,6 +573,18 @@ impl ColdSettings {
     /// scheme this build did not compile in — fails here rather than as an
     /// obscure failure at the first commit.
     pub fn validate(&self) -> Result<()> {
+        // No warehouse is a decision, so a location given beside it is a
+        // contradiction rather than something to ignore: the operator meant one
+        // of the two.
+        if self.catalog == CatalogKind::None {
+            if !self.uri.trim().is_empty() || !self.warehouse.trim().is_empty() {
+                return Err(Error::config(
+                    "[cold] catalog = \"none\" runs on PostgreSQL alone, but uri or warehouse \
+                     is set: remove them, or name the catalogue they belong to",
+                ));
+            }
+            return Ok(());
+        }
         // S3 Tables is addressed by one ARN and nothing else: the table bucket is
         // the warehouse, and the AWS SDK resolves both the endpoint and the
         // credentials. Asking it for a `uri` would be asking for a value with
@@ -587,7 +600,9 @@ impl ColdSettings {
                      PostgreSQL and there is no database named. It is normally the same URL \
                      as [hot] url"
                 }
-                CatalogKind::S3Tables => unreachable!("excluded by the guard above"),
+                CatalogKind::S3Tables | CatalogKind::None => {
+                    unreachable!("excluded by the guards above")
+                }
             }));
         }
         if self.warehouse.trim().is_empty() {
@@ -649,10 +664,12 @@ impl ColdSettings {
         Ok(())
     }
 
-    /// Build the cold tier this section describes.
-    pub async fn build(&self) -> Result<crate::cold::ColdTier> {
+    /// Build the cold tier this section describes, or `None` for
+    /// `catalog = "none"`.
+    pub async fn build(&self) -> Result<Option<crate::cold::ColdTier>> {
         self.validate()?;
-        match self.catalog {
+        let tier = match self.catalog {
+            CatalogKind::None => return Ok(None),
             #[cfg(feature = "sql-catalog")]
             CatalogKind::Sql => {
                 crate::cold::IcebergSqlCatalog {
@@ -704,7 +721,8 @@ impl ColdSettings {
             }
             #[cfg(not(feature = "s3tables"))]
             CatalogKind::S3Tables => Err(self.catalog.require_compiled_in().unwrap_err()),
-        }
+        };
+        tier.map(Some)
     }
 }
 
@@ -720,8 +738,9 @@ pub struct Deployment {
     /// The store's connection pool, shared by the hot tier and the subject
     /// registry. An application's own tables use a pool of its own.
     pub database: crate::Database,
-    /// The cold tier, and the catalogue façade over it.
-    pub cold: crate::cold::ColdTier,
+    /// The cold tier, and the catalogue façade over it; `None` for
+    /// `[cold] catalog = "none"`, a deployment on PostgreSQL alone.
+    pub cold: Option<crate::cold::ColdTier>,
     /// The configured registry, present when a table declares a
     /// `subject_column` or the database contains the subject map.
     ///
@@ -769,14 +788,26 @@ impl Deployment {
     ) -> Result<crate::MeterStoreBuilder> {
         use crate::tiering::ColdStore as _;
 
-        let cold = self.cold.cold();
+        let Some(tier) = &self.cold else {
+            // PostgreSQL alone: nothing in a catalogue to find or create, so
+            // the hot table is what `open` must find, or the first query would
+            // fail on a relation that does not exist rather than say why.
+            if creation == Creation::Existing
+                && !table_exists(self.database.pool(), config.name()).await?
+            {
+                return Err(not_created(config.name()));
+            }
+            return Ok(self.with_registry(
+                crate::MeterStore::builder()
+                    .hot(self.hot.clone() as std::sync::Arc<dyn crate::HotStore>)
+                    .without_warehouse(),
+                config,
+            ));
+        };
+        let cold = tier.cold();
         if creation == Creation::Existing {
             if cold.stored_schema(config.name()).await?.is_none() {
-                return Err(Error::config(format!(
-                    "table {} does not exist yet: run `meterstore create` (or \
-                     Deployment::store) once, with a role that may create tables",
-                    config.name()
-                )));
+                return Err(not_created(config.name()));
             }
             let provider = cold.table_provider(config.name()).await?;
             return Ok(self.with_registry(
@@ -887,6 +918,22 @@ impl Deployment {
     }
 }
 
+fn not_created(table: &str) -> Error {
+    Error::config(format!(
+        "table {table} does not exist yet: run `meterstore create` (or \
+         Deployment::store) once, with a role that may create tables"
+    ))
+}
+
+/// Whether the hot tier's parent table exists in this database.
+async fn table_exists(pool: &sqlx::PgPool, table: &str) -> Result<bool> {
+    sqlx::query_scalar::<_, bool>("SELECT to_regclass(quote_ident($1)) IS NOT NULL")
+        .bind(table)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| crate::error::Error::Storage(e.to_string()))
+}
+
 /// Whether the deployment's subject map exists in this database.
 async fn subject_map_exists(pool: &sqlx::PgPool) -> Result<bool> {
     sqlx::query_scalar::<_, bool>("SELECT to_regclass('meterstore_subject_map') IS NOT NULL")
@@ -938,6 +985,10 @@ pub enum CatalogKind {
     /// its ARN and `uri` is unused — Athena, EMR and Glue already know it.
     #[serde(rename = "s3tables")]
     S3Tables,
+    /// No warehouse: the store runs on PostgreSQL alone, and archival refuses.
+    /// Leave `uri` and `warehouse` empty. See
+    /// [`NoWarehouse`](crate::cold::NoWarehouse).
+    None,
 }
 
 impl CatalogKind {
@@ -947,6 +998,7 @@ impl CatalogKind {
             Self::Rest => "rest-catalog",
             Self::Sql => "sql-catalog",
             Self::S3Tables => "s3tables",
+            Self::None => "",
         }
     }
 
@@ -956,6 +1008,7 @@ impl CatalogKind {
             Self::Rest => cfg!(feature = "rest-catalog"),
             Self::Sql => cfg!(feature = "sql-catalog"),
             Self::S3Tables => cfg!(feature = "s3tables"),
+            Self::None => true,
         }
     }
 
@@ -975,6 +1028,7 @@ impl CatalogKind {
                 Self::Rest => "rest",
                 Self::Sql => "sql",
                 Self::S3Tables => "s3tables",
+                Self::None => "none",
             },
             self.feature(),
         )))

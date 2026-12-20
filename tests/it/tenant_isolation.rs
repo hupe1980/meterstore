@@ -569,6 +569,71 @@ async fn a_coded_attribute_column_refuses_a_value_outside_its_vocabulary() {
 // ── A session confined to one tenant ─────────────────────────────────────────
 
 #[tokio::test]
+async fn an_export_under_another_tenants_scope_is_empty() {
+    // A location's history handed to an eligible party [MsbG § 61 Abs. 1] goes
+    // through the scope of whoever asked. Asked under the wrong tenant it holds
+    // no rows — not an error, which would confirm the location exists there —
+    // and the same holds once the rows have moved to the cold tier.
+    let (store, _w) = store_with_tenant_identity().await;
+    store
+        .append(&[reading("a", 10, 20_260_720_000_001)])
+        .await
+        .expect("tenant a");
+    let (own, other) = (
+        store.scoped("tenant", "a").await.expect("scope a"),
+        store.scoped("tenant", "b").await.expect("scope b"),
+    );
+
+    for archived in [false, true] {
+        if archived {
+            store
+                .admin()
+                .archive(D20 + SignedDuration::from_hours(24), 4)
+                .await
+                .expect("archive");
+        }
+        let export = |session: &MeterStore| {
+            let session = session.clone();
+            async move {
+                session
+                    .series("11111111115")
+                    .expect("malo")
+                    .export()
+                    .await
+                    .expect("an export, empty or not")
+                    .num_rows()
+            }
+        };
+        assert_eq!(export(&own).await, 1, "archived: {archived}");
+        assert_eq!(export(&other).await, 0, "archived: {archived}");
+    }
+}
+
+#[tokio::test]
+async fn an_export_refuses_a_session_that_reads_one_tier() {
+    // `known_at` says what the rows answer to. A cold-only session would hand
+    // over a history missing the recent window under today's date, and a
+    // hot-only one the reverse — both files would misstate themselves.
+    let (store, _w) = store_with_tenant_identity().await;
+    for mode in [
+        meterstore::planner::ReadMode::Historical,
+        meterstore::planner::ReadMode::Operational,
+    ] {
+        let one_tier = store.in_read_mode(mode).await.expect("session");
+        let err = one_tier
+            .series("11111111115")
+            .expect("malo")
+            .export()
+            .await
+            .expect_err("an export reads both tiers");
+        assert!(
+            matches!(err, meterstore::Error::Config(_)) && err.to_string().contains("as_known_at"),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_scoped_session_confines_caller_supplied_sql_to_one_tenant() {
     // The point: `query` runs SQL the caller wrote, so a service exposing an
     // ad-hoc SQL endpoint has no way to add a tenant predicate — and a
@@ -1221,9 +1286,12 @@ async fn selecting_quality_leaves_unit_and_span_descriptive() {
     }
 }
 
-/// Exactly one correction can consume a slot's current scoped version. Both
-/// contenders carry the same quantity, so treating a retry as a successful
-/// duplicate would give two producers confirmation for the same transition.
+/// Exactly one correction consumes a slot's current scoped version. Two
+/// contenders carrying the same values both succeed, and the effect says which
+/// one made the transition: `Superseded` for the one that published,
+/// `Duplicate` for the one that found it already published — which is also
+/// what a retry after a lost acknowledgement finds. A contender with other
+/// values is refused.
 #[tokio::test]
 async fn a_predecessor_can_be_consumed_once_per_identity_in_either_tier() {
     let (store, _warehouse) = store_with_tenant_identity().await;
@@ -1307,12 +1375,31 @@ async fn a_predecessor_can_be_consumed_once_per_identity_in_either_tier() {
             a.correct_if_current(std::slice::from_ref(&change)),
             other.correct_if_current(std::slice::from_ref(&change))
         );
-        let (success, failure) = match (left, right) {
-            (Ok(mut success), Err(failure)) | (Err(failure), Ok(mut success)) => {
-                (success.remove(0), failure)
+        let (mut left, mut right) = (left.unwrap(), right.unwrap());
+        let (success, replay) = match (left[0].effect, right[0].effect) {
+            (meterstore::session::Effect::Superseded, meterstore::session::Effect::Duplicate) => {
+                (left.remove(0), right.remove(0))
             }
-            pair => panic!("exactly one correction must succeed: {pair:?}"),
+            (meterstore::session::Effect::Duplicate, meterstore::session::Effect::Superseded) => {
+                (right.remove(0), left.remove(0))
+            }
+            pair => panic!("exactly one correction publishes: {pair:?}"),
         };
+        assert_eq!(replay.written.version, next);
+        // A contender with other values against the same predecessor is a
+        // competing correction, not a replay.
+        let mut competing = change.clone();
+        competing.series.intervals[0] = metering::MeterInterval::new(
+            change.series.intervals[0].from(),
+            change.series.intervals[0].to(),
+            rust_decimal::Decimal::new(99, 0),
+            change.series.intervals[0].quality(),
+        )
+        .unwrap();
+        let failure = a
+            .correct_if_current(std::slice::from_ref(&competing))
+            .await
+            .unwrap_err();
         assert!(!failure.is_retryable());
         assert!(
             matches!(failure, meterstore::Error::PredecessorMismatch { expected: ref exp, actual: Some(ref actual), .. } if exp == &expected && actual == &next)
@@ -1419,11 +1506,21 @@ async fn a_correction_batch_lands_whole_or_not_at_all_in_either_tier() {
             );
         }
 
-        // An exact repeat finds every predecessor consumed.
-        assert!(matches!(
-            a.correct_if_current(&approved).await,
-            Err(meterstore::Error::PredecessorMismatch { .. })
-        ));
+        // An exact repeat — a retry after a lost acknowledgement — finds the
+        // day already published: every slot answered, nothing appended.
+        let landed = count(&a, "SELECT COUNT(*) FROM readings_versions").await;
+        let repeat = a.correct_if_current(&approved).await.unwrap();
+        assert!(
+            repeat
+                .iter()
+                .all(|d| d.effect == meterstore::session::Effect::Duplicate),
+            "{repeat:?}"
+        );
+        assert_eq!(
+            count(&a, "SELECT COUNT(*) FROM readings_versions").await,
+            landed,
+            "a retry appends nothing (archived: {archived})"
+        );
         for (correction, displacement) in approved.iter_mut().zip(&written) {
             correction.version = displacement.written.version.clone();
             correction.recorded_at += SignedDuration::from_hours(1);

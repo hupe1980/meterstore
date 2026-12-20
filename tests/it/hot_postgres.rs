@@ -137,6 +137,32 @@ impl Harness {
 }
 
 #[tokio::test]
+async fn the_server_under_test_is_the_major_its_tag_names() {
+    // The suite's evidence is "it passes on PostgreSQL N" only while the server
+    // it talks to *is* N. The override is an environment variable read by the
+    // fixture, so a fixture that ignored it — or a cached container started
+    // under another tag — would run the default server and report the result
+    // as the requested one.
+    let h = Harness::start().await;
+    let running: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+        .fetch_one(h.pool())
+        .await
+        .expect("server version");
+    let tag = meterstore::testkit::TestHarness::postgres_image_tag();
+    let named: i32 = tag
+        .split('-')
+        .next()
+        .and_then(|major| major.parse().ok())
+        .expect("the tag starts with a major version");
+    assert_eq!(
+        running / 10_000,
+        named,
+        "tag {tag} ran PostgreSQL {}",
+        running / 10_000
+    );
+}
+
+#[tokio::test]
 async fn creates_partitions_across_a_range() {
     let h = Harness::start().await;
 

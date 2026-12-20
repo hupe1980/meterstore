@@ -494,58 +494,67 @@ pub struct SubjectRegistry {
 /// An Article 17 request usually reaches the application's tables too —
 /// billing periods, substitute-value logs — and those rows must go with the
 /// mapping or not at all. Every request-triggered erasure runs its cascades in
-/// the transaction that destroys the mapping, once per reference destroyed,
-/// with that reference bound as `$1`; a failing cascade fails the erasure. The
-/// retention sweep runs none: it pseudonymises, and rows keyed by the reference
-/// may carry retention duties of their own.
+/// the transaction that destroys the mapping, once per reference destroyed; a
+/// failing cascade fails the erasure. The retention sweep runs none: it
+/// pseudonymises, and rows keyed by the reference may carry retention duties of
+/// their own.
+///
+/// Three values are bound on every run:
+///
+/// | | |
+/// |---|---|
+/// | `$1` | the subject reference destroyed |
+/// | `$2` | the natural identifier it mapped |
+/// | `$3` | the registry namespace |
+///
+/// An application table keyed by what the application knows — a tenant and a
+/// MaLo, say, registered as `tenant:malo` — is reached through `$2`:
+///
+/// ```
+/// use meterstore::erasure::ErasureCascade;
+///
+/// let cascade = ErasureCascade::new(
+///     "DELETE FROM meter_read_corrections \
+///       WHERE tenant = split_part($2, ':', 1) AND malo_id = split_part($2, ':', 2)",
+/// )?;
+/// // Naming only the namespace would address every subject in it.
+/// assert!(ErasureCascade::new("DELETE FROM audit WHERE namespace = $3").is_err());
+/// # Ok::<(), meterstore::Error>(())
+/// ```
 ///
 /// The statement is the deployment's, trusted like a migration; only its shape
-/// is checked — one statement, `$1` and no other placeholder.
+/// is checked — one statement, binding `$1` or `$2`, and no placeholder past
+/// `$3`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErasureCascade {
     statement: String,
 }
 
 impl ErasureCascade {
-    /// A cascade over `statement`, which binds the erased reference as `$1`.
+    /// A cascade over `statement`, binding `$1`, `$2` and `$3` as above.
     ///
     /// # Errors
     ///
-    /// [`Error::Config`] for an empty statement, one with no `$1` or with any
-    /// other placeholder, or more than one statement.
+    /// [`Error::Config`] for an empty statement or more than one, one that
+    /// binds neither `$1` nor `$2`, or one with a placeholder past `$3`.
     pub fn new(statement: impl Into<String>) -> Result<Self> {
         let statement = statement.into();
-        let body = statement.trim().trim_end_matches(';').trim_end();
+        let kind = "erasure cascade";
+        let body = crate::statement::single_statement(&statement, kind)?;
+        let used = crate::statement::placeholders(&body);
         let refuse = |why: &str| {
             Err(Error::config(format!(
-                "erasure cascade {statement:?} {why}: a cascade is one statement \
-                 binding the erased subject reference as $1"
+                "{kind} {statement:?} {why}: $1 is the subject reference, $2 the natural \
+                 identifier and $3 the namespace"
             )))
         };
-        if body.is_empty() {
-            return refuse("is empty");
+        if !used.contains(&1) && !used.contains(&2) {
+            return refuse("addresses no subject, binding neither $1 nor $2");
         }
-        if body.contains(';') {
-            return refuse("holds more than one statement");
+        if let Some(past) = used.iter().find(|n| **n > 3) {
+            return refuse(&format!("binds ${past}"));
         }
-        let placeholders: Vec<&str> = body
-            .match_indices('$')
-            .map(|(i, _)| {
-                body[i + 1..]
-                    .find(|c: char| !c.is_ascii_digit())
-                    .map_or(&body[i + 1..], |end| &body[i + 1..i + 1 + end])
-            })
-            .filter(|d| !d.is_empty())
-            .collect();
-        if !placeholders.contains(&"1") {
-            return refuse("does not bind $1");
-        }
-        if placeholders.iter().any(|d| *d != "1") {
-            return refuse("binds a placeholder other than $1");
-        }
-        Ok(Self {
-            statement: body.to_string(),
-        })
+        Ok(Self { statement: body })
     }
 
     /// The statement as it will run.
@@ -554,15 +563,21 @@ impl ErasureCascade {
     }
 
     /// Run it for one destroyed reference.
-    async fn run(&self, conn: &mut sqlx::PgConnection, reference: &SubjectRef) -> Result<u64> {
-        // The deployment's own SQL, validated for shape in `new`; the one value
-        // in it is bound. One of the two `AssertSqlSafe`s in this crate's
-        // library code (`only_checked_statements_reach_sqlx`).
-        sqlx::query(sqlx::AssertSqlSafe(self.statement.clone()))
-            .bind(reference.as_str())
-            .execute(conn)
+    async fn run(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        reference: &SubjectRef,
+        natural_id: Option<&str>,
+        namespace: &str,
+    ) -> Result<u64> {
+        use crate::statement::SqlValue;
+        let values = [
+            SqlValue::from(reference.as_str()),
+            SqlValue::from(natural_id),
+            SqlValue::from(namespace),
+        ];
+        crate::statement::execute(conn, &self.statement, &values)
             .await
-            .map(|done| done.rows_affected())
             .map_err(|e| {
                 Error::Storage(format!(
                     "erasure cascade {:?} failed, so nothing was erased: {e}",
@@ -1319,6 +1334,7 @@ impl SubjectRegistry {
             actor,
             now,
             ErasureTrigger::Request,
+            |_| Ok(Vec::new()),
         )
         .await
     }
@@ -1354,6 +1370,90 @@ impl SubjectRegistry {
             actor,
             now,
             ErasureTrigger::Request,
+            |_| Ok(Vec::new()),
+        )
+        .await
+    }
+
+    /// [`erase_all`](Self::erase_all), committing the application's own
+    /// statements in the same transaction.
+    ///
+    /// An erasure's receipt, and the application rows it rewrites or deletes,
+    /// are evidence only if they cannot exist without the unlinking, nor the
+    /// unlinking without them. `then` receives the records the erasure is about
+    /// to commit — each naming the reference it unlinked — and returns the
+    /// statements to run after the unlinking and before the commit, so a row
+    /// can be rewritten to the erased reference that no longer resolves to
+    /// anyone. A failing statement, or an error from `then`, commits nothing:
+    /// the mapping is intact and the request can be repeated.
+    ///
+    /// The statements are the application's, trusted like a migration; see
+    /// [`ApplicationStatement`](crate::ApplicationStatement). A deployment-wide
+    /// rule that needs no per-request value belongs in an
+    /// [`ErasureCascade`] instead.
+    ///
+    /// ```no_run
+    /// use meterstore::{ApplicationStatement, Result};
+    /// use meterstore::erasure::SubjectRegistry;
+    ///
+    /// async fn erase(registry: &SubjectRegistry, malo: &str, ticket: &str) -> Result<()> {
+    ///     let now = jiff::Timestamp::now();
+    ///     registry
+    ///         .erase_all_with(malo, "Art. 17 request", "dpo", now, |records| {
+    ///             let pseudonym = records.last().and_then(|r| r.subject.as_ref());
+    ///             Ok(vec![
+    ///                 ApplicationStatement::new(
+    ///                     "UPDATE invoices SET malo_id = $2 WHERE malo_id = $1",
+    ///                 )?
+    ///                 .bind(malo)
+    ///                 .bind(pseudonym.map(|s| s.as_str().to_owned())),
+    ///                 ApplicationStatement::new(
+    ///                     "INSERT INTO erasure_receipts (ticket, epochs) VALUES ($1, $2)",
+    ///                 )?
+    ///                 .bind(ticket)
+    ///                 .bind(records.len() as i64),
+    ///             ])
+    ///         })
+    ///         .await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub async fn erase_all_with(
+        &self,
+        natural_id: &str,
+        reason: &str,
+        actor: &str,
+        now: Timestamp,
+        then: impl FnOnce(&[ErasureRecord]) -> Result<Vec<crate::ApplicationStatement>>,
+    ) -> Result<Vec<ErasureRecord>> {
+        self.erase_triggered_by(
+            Subject::Natural(natural_id),
+            reason,
+            actor,
+            now,
+            ErasureTrigger::Request,
+            then,
+        )
+        .await
+    }
+
+    /// [`erase`](Self::erase), committing the application's own statements in
+    /// the same transaction, as [`erase_all_with`](Self::erase_all_with) does.
+    pub async fn erase_with(
+        &self,
+        subject: &SubjectRef,
+        reason: &str,
+        actor: &str,
+        now: Timestamp,
+        then: impl FnOnce(&[ErasureRecord]) -> Result<Vec<crate::ApplicationStatement>>,
+    ) -> Result<Vec<ErasureRecord>> {
+        self.erase_triggered_by(
+            Subject::Reference(subject),
+            reason,
+            actor,
+            now,
+            ErasureTrigger::Request,
+            then,
         )
         .await
     }
@@ -1374,11 +1474,15 @@ impl SubjectRegistry {
         actor: &str,
         now: Timestamp,
         trigger: ErasureTrigger,
+        then: impl FnOnce(&[ErasureRecord]) -> Result<Vec<crate::ApplicationStatement>>,
     ) -> Result<Vec<ErasureRecord>> {
         let mut tx = self.pool.begin().await.map_err(pg)?;
         let (records, destroyed) = self
             .erase_linkage(&mut tx, subject, reason, actor, now, trigger)
             .await?;
+        let statements = then(&records)?;
+        crate::statement::check_all(&statements)?;
+        crate::statement::run_all(&mut tx, &statements).await?;
         tx.commit().await.map_err(pg)?;
         // Counted after the commit, and only when a linkage actually died: a
         // repeat request is auditable and is not a second erasure, so counting
@@ -1524,7 +1628,9 @@ impl SubjectRegistry {
         if deleted > 0 && trigger == ErasureTrigger::Request {
             for target in &targets {
                 for cascade in &self.cascades {
-                    cascade.run(&mut *tx, target).await?;
+                    cascade
+                        .run(&mut *tx, target, natural_id.as_deref(), &self.namespace)
+                        .await?;
                 }
             }
         }

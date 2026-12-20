@@ -203,6 +203,15 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
     /// per commit keeps each cold-tier transaction bounded and independently
     /// recoverable.
     pub async fn run_once(&self, now: Timestamp) -> Result<ArchivalOutcome> {
+        // Before the lease, before any partition is touched: a window detached
+        // for a commit that cannot happen is a window no query reads.
+        if !self.cold.has_warehouse() {
+            return Err(Error::config(format!(
+                "{}: archival needs a warehouse, and this store runs on PostgreSQL \
+                 alone. Every row stays in the hot tier; configure [cold] to archive",
+                self.config.name()
+            )));
+        }
         let started = std::time::Instant::now();
         let metrics = crate::observe::metrics();
         let attrs = crate::observe::table(self.config.name());

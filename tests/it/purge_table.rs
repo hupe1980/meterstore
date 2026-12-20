@@ -356,13 +356,25 @@ async fn a_write_that_loses_the_race_to_archival_lands_in_the_cold_tier_once() {
         .version(20_260_726_000_009)
         .generate()
         .expect("workload");
-    // One call, no retry of our own: `append` itself waits out the commit and
-    // routes again against the boundary it publishes.
-    let outcome = store
-        .append(&correction)
-        .await
-        .expect("a valid correction lands within append's own rounds");
+    // `append` waits out the commit for a bounded five rounds (≈1.5 s) and
+    // routes again against the boundary it publishes. An archival run that
+    // outlasts them — a loaded machine, a slow object store — leaves the
+    // documented contract instead: a retryable `BoundaryMoved` with nothing
+    // written, which the caller's one retry turns into the same cold landing.
+    // Either path must end with the correction stored exactly once.
+    let first = store.append(&correction).await;
     archiving.await.expect("join").expect("archive");
+    let outcome = match first {
+        Ok(outcome) => outcome,
+        Err(e @ meterstore::Error::BoundaryMoved { .. }) => {
+            assert!(e.is_retryable(), "{e:?}");
+            store
+                .append(&correction)
+                .await
+                .expect("the retry after the commit lands in the cold tier")
+        }
+        Err(e) => panic!("a valid correction fails only as a retryable boundary move: {e:?}"),
+    };
 
     assert_eq!(
         store.watermark().await.unwrap().get(),
@@ -374,6 +386,17 @@ async fn a_write_that_loses_the_race_to_archival_lands_in_the_cold_tier_once() {
         "routed to the cold tier: {outcome:?}"
     );
     assert_eq!(outcome.hot_rows, 0, "{outcome:?}");
+
+    let stored = store
+        .query("SELECT COUNT(*) FROM readings_versions WHERE version = 20260726000009")
+        .await
+        .expect("count the correction");
+    use meterstore::arrow::array::AsArray;
+    let n = stored.batches()[0]
+        .column(0)
+        .as_primitive::<meterstore::arrow::datatypes::Int64Type>()
+        .value(0);
+    assert_eq!(n, 96, "the correction is stored once, in one tier");
 }
 
 #[tokio::test]

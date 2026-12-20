@@ -11,7 +11,8 @@ use crate::ts;
 use jiff::Timestamp;
 use metering::series::interval::Sparte;
 use meterstore::{
-    ErasureCascade, ErasureQuery, ErasureRecord, ErasureTrigger, SubjectRef, SubjectRegistry,
+    ApplicationStatement, ErasureCascade, ErasureQuery, ErasureRecord, ErasureTrigger, SubjectRef,
+    SubjectRegistry,
 };
 use sqlx::PgPool;
 
@@ -464,18 +465,172 @@ async fn a_cascade_goes_with_the_mapping_or_not_at_all() {
 }
 
 #[test]
-fn a_cascade_is_one_statement_binding_only_the_reference() {
+fn a_cascade_is_one_statement_addressing_the_subject() {
     for bad in [
         "",
         "DELETE FROM t",
-        "DELETE FROM t WHERE a = $1 AND b = $2",
+        // The namespace alone is every subject in it.
+        "DELETE FROM t WHERE namespace = $3",
         "DELETE FROM t WHERE a = $1; DROP TABLE t",
+        "DELETE FROM t WHERE a = $1 AND b = $4",
         "DELETE FROM t WHERE a = $10",
     ] {
         assert!(ErasureCascade::new(bad).is_err(), "{bad:?} must be refused");
     }
+    for good in [
+        "DELETE FROM t WHERE a = $1",
+        "DELETE FROM t WHERE natural_id = $2",
+        "DELETE FROM t WHERE a = $1 OR (natural_id = $2 AND namespace = $3)",
+    ] {
+        assert!(
+            ErasureCascade::new(good).is_ok(),
+            "{good:?} addresses the subject"
+        );
+    }
     let ok = ErasureCascade::new("DELETE FROM t WHERE a = $1;").expect("one trailing ; is fine");
     assert_eq!(ok.statement(), "DELETE FROM t WHERE a = $1");
+}
+
+#[tokio::test]
+async fn a_cascade_reaches_rows_keyed_by_the_natural_identifier() {
+    // An application keys its own rows by what it knows — the tenant and the
+    // MaLo — not by the pseudonym the store minted. Bound only the reference,
+    // a cascade cannot address them, and the erasure reports success while the
+    // rows that identify the person survive. `$2` is the identifier the
+    // mapping held, so the rows go in the transaction that destroys it; the
+    // same MaLo under another tenant is another person's and stays.
+    let (pool, database) = pool().await;
+    sqlx::query("CREATE TABLE corrections (tenant TEXT, malo_id TEXT, reason TEXT)")
+        .execute(&pool)
+        .await
+        .expect("a stand-in for the application's own table");
+    for tenant in ["tenant-a", "tenant-b"] {
+        sqlx::query("INSERT INTO corrections VALUES ($1, '41373559241', 'meter exchange')")
+            .bind(tenant)
+            .execute(&pool)
+            .await
+            .expect("row");
+    }
+
+    let registry = SubjectRegistry::new(database).with_cascade(
+        ErasureCascade::new(
+            "DELETE FROM corrections \
+              WHERE tenant = split_part($2, ':', 1) AND malo_id = split_part($2, ':', 2)",
+        )
+        .expect("shape"),
+    );
+    registry.create_tables().await.expect("tables");
+    let subject = registry
+        .register("tenant-a:41373559241", IN_2026, Sparte::Strom)
+        .await
+        .expect("register");
+
+    registry
+        .erase(&subject, "Art. 17 request", "dpo", ts("2026-07-28T09:00Z"))
+        .await
+        .expect("erase");
+
+    let left: Vec<String> = sqlx::query_scalar("SELECT tenant FROM corrections ORDER BY tenant")
+        .fetch_all(&pool)
+        .await
+        .expect("rows");
+    assert_eq!(
+        left,
+        ["tenant-b"],
+        "the erased tenant's rows go, the other's stay"
+    );
+}
+
+#[tokio::test]
+async fn an_erasure_receipt_commits_with_the_unlinking_or_neither_does() {
+    // A receipt and a rewrite that run after the registry's commit leave a
+    // window where the mapping is gone and the application still names the
+    // person, or the receipt claims an erasure that did not happen. Run in the
+    // registry's transaction, they are durable with the unlinking or not at
+    // all, and the rewrite can use the reference the erasure just retired.
+    let (pool, database) = pool().await;
+    for ddl in [
+        "CREATE TABLE belege (malo_id TEXT NOT NULL)",
+        "CREATE TABLE receipts (ticket TEXT NOT NULL CHECK (ticket <> 'reject'), epochs BIGINT)",
+    ] {
+        sqlx::query(ddl)
+            .execute(&pool)
+            .await
+            .expect("the application's own tables");
+    }
+    sqlx::query("INSERT INTO belege VALUES ('41373559241'), ('41373559241')")
+        .execute(&pool)
+        .await
+        .expect("rows");
+    let registry = SubjectRegistry::new(database);
+    registry.create_tables().await.expect("tables");
+    let subject = registry
+        .register("41373559241", IN_2026, Sparte::Strom)
+        .await
+        .expect("register");
+    let erase = |ticket: &'static str| {
+        let registry = registry.clone();
+        async move {
+            registry
+                .erase_all_with(
+                    "41373559241",
+                    "Art. 17 request",
+                    "dpo",
+                    ts("2026-07-28T09:00Z"),
+                    |records| {
+                        let pseudonym = records.last().and_then(|r| r.subject.as_ref());
+                        Ok(vec![
+                            ApplicationStatement::new(
+                                "UPDATE belege SET malo_id = $2 WHERE malo_id = $1",
+                            )?
+                            .bind("41373559241")
+                            .bind(pseudonym.map(|s| s.as_str().to_owned())),
+                            ApplicationStatement::new("INSERT INTO receipts VALUES ($1, $2)")?
+                                .bind(ticket)
+                                .bind(records.len() as i64),
+                        ])
+                    },
+                )
+                .await
+        }
+    };
+    let belege = || async {
+        sqlx::query_scalar::<_, String>("SELECT malo_id FROM belege")
+            .fetch_all(&pool)
+            .await
+            .expect("belege")
+    };
+    let receipts = || async {
+        sqlx::query_scalar::<_, String>("SELECT ticket FROM receipts")
+            .fetch_all(&pool)
+            .await
+            .expect("receipts")
+    };
+
+    let error = erase("reject").await.expect_err("the receipt is refused");
+    assert!(error.to_string().contains("nothing was written"), "{error}");
+    assert_eq!(belege().await, ["41373559241", "41373559241"]);
+    assert!(receipts().await.is_empty());
+    assert_eq!(
+        registry
+            .lookup("41373559241", IN_2026, Sparte::Strom)
+            .await
+            .expect("lookup"),
+        Some(subject.clone()),
+        "the mapping survives a failed receipt, so the request can be repeated"
+    );
+
+    let records = erase("T-1").await.expect("erase");
+    assert_eq!(records.len(), 1);
+    assert_eq!(belege().await, [subject.as_str(), subject.as_str()]);
+    assert_eq!(receipts().await, ["T-1"]);
+    assert_eq!(
+        registry
+            .lookup("41373559241", IN_2026, Sparte::Strom)
+            .await
+            .expect("lookup"),
+        None
+    );
 }
 
 #[tokio::test]

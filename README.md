@@ -42,7 +42,8 @@ meterstore create    # both tiers, every declared table
 meterstore status    # boundary, lag, write runway, health
 ```
 
-Use `meterstore query` for SQL, `meterstore completeness` to check coverage, and
+Use `meterstore query` for SQL, `meterstore completeness` to check coverage,
+`meterstore export` to hand over a location's history as Parquet or CSV, and
 `meterstore maintain` to run archival. [CLI reference](https://hupe1980.github.io/meterstore/docs/cli/).
 
 As a library:
@@ -86,8 +87,8 @@ matches. [Configure settlement ingestion](https://hupe1980.github.io/meterstore/
 | | Version | Why |
 |---|---|---|
 | Rust | 1.95 | Minimum supported toolchain |
-| PostgreSQL | **15 or later** | Integration-tested on 15 and 18 |
-| `metering` | **0.36** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
+| PostgreSQL | **15 or later** | Integration-tested on 15 and 19 |
+| `metering` | **0.39** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
 | Apache Iceberg | format v2 | [Deliberately not v3](https://hupe1980.github.io/meterstore/docs/architecture/#format-version) |
 
 The default features support SQL and REST Iceberg catalogs. Enable `s3tables`
@@ -127,20 +128,20 @@ so the period is incomplete even though the populated slot sums to 42.
 | [Getting started](https://hupe1980.github.io/meterstore/docs/getting-started/) | Requirements, install, a store over both tiers |
 | [Architecture](https://hupe1980.github.io/meterstore/docs/architecture/) | The watermark, the invariant, crash-safe archival |
 | [Storage model](https://hupe1980.github.io/meterstore/docs/storage-model/) | Columns, the merge key, identity vs attribute, constraints |
-| [Writing readings](https://hupe1980.github.io/meterstore/docs/writing/) | Routed writes, bulk ingest, idempotent redelivery |
-| [Querying](https://hupe1980.github.io/meterstore/docs/querying/) | SQL across tiers, provenance, the typed series API |
+| [Writing readings](https://hupe1980.github.io/meterstore/docs/writing/) | Routed writes, corrections, application rows in the same transaction |
+| [Querying](https://hupe1980.github.io/meterstore/docs/querying/) | SQL across tiers, provenance, typed series, location export |
 | [Reproducibility](https://hupe1980.github.io/meterstore/docs/reproducibility/) | Settlement reruns on two independent time axes |
-| [Completeness](https://hupe1980.github.io/meterstore/docs/completeness/) | DST-aware gap detection, including the channel that delivered nothing |
+| [Completeness](https://hupe1980.github.io/meterstore/docs/completeness/) | DST- and Gastag-aware gaps per channel and per day, including silent channels |
 | [Operations](https://hupe1980.github.io/meterstore/docs/operations/) | Scheduling, locks, system tables, metrics, failure matrix |
-| [The CLI](https://hupe1980.github.io/meterstore/docs/cli/) | `meterstore` — check, create, status, archive, maintain, query, serve, preview retention |
+| [The CLI](https://hupe1980.github.io/meterstore/docs/cli/) | `meterstore` — check, create, status, archive, maintain, query, export, serve, preview retention |
 | [External engines](https://hupe1980.github.io/meterstore/docs/interop/) | Resolve versions in Spark, Trino and DuckDB |
 | [Privacy and retention](https://hupe1980.github.io/meterstore/docs/privacy/) | Registry namespaces, mapping expiry and audit history |
-| [Configuration](https://hupe1980.github.io/meterstore/docs/configuration/) | TOML over the same validated types |
+| [Configuration](https://hupe1980.github.io/meterstore/docs/configuration/) | TOML over the same validated types; PostgreSQL alone with `catalog = "none"` |
 
 ## Status
 
-**1121 tests** cover version resolution, concurrency, recovery, transport and
-tenant isolation. Integration tests exercise PostgreSQL 15 and 18, Iceberg,
+**1160 tests** cover version resolution, concurrency, recovery, transport and
+tenant isolation. Integration tests exercise PostgreSQL 15 and 19, Iceberg,
 DuckDB, PyIceberg and Flight SQL.
 
 ## Tenant privacy
@@ -156,6 +157,11 @@ Run `meterstore retention-preview --years 3` to count eligible mappings by
 collection year in this namespace. The preview changes no mappings.
 The retention sweep removes the subject mapping. Readings retain `malo_id`
 and may still identify a person. See [privacy and retention](https://hupe1980.github.io/meterstore/docs/privacy/).
+
+## Security
+
+Report vulnerabilities privately, never as a public issue. [SECURITY.md](SECURITY.md)
+names the channel, the supported versions and the page stating each boundary.
 
 ## Development
 

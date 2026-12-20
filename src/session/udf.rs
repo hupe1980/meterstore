@@ -991,7 +991,7 @@ impl ScalarUDFImpl for LocalMonth {
 /// `meter_balancing_month(ts, sparte)` — the Bilanzierungsmonat, as its first day.
 ///
 /// [`BalancingDay`] one period up, and the same argument. EDI@Energy *Allgemeine
-/// Festlegungen* v6.1c, Kap. 3.1 spells the Bilanzierungsmonat Juni 2021 out as
+/// Festlegungen* v6.1d, Kap. 3.1 spells the Bilanzierungsmonat Juni 2021 out as
 /// 01.06 **06:00** to 01.07 **06:00** for Gas and 00:00 to 00:00 for Strom, so an
 /// interval at 02:00 local on 1 March belongs to **February** for gas and to
 /// March for everything else.

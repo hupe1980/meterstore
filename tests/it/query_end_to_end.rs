@@ -1342,7 +1342,7 @@ async fn system_status_reports_watermark_lag() {
 
     assert_eq!(status.watermark, D20, "two windows archived");
     assert!(
-        status.watermark_lag_seconds > 0,
+        status.watermark_lag_seconds.is_some_and(|lag| lag > 0),
         "lag is what tells an operator archival has fallen behind"
     );
     assert!(status.healthy);

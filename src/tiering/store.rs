@@ -593,12 +593,17 @@ pub trait HotStore: Send + Sync {
     /// at the full key before publishing any, in the same transaction. An absent
     /// or different predecessor is a
     /// [`PredecessorMismatch`](Error::PredecessorMismatch) and publishes nothing.
+    ///
+    /// Run each of `statements` in that transaction after the rows and before
+    /// the commit; one that fails publishes nothing. A backend that cannot run
+    /// them must refuse a non-empty list rather than commit without them.
     async fn append_single_tier(
         &self,
         config: &crate::ValidatedTableConfig,
         _batch: &RecordBatch,
         _cold: &dyn ColdStore,
         _expected: Option<&[crate::ScopedVersion]>,
+        _statements: &[crate::ApplicationStatement],
     ) -> Result<Vec<crate::session::Displacement>> {
         Err(crate::Error::config(format!(
             "{} requires single-tier appends, which this hot backend does not support",
@@ -809,6 +814,16 @@ pub trait ColdStore: Send + Sync {
     ) -> Result<Option<crate::arrow::datatypes::SchemaRef>> {
         Ok(None)
     }
+
+    /// Whether there is a warehouse to archive into.
+    ///
+    /// `false` only for [`NoWarehouse`](crate::cold::NoWarehouse), a deployment
+    /// running on PostgreSQL alone. Archival and maintenance ask this before
+    /// they take a lease, detach a partition or commit, and refuse: a window
+    /// detached for a commit that cannot happen is a window no query reads.
+    fn has_warehouse(&self) -> bool {
+        true
+    }
 }
 
 /// The lease a store with no cross-process locking can offer.
@@ -928,9 +943,10 @@ impl<T: HotStore + ?Sized> HotStore for std::sync::Arc<T> {
         batch: &RecordBatch,
         cold: &dyn ColdStore,
         expected: Option<&[crate::ScopedVersion]>,
+        statements: &[crate::ApplicationStatement],
     ) -> Result<Vec<crate::session::Displacement>> {
         (**self)
-            .append_single_tier(config, batch, cold, expected)
+            .append_single_tier(config, batch, cold, expected, statements)
             .await
     }
 
@@ -1076,6 +1092,10 @@ impl<T: ColdStore + ?Sized> ColdStore for std::sync::Arc<T> {
         table: &str,
     ) -> Result<Option<crate::arrow::datatypes::SchemaRef>> {
         (**self).stored_schema(table).await
+    }
+
+    fn has_warehouse(&self) -> bool {
+        (**self).has_warehouse()
     }
 }
 
