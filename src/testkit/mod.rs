@@ -47,6 +47,46 @@ pub mod postgres;
 
 pub use harness::TestHarness;
 
+/// Where [`interrupt_cold_statements`] stops a cold correction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interrupt {
+    /// After the intent is recorded and the statements have run, before the
+    /// Iceberg commit.
+    BeforeCommit,
+    /// After the Iceberg commit, before the statements commit.
+    AfterCommit,
+}
+
+static INTERRUPTS: std::sync::Mutex<Vec<(usize, Interrupt)>> = std::sync::Mutex::new(Vec::new());
+
+/// Stop the next cold correction with statements on `store` at `at`, as a
+/// process death would: its open statements roll back and its intent stays for
+/// recovery to decide. Armed once, for this store and the sessions derived from
+/// it: tests run concurrently in one process, and two of them may name the same
+/// table in their own databases, so a key by table name would let one test's
+/// interrupt stop the other's correction.
+pub fn interrupt_cold_statements(store: &crate::MeterStore, at: Interrupt) {
+    INTERRUPTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((store.interrupt_key(), at));
+}
+
+/// Whether an interrupt is armed for the store keyed `key` at `at`, disarming
+/// it.
+pub(crate) fn interrupted(key: usize, at: Interrupt) -> bool {
+    let mut armed = INTERRUPTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match armed.iter().position(|(k, a)| *k == key && *a == at) {
+        Some(i) => {
+            armed.remove(i);
+            true
+        }
+        None => false,
+    }
+}
+
 /// A deterministic PRNG.
 ///
 /// SplitMix64: three lines, no dependency, and a fixed sequence for a given

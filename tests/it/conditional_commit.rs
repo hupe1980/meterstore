@@ -510,7 +510,13 @@ async fn a_conditional_correction_cannot_rebase_onto_an_independent_commit() {
     interleave.arm(2, archive_next_day(&plain, table));
     for _ in 0..2 {
         let refusal = guarded
-            .append_if_snapshot(table, head, stream_of(some_rows(2)), WriteHints::default())
+            .append_if_snapshot(
+                table,
+                head,
+                "conditional-correction",
+                stream_of(some_rows(2)),
+                WriteHints::default(),
+            )
             .await
             .unwrap_err();
         assert!(

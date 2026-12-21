@@ -1,6 +1,6 @@
 [package]
 name = "meterstore"
-version = "0.24.0"
+version = "0.25.0"
 edition = "2024"
 authors = ["hupe1980"]
 description = "Query German metering time series across PostgreSQL and Apache Iceberg with one SQL statement in Rust."

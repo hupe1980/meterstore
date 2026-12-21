@@ -10,7 +10,7 @@
 //! | Task | Entry point |
 //! |---|---|
 //! | Open tables from TOML | [`settings::Settings::connect`] |
-//! | Write deliveries or corrections | [`MeterStore::append`], [`MeterStore::append_authoritative`] |
+//! | Write deliveries or corrections | [`MeterStore::append`], [`MeterStore::correct_if_current`] |
 //! | Query both tiers | [`MeterStore::query`], [`MeterStore::stream`], [`MeterStore::sql`] |
 //! | Read a channel or check for gaps | [`MeterStore::series`], [`MeterStore::completeness`] |
 //! | Reproduce an archived settlement | [`MeterStore::as_of`] |
@@ -116,13 +116,13 @@ pub use planner::{
     balancing_month_bounds, bilanzierungsmonat, day_boundary, expected_intervals_in_balancing_day,
 };
 pub use session::{
-    AUTHORITATIVE_ATTEMPTS, AttributeAudit, Completeness, CompletenessDay, CompletenessQuery,
-    HotWriter, Maintenance, MaintenanceOutcome, MeterCatalog, MeterCatalogBuilder, MeterStore,
-    MeterStoreBuilder, QueryDescription, QueryResult, RETENTION_LABEL, ReadingsQuery,
-    ResolvedSeries, SeriesQuery, SqlSurface, StoreAdmin, TableMaintenance,
+    AttributeAudit, Completeness, CompletenessDay, CompletenessQuery, HotWriter, Maintenance,
+    MaintenanceOutcome, MeterCatalog, MeterCatalogBuilder, MeterStore, MeterStoreBuilder,
+    QueryDescription, QueryResult, RETENTION_LABEL, ReadingsQuery, ResolvedSeries, SeriesQuery,
+    SqlSurface, StoreAdmin, TableMaintenance,
 };
 pub use settings::{Deployment, PrivacySettings, Settings};
-pub use statement::{ApplicationStatement, SqlValue};
+pub use statement::{ApplicationStatement, OUTCOME_RELATION, SqlValue};
 pub use tiering::{ArchivalOutcome, Archiver, ColdStore, HotStore, SnapshotInfo};
 pub use version::{ScopedVersion, Version, VersionScope};
 pub use watermark::{Tier, TieringWatermark};

@@ -359,6 +359,23 @@ impl PostgresHot {
         .await
         .map_err(pg)?;
 
+        // A cold correction's application statements, recorded before its
+        // Iceberg commit and deleted in the transaction that runs them. A row
+        // here outlives only a writer that died between the two commits.
+        sqlx::query(
+            r#"CREATE TABLE IF NOT EXISTS meterstore_intents (
+                   commit_id     TEXT        PRIMARY KEY,
+                   "table"       TEXT        NOT NULL,
+                   base_snapshot BIGINT      NOT NULL,
+                   statements    JSONB       NOT NULL,
+                   outcome       JSONB       NOT NULL,
+                   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+               )"#,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(pg)?;
+
         info!(table, "hot table ready");
         Ok(())
     }
@@ -844,11 +861,13 @@ impl PostgresHot {
         // transaction: one stale slot refuses the whole correction.
         if let Some(expected) = expected {
             for ((key, written), expected) in rows.iter().zip(expected) {
-                // A retry whose first attempt committed finds its own successor:
-                // that slot is answered, not stale, and the insert below
-                // reports it `Duplicate`.
-                let held = current.get(key);
-                if !held.is_some_and(|held| held.already_publishes(written)) {
+                // A retry whose first attempt committed finds its own successor
+                // in the reading's history — current or since superseded by a
+                // later correction: that slot is answered, not stale, and the
+                // insert below reports it `Duplicate`.
+                let replay = exact.get(&(key.clone(), written.version.version().get()));
+                if !replay.is_some_and(|held| held.already_publishes(written)) {
+                    let held = current.get(key);
                     expected
                         .require_current(held.map(|held| &held.version), (&key.0, &key.1, key.2))?;
                 }
@@ -861,16 +880,6 @@ impl PostgresHot {
             }
         }
         let inserted = self.insert_rows(&mut tx, table, merge_key, batch).await?;
-
-        // The application's rows, on this connection and before the commit, so
-        // they and the readings are durable together or not at all — and only
-        // when this write published something. A batch that inserted nothing is
-        // a replay or a retry whose first attempt committed, and that attempt
-        // committed its statements with it: running them again would record
-        // one write twice.
-        if inserted > 0 {
-            crate::statement::run_all(&mut tx, statements).await?;
-        }
 
         // Folded in ascending version order, so a batch carrying two versions of
         // one reading reports the second as superseding the first rather than
@@ -915,9 +924,22 @@ impl PostgresHot {
             });
         }
 
+        let displacements: Vec<Displacement> = out.into_iter().flatten().collect();
+
+        // The application's rows, on this connection and before the commit, so
+        // they and the readings are durable together or not at all — and only
+        // when this write published something. A batch that inserted nothing is
+        // a replay or a retry whose first attempt committed, and that attempt
+        // committed its statements with it: running them again would record
+        // one write twice. They see what the write did as `meterstore_written`.
+        if inserted > 0 {
+            let outcome = crate::statement::outcome_json(&displacements);
+            crate::statement::run_with_outcome(&mut tx, statements, &outcome).await?;
+        }
+
         tx.commit().await.map_err(pg)?;
         record_committed_rows(table, inserted, n);
-        Ok(out.into_iter().flatten().collect())
+        Ok(displacements)
     }
 
     async fn append_batch(
@@ -1785,6 +1807,32 @@ async fn relation_exists_in(conn: &mut sqlx::PgConnection, name: &str) -> Result
     .map_err(pg)
 }
 
+/// A cold correction's statements, run and held open across its Iceberg
+/// commit. Dropped uncommitted, `sqlx` rolls the transaction back.
+struct PgStagedStatements {
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+}
+
+#[async_trait]
+impl crate::tiering::store::StagedStatements for PgStagedStatements {
+    async fn commit(self: Box<Self>) -> Result<()> {
+        self.tx.commit().await.map_err(pg)
+    }
+}
+
+/// An intent's statements, as the write recorded them.
+fn intent_statements(
+    intent: &crate::tiering::store::ColdIntent,
+) -> Result<Vec<crate::ApplicationStatement>> {
+    let json: serde_json::Value = serde_json::from_str(&intent.statements)
+        .map_err(|e| Error::decode("statements", e.to_string()))?;
+    json.as_array()
+        .ok_or_else(|| Error::decode("statements", "an intent's statements are not a list"))?
+        .iter()
+        .map(crate::ApplicationStatement::from_json)
+        .collect()
+}
+
 /// A held PostgreSQL advisory lock over one table's archiver.
 ///
 /// Owns its own connection for the whole lease, because an advisory lock is
@@ -2622,6 +2670,104 @@ impl HotStore for PostgresHot {
         })
     }
 
+    async fn stage_cold_statements(
+        &self,
+        intent: &crate::tiering::store::ColdIntent,
+    ) -> Result<Box<dyn crate::tiering::store::StagedStatements>> {
+        let statements = intent_statements(intent)?;
+        let outcome: serde_json::Value = serde_json::from_str(&intent.outcome)
+            .map_err(|e| Error::encode("outcome", e.to_string()))?;
+
+        // Durable first, in its own transaction: whatever happens to the one
+        // below, recovery finds this row.
+        sqlx::query(
+            r#"INSERT INTO meterstore_intents (commit_id, "table", base_snapshot, statements, outcome)
+               VALUES ($1, $2, $3, $4::text::jsonb, $5::text::jsonb)"#,
+        )
+        .bind(&intent.commit_id)
+        .bind(&intent.table)
+        .bind(intent.base_snapshot)
+        .bind(&intent.statements)
+        .bind(&intent.outcome)
+        .execute(&self.pool)
+        .await
+        .map_err(pg)?;
+
+        let staged = async {
+            let mut tx = self.pool.begin().await.map_err(pg)?;
+            crate::statement::run_with_outcome(&mut tx, &statements, &outcome).await?;
+            sqlx::query("DELETE FROM meterstore_intents WHERE commit_id = $1")
+                .bind(&intent.commit_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(pg)?;
+            Ok::<_, Error>(tx)
+        }
+        .await;
+        match staged {
+            Ok(tx) => Ok(Box::new(PgStagedStatements { tx })),
+            Err(error) => {
+                // Nothing is committed to Iceberg yet and nothing will be.
+                self.abandon_intent(&intent.table, &intent.commit_id)
+                    .await?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn pending_intents(&self, table: &str) -> Result<Vec<crate::tiering::store::ColdIntent>> {
+        if !self.relation_exists("meterstore_intents").await? {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            r#"SELECT commit_id, base_snapshot, statements::text, outcome::text
+                 FROM meterstore_intents WHERE "table" = $1 ORDER BY created_at, commit_id"#,
+        )
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(pg)?;
+        rows.iter()
+            .map(|row| {
+                Ok(crate::tiering::store::ColdIntent {
+                    table: table.to_owned(),
+                    commit_id: row.try_get(0).map_err(pg)?,
+                    base_snapshot: row.try_get(1).map_err(pg)?,
+                    statements: row.try_get(2).map_err(pg)?,
+                    outcome: row.try_get(3).map_err(pg)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn complete_intent(&self, intent: &crate::tiering::store::ColdIntent) -> Result<()> {
+        let statements = intent_statements(intent)?;
+        let outcome: serde_json::Value = serde_json::from_str(&intent.outcome)
+            .map_err(|e| Error::decode("outcome", e.to_string()))?;
+        let mut tx = self.pool.begin().await.map_err(pg)?;
+        // Deleted first and by its key, so two recoveries cannot both run it:
+        // the second finds no row and runs nothing.
+        let claimed = sqlx::query("DELETE FROM meterstore_intents WHERE commit_id = $1")
+            .bind(&intent.commit_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(pg)?
+            .rows_affected();
+        if claimed == 1 {
+            crate::statement::run_with_outcome(&mut tx, &statements, &outcome).await?;
+        }
+        tx.commit().await.map_err(pg)
+    }
+
+    async fn abandon_intent(&self, _table: &str, commit_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM meterstore_intents WHERE commit_id = $1")
+            .bind(commit_id)
+            .execute(&self.pool)
+            .await
+            .map_err(pg)?;
+        Ok(())
+    }
+
     async fn ensure_partitions(
         &self,
         table: &str,
@@ -2706,6 +2852,7 @@ impl HotStore for PostgresHot {
             "meterstore_reclaimed",
             "meterstore_pins",
             "meterstore_creation",
+            "meterstore_intents",
         ] {
             if self.relation_exists(bookkeeping).await? {
                 sqlx::query(checked(

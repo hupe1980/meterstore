@@ -48,6 +48,16 @@ async fn store_with_columns(
     let url = meterstore::testkit::postgres::fresh_database()
         .await
         .expect("postgres");
+    store_on(&url, extend).await
+}
+
+/// [`store_with_columns`] on a database the caller also reaches, for the
+/// application's own tables.
+async fn store_on(
+    url: &str,
+    extend: impl FnOnce(TableConfig) -> TableConfig,
+) -> (MeterStore, tempfile::TempDir) {
+    let url = url.to_owned();
 
     let database = meterstore::Database::connect(&url).await.expect("database");
     let hot = Arc::new(PostgresHot::new(database));
@@ -1026,10 +1036,12 @@ async fn assertion_attributes_identify_replays_on_both_tiers() {
         );
     }
 
-    // Reasserting an older version with an unchanged quantity but a different
-    // price from the current winner authors a new version.
-    let reapplied = site.append_authoritative(&[priced]).await.unwrap();
-    assert_eq!(reapplied.cold_rows, 1);
+    // Reasserting an older version's price over the current winner, which
+    // differs only in that attribute, authors a new version above it.
+    let mut reapplied = priced;
+    reapplied.version = zero.version.clone();
+    let reapplied = site.correct_if_current(&[reapplied]).await.unwrap();
+    assert_eq!(reapplied[0].effect, Effect::Superseded);
     assert_eq!(
         sum_kwh(&site, "SELECT COUNT(*) FROM readings WHERE spot = '-1.25'").await,
         1
@@ -1077,10 +1089,10 @@ async fn single_tier_rejection_and_retry_preserve_both_visible_histories() {
     assert_eq!(scoped.append(&mixed[..1]).await.unwrap().hot_rows, 1);
 }
 
-/// Re-authoring two intervals preserves each delivery's timestamp and locates
-/// checked identities in the same spelling as its stored displacement.
+/// A conditional write over two intervals preserves each delivery's timestamp
+/// and matches checked identities in the spelling they are stored in.
 #[tokio::test]
-async fn authoritative_retries_preserve_identity_and_transaction_time_per_delivery() {
+async fn conditional_writes_preserve_identity_and_transaction_time_per_delivery() {
     let (store, _warehouse) = store_with_columns(|c| {
         c.identity_column(meterstore::checked_column(
             "grid_meter",
@@ -1113,10 +1125,15 @@ async fn authoritative_retries_preserve_identity_and_transaction_time_per_delive
     let first = D21 + SignedDuration::from_hours(1);
     let second = first + SignedDuration::from_hours(1);
     let report = store
-        .append_authoritative(&[make(D20, 1, 3, first), make(later_slot, 1, 4, second)])
+        .correct_if_current(&[make(D20, 10, 3, first), make(later_slot, 10, 4, second)])
         .await
         .unwrap();
-    assert_eq!(report.displacements.len(), 2);
+    assert_eq!(report.len(), 2);
+    assert!(
+        report
+            .iter()
+            .all(|d| d.effect == meterstore::session::Effect::Superseded)
+    );
     let historical = store.as_known_at(first).await.unwrap();
     assert_eq!(
         sum_kwh(
@@ -1216,25 +1233,6 @@ async fn selected_native_terms_identify_a_replay_on_both_tiers() {
             .await,
             0
         );
-
-        // Authored retries consult the current winner even when the requested
-        // version already exists with an unchanged quantity.
-        for (_, change) in &changes {
-            let current = store
-                .append_authoritative(std::slice::from_ref(&original))
-                .await
-                .unwrap();
-            assert_eq!(current.total(), 0);
-            let mut changed = change.clone();
-            changed.version = current.displacements[0].current().version.next().unwrap();
-            store.append(&[changed]).await.unwrap();
-            let reapplied = store
-                .append_authoritative(std::slice::from_ref(&original))
-                .await
-                .unwrap();
-            assert_eq!(reapplied.total(), 1);
-            assert_eq!(reapplied.displacements[0].effect, Effect::Superseded);
-        }
     }
 }
 
@@ -1753,4 +1751,238 @@ async fn tenant_settlement_rehearsal() {
         }
         assert_eq!(total, 42);
     }
+}
+
+/// A correction is answered by its own successor wherever that row sits in the
+/// reading's history. A crash between the store's commit and the application's
+/// leaves a correction to re-submit; by then another may have superseded it,
+/// and refusing the re-submission would tell the application that a change
+/// which was current for a while never happened.
+#[tokio::test]
+async fn a_landed_correction_is_duplicate_after_a_later_one_in_either_tier() {
+    use meterstore::session::Effect;
+    let (store, _warehouse) = store_with_tenant_identity().await;
+    let a = store.scoped("tenant", "a").await.unwrap();
+    a.append(&[slot(0, 10, 7), slot(1, 10, 7)]).await.unwrap();
+
+    for (n, archived) in [(0, false), (1, true)] {
+        if archived {
+            archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
+            assert!(store.watermark().await.unwrap().get() > D20);
+        }
+        let mut approved = slot(n, 20, 7);
+        approved.recorded_at += SignedDuration::from_hours(1);
+        let first = a
+            .correct_if_current(std::slice::from_ref(&approved))
+            .await
+            .unwrap();
+        assert_eq!(first[0].effect, Effect::Superseded);
+
+        // Another correction lands on top before the first is re-submitted.
+        a.append(&[slot(n, 30, 9)]).await.unwrap();
+        let rows = count(&a, "SELECT COUNT(*) FROM readings_versions").await;
+
+        let again = a.correct_if_current(&[approved]).await.unwrap();
+        assert_eq!(again[0].effect, Effect::Duplicate, "archived: {archived}");
+        assert_eq!(again[0].written.version.version().get(), 8);
+        assert_eq!(
+            count(&a, "SELECT COUNT(*) FROM readings_versions").await,
+            rows,
+            "nothing written (archived: {archived})"
+        );
+        assert_eq!(
+            count(
+                &a,
+                &format!(
+                    "SELECT CAST(SUM(value) AS BIGINT) FROM readings WHERE \"from\" = \
+                     TIMESTAMP '2026-07-20T00:{:02}:00Z'",
+                    15 * n
+                ),
+            )
+            .await,
+            30,
+            "the later correction is still current"
+        );
+    }
+}
+
+/// A correction below the watermark commits its application statements
+/// exactly once, exactly when it is published — through a failing statement,
+/// a crash on either side of the Iceberg commit, and a recovery racing the
+/// writer.
+#[tokio::test]
+async fn a_cold_correction_commits_its_statements_exactly_once() {
+    use meterstore::ApplicationStatement;
+    use meterstore::session::Effect;
+    use meterstore::testkit::{Interrupt, interrupt_cold_statements};
+    let url = meterstore::testkit::postgres::fresh_database()
+        .await
+        .expect("postgres");
+    let (store, _warehouse) = store_on(&url, |config| config).await;
+    let pool = crate::fixture_pool(&url);
+    sqlx::query("CREATE TABLE audit (note TEXT NOT NULL CHECK (note <> 'reject'), slots BIGINT)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let a = store.scoped("tenant", "a").await.unwrap();
+    a.append(&(0..5).map(|n| slot(n, 10, 7)).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
+
+    let audit = |note: &str| {
+        ApplicationStatement::new(
+            "INSERT INTO audit SELECT $1, count(*) FROM meterstore_written WHERE effect = 'SUPERSEDED'",
+        )
+        .unwrap()
+        .bind(note)
+    };
+    let notes = || async {
+        sqlx::query_as::<_, (String, i64)>("SELECT note, slots FROM audit ORDER BY note")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    let pending = || async {
+        store
+            .admin()
+            .hot_store()
+            .pending_intents(TABLE)
+            .await
+            .unwrap()
+            .len()
+    };
+    let versions = || async { count(&a, "SELECT COUNT(*) FROM readings_versions").await };
+    let approve = |n| {
+        let mut s = slot(n, 20, 7);
+        s.recorded_at += SignedDuration::from_hours(1);
+        s
+    };
+
+    // A failing statement refuses the correction before Iceberg sees it.
+    let before = versions().await;
+    a.correct_if_current_with(&[approve(0)], &[audit("reject")])
+        .await
+        .expect_err("the audit violates its CHECK");
+    assert_eq!(versions().await, before);
+    assert!(notes().await.is_empty());
+    assert_eq!(pending().await, 0);
+
+    // Published, with its row.
+    a.correct_if_current_with(&[approve(0)], &[audit("anna")])
+        .await
+        .unwrap();
+    assert_eq!(notes().await, [("anna".to_string(), 1)]);
+    assert_eq!(pending().await, 0);
+
+    // A crash after the commit: published, statements pending; recovery runs
+    // them once, and the re-submission is answered without running them again.
+    interrupt_cold_statements(&store, Interrupt::AfterCommit);
+    a.correct_if_current_with(&[approve(1)], &[audit("ben")])
+        .await
+        .expect_err("interrupted");
+    assert_eq!(versions().await, before + 2);
+    assert_eq!(pending().await, 1);
+    assert_eq!(store.resolve_intents().await.unwrap(), 1);
+    assert_eq!(store.resolve_intents().await.unwrap(), 0);
+    let again = a
+        .correct_if_current_with(&[approve(1)], &[audit("ben-again")])
+        .await
+        .unwrap();
+    assert_eq!(again[0].effect, Effect::Duplicate);
+    assert_eq!(
+        notes().await,
+        [("anna".to_string(), 1), ("ben".to_string(), 1)]
+    );
+
+    // A crash before the commit: nothing published, nothing run.
+    interrupt_cold_statements(&store, Interrupt::BeforeCommit);
+    a.correct_if_current_with(&[approve(2)], &[audit("cara")])
+        .await
+        .expect_err("interrupted");
+    assert_eq!(versions().await, before + 2);
+    assert_eq!(store.resolve_intents().await.unwrap(), 1);
+    assert_eq!(notes().await.len(), 2);
+    a.correct_if_current_with(&[approve(2)], &[audit("cara")])
+        .await
+        .unwrap();
+    assert_eq!(notes().await.len(), 3);
+
+    // Recovery waits for the writer's lease rather than decide its intent.
+    interrupt_cold_statements(&store, Interrupt::AfterCommit);
+    a.correct_if_current_with(&[approve(3)], &[audit("dan")])
+        .await
+        .expect_err("interrupted");
+    let lease = store
+        .admin()
+        .hot_store()
+        .cold_append_lease(TABLE)
+        .await
+        .unwrap();
+    let waiting = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        store.resolve_intents(),
+    )
+    .await;
+    assert!(
+        waiting.is_err(),
+        "recovery decided an intent under a held lease"
+    );
+    assert_eq!(pending().await, 1);
+    lease.release().await.unwrap();
+    assert_eq!(store.resolve_intents().await.unwrap(), 1);
+    assert_eq!(notes().await.len(), 4);
+
+    // An intent whose base snapshot history cannot reach is reported, never
+    // guessed.
+    sqlx::query(
+        r#"INSERT INTO meterstore_intents (commit_id, "table", base_snapshot, statements, outcome)
+           VALUES ('lost', $1, 1, '[]', '[]')"#,
+    )
+    .bind(TABLE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let err = store.resolve_intents().await.unwrap_err();
+    assert!(
+        matches!(err, meterstore::Error::InvariantViolated { ref detail, .. } if detail.contains("lost")),
+        "{err}"
+    );
+}
+
+/// An interrupt stops only the store it was armed on. Tests run concurrently
+/// in one process and two of them may name the same table in their own
+/// databases: an interrupt keyed by table name would stop the other test's
+/// correction and leave its own unconsumed.
+#[tokio::test]
+async fn an_interrupt_stops_only_the_store_it_was_armed_on() {
+    use meterstore::testkit::{Interrupt, interrupt_cold_statements};
+    let mut stores = Vec::new();
+    for _ in 0..2 {
+        let url = meterstore::testkit::postgres::fresh_database()
+            .await
+            .expect("postgres");
+        let (store, warehouse) = store_on(&url, |config| config).await;
+        let a = store.scoped("tenant", "a").await.unwrap();
+        a.append(&[slot(0, 10, 7)]).await.unwrap();
+        archive_settled(&store, D21 + SignedDuration::from_hours(24)).await;
+        stores.push((store, a, warehouse));
+    }
+    let approve = || {
+        let mut s = slot(0, 20, 7);
+        s.recorded_at += SignedDuration::from_hours(1);
+        s
+    };
+
+    interrupt_cold_statements(&stores[1].0, Interrupt::BeforeCommit);
+    stores[0]
+        .1
+        .correct_if_current(&[approve()])
+        .await
+        .expect("the interrupt was armed on the other store");
+    stores[1]
+        .1
+        .correct_if_current(&[approve()])
+        .await
+        .expect_err("the interrupt was armed on this store");
 }

@@ -774,7 +774,21 @@ pub(crate) fn check_declared_value(field: &Field, value: ScalarValue) -> Result<
 /// for gas: a value at 02:00 on 1 March belongs to February's gas scope, and
 /// checking it against the calendar month refused the correctly-scoped delivery
 /// and accepted the wrong one.
+///
+/// It also refuses [`Version::ABSENT`](crate::Version::ABSENT): version 0 names a
+/// slot holding no row, so a row stored there would make a gap and a value
+/// indistinguishable to a conditional write.
 fn check_scope(version: &ScopedVersion, at: Timestamp, sparte: Sparte) -> Result<()> {
+    if version.version().is_absent() {
+        return Err(Error::encode(
+            col::VERSION,
+            format!(
+                "value at {at} is stamped version 0, which names an empty slot and is \
+                 never stored. A conditional write names it as a predecessor and stores \
+                 its successor; a delivery without a version takes Version::arrival"
+            ),
+        ));
+    }
     if version.scope().covers(at, sparte) {
         return Ok(());
     }
@@ -2025,6 +2039,23 @@ mod tests {
             VersionScope::for_interval("9900000000003", january, Sparte::Strom).unwrap(),
             Version::new(20_260_115_000_001).unwrap(),
         );
+        assert!(to_record_batch(&[input]).is_ok());
+    }
+
+    #[test]
+    fn version_zero_is_never_stored() {
+        // Version 0 names an empty slot. A row stored there would satisfy a
+        // conditional write that expects the slot empty, so a substitute would
+        // land over a value its author never saw.
+        let january = ts("2026-01-15T00:00Z");
+        let mut input = series(vec![quarter(january, "1.0", QualityFlag::Measured)]);
+        let scope = VersionScope::for_interval("9900000000003", january, Sparte::Strom).unwrap();
+        input.version = ScopedVersion::new(scope.clone(), Version::ABSENT);
+        let err = to_record_batch(std::slice::from_ref(&input)).unwrap_err();
+        assert!(err.to_string().contains("version 0"), "{err}");
+
+        // Its successor, the lowest stored version, encodes.
+        input.version = ScopedVersion::new(scope, Version::new(1).unwrap());
         assert!(to_record_batch(&[input]).is_ok());
     }
 

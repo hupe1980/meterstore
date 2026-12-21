@@ -48,6 +48,7 @@ mod purge_table;
 mod query_end_to_end;
 mod reproducibility_end_to_end;
 mod schema_evolution;
+mod send_futures;
 mod settings_deployment;
 mod sharing_months;
 mod stored_form;

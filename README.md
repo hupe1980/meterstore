@@ -79,8 +79,10 @@ result.touched_hot_tier(); // whether PostgreSQL contributed
 ```
 
 Use `require_single_tier(true)` to reject a batch that crosses the watermark.
-`correct_if_current` applies a correction only if every predecessor still
-matches. [Configure settlement ingestion](https://hupe1980.github.io/meterstore/docs/writing/#settlement-ingestion).
+`correct_if_current` publishes an authored value — a correction, or an
+Ersatzwert filling a gap (`Version::ABSENT`) — only if every slot still holds
+what its author reviewed, with the application's own rows in the same commit on
+either tier. [Configure settlement ingestion](https://hupe1980.github.io/meterstore/docs/writing/#settlement-ingestion).
 
 ## Requirements
 
@@ -140,7 +142,7 @@ so the period is incomplete even though the populated slot sums to 42.
 
 ## Status
 
-**1160 tests** cover version resolution, concurrency, recovery, transport and
+**1172 tests** cover version resolution, concurrency, recovery, transport and
 tenant isolation. Integration tests exercise PostgreSQL 15 and 19, Iceberg,
 DuckDB, PyIceberg and Flight SQL.
 

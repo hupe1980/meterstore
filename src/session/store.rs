@@ -1097,7 +1097,8 @@ impl MeterStore {
 
         let starts = series
             .iter()
-            .flat_map(|s| s.series.intervals.iter().map(|i| i.from()));
+            .flat_map(|s| s.series.intervals.iter().map(|i| i.from()))
+            .collect();
         self.append_hot_with(starts, statements, || {
             crate::encode::to_record_batch_for(series, &self.config)
         })
@@ -1123,7 +1124,8 @@ impl MeterStore {
 
         let starts = readings
             .iter()
-            .flat_map(|d| d.readings.iter().map(|r| r.at));
+            .flat_map(|d| d.readings.iter().map(|r| r.at))
+            .collect();
         self.append_hot_with(starts, statements, || {
             crate::encode::readings_to_record_batch_for(readings, &self.config)
         })
@@ -1134,11 +1136,10 @@ impl MeterStore {
     /// above the watermark, or nothing is written.
     async fn append_hot_with(
         &self,
-        starts: impl Iterator<Item = jiff::Timestamp>,
+        starts: Vec<jiff::Timestamp>,
         statements: &[crate::ApplicationStatement],
         batch: impl FnOnce() -> Result<crate::arrow::array::RecordBatch>,
     ) -> Result<AppendOutcome> {
-        let starts: Vec<jiff::Timestamp> = starts.collect();
         if starts.is_empty() {
             return Err(Error::encode(
                 "intervals",
@@ -1175,17 +1176,24 @@ impl MeterStore {
         })
     }
 
-    /// Publish an approved correction if every slot it names is still at the
-    /// version the approval was made against — all of it, or none.
+    /// Publish authored values — corrections, Ersatzwerte, manual entries — if
+    /// every slot still holds what its author reviewed: all of them, or none.
     ///
-    /// Each series' `version` is the observed predecessor of every interval it
-    /// carries; the writer appends each slot's successor in the same scope. A
-    /// day's or a month's correction is one call, and several deliveries' slots
-    /// may be mixed by passing one series per observed version. The full
-    /// reading identity (including any tenant or meter discriminator) and
-    /// version identify each predecessor: take them from the slots' resolved
-    /// deliveries ([`collect_deliveries`](super::SeriesQuery::collect_deliveries))
-    /// or from earlier displacements.
+    /// The write for every value an operator **authors** — an Ersatzwert, a
+    /// manual entry, an approved correction. Each series' `version` is the
+    /// observed predecessor of every interval it carries, and
+    /// [`Version::ABSENT`](crate::Version::ABSENT) names a slot that held
+    /// nothing. The writer stores each slot's successor and no other version —
+    /// `1` over an empty slot, `V + 1` over `V`, in the predecessor's scope — so
+    /// an authored value ranks directly above what it replaced and below
+    /// anything the sender issues later: a measurement delivered afterwards
+    /// supersedes it. A day's gaps and replacements are one call, and several
+    /// deliveries' slots may be mixed by passing one series per observed
+    /// version. The full reading identity (including any tenant or meter
+    /// discriminator) and version identify each predecessor: take them from the
+    /// slots' resolved deliveries
+    /// ([`collect_deliveries`](super::SeriesQuery::collect_deliveries)) or from
+    /// earlier displacements.
     ///
     /// Every predecessor is checked inside the tier's one atomic unit — the hot
     /// writer's transaction, or the conditional snapshot commit below the
@@ -1198,13 +1206,15 @@ impl MeterStore {
     /// [`Error::MixedTierBatch`] before anything is written. An empty
     /// correction, or one naming a slot twice, is an [`Error::Encode`].
     ///
-    /// **A retry is safe.** A slot already holding this correction's successor
-    /// with the same values — the first attempt committed and its
+    /// **A retry is safe.** A slot whose history holds this correction's
+    /// successor with the same values — the first attempt committed and its
     /// acknowledgement was lost, or another caller published the identical
-    /// change — is answered [`Effect::Duplicate`](super::Effect::Duplicate) and
-    /// written nothing; only [`Effect::Superseded`](super::Effect::Superseded)
-    /// says this call made the transition. A successor with other values is
-    /// someone else's correction, and refused as above.
+    /// change, whether or not a later correction has superseded it since — is
+    /// answered [`Effect::Duplicate`](super::Effect::Duplicate) and written
+    /// nothing; only [`Effect::Superseded`](super::Effect::Superseded) or
+    /// [`Effect::Inserted`](super::Effect::Inserted) says this call made the
+    /// transition. A successor with other values is someone else's correction,
+    /// and refused as above.
     ///
     /// ```no_run
     /// use meterstore::{Error, Result};
@@ -1233,17 +1243,24 @@ impl MeterStore {
     ///
     /// The audit record of a correction — who approved which change to which
     /// value — is only evidence if it cannot exist without the change, nor the
-    /// change without it. The statements run in the PostgreSQL transaction that
-    /// checks the predecessors and publishes the successors, after the rows and
-    /// before the commit: a stale slot, a refused row or a failing statement
-    /// leaves neither. A retry that finds the correction already published
-    /// publishes nothing and runs no statement: the first attempt committed
-    /// its statements with it. See [`ApplicationStatement`](crate::ApplicationStatement)
-    /// for what a statement may be.
+    /// change without it. Above the watermark the statements run in the
+    /// PostgreSQL transaction that checks the predecessors and publishes the
+    /// successors, after the rows and before the commit: a stale slot, a
+    /// refused row or a failing statement leaves neither. They read the write's
+    /// outcome from `meterstore_written`. A retry that finds the correction
+    /// already published publishes nothing and runs no statement: the first
+    /// attempt committed its statements with it. See
+    /// [`ApplicationStatement`](crate::ApplicationStatement) for what a
+    /// statement may be.
     ///
-    /// A correction below the watermark is an Iceberg commit, which has no
-    /// transaction to share, so statements with one are refused before anything
-    /// is written. Without statements this is `correct_if_current`.
+    /// Below the watermark the correction is an Iceberg commit, which shares no
+    /// transaction with PostgreSQL. The store records an intent, runs the
+    /// statements in a transaction held open across the Iceberg commit and
+    /// commits it afterwards, so a failing statement still refuses the
+    /// correction before it is published; a process that dies between the two
+    /// commits leaves the intent for [`resolve_intents`](Self::resolve_intents),
+    /// which runs the statements once if the commit landed and drops them if it
+    /// did not. Without statements this is `correct_if_current`.
     ///
     /// ```no_run
     /// use meterstore::{ApplicationStatement, MeterStore, Result};
@@ -1338,13 +1355,18 @@ impl MeterStore {
                 )
                 .await;
         }
-        if !statements.is_empty() {
-            return Err(cold_has_no_transaction(self.table(), watermark));
-        }
-
         let lease = self.hot.cold_append_lease(self.table()).await?;
         let result = if lease.enforced() {
-            self.correct_cold_if_current(batch, &expected).await
+            // Whatever an earlier writer left is settled first, under the same
+            // lease: its statements may be what this correction's predecessor
+            // check would otherwise race.
+            match self.resolve_intents_held().await {
+                Ok(_) => {
+                    self.correct_cold_if_current(batch, &expected, statements)
+                        .await
+                }
+                Err(e) => Err(e),
+            }
         } else {
             Err(Error::config(format!(
                 "{} requires an enforced cold-append lease for conditional corrections",
@@ -1361,23 +1383,24 @@ impl MeterStore {
         &self,
         batch: crate::arrow::array::RecordBatch,
         expected: &[crate::ScopedVersion],
+        statements: &[crate::ApplicationStatement],
     ) -> Result<Vec<super::Displacement>> {
         let table = self.table();
         let identity = self.config.discriminator_columns();
         let assertions: Vec<_> = self.config.assertion_column_names().collect();
         let incoming = decode_cold_rows(&batch, &identity, &assertions)?;
         let Some(head) = self.cold.current_snapshot_id(table).await? else {
-            // An empty table holds no predecessor for any slot.
-            let first = &incoming[0].key;
-            return Err(Error::PredecessorMismatch {
-                slot: Box::new(crate::error::Slot {
-                    malo_id: first.malo_id.clone(),
-                    obis_code: first.obis_code.clone(),
-                    from: first.from,
-                }),
-                expected: expected[0].clone(),
-                actual: None,
-            });
+            // An empty table holds no row for any slot: an expected version is
+            // stale, and a table with no snapshot has no head to make the
+            // commit conditional on, so a gap below its watermark cannot be
+            // filled safely either.
+            for (row, expected) in incoming.iter().zip(expected) {
+                expected
+                    .require_current(None, (&row.key.malo_id, &row.key.obis_code, row.key.from))?;
+            }
+            return Err(Error::config(format!(
+                "{table} has no snapshot yet, so nothing lies below its watermark to fill"
+            )));
         };
         let pinned = self.as_of(crate::SnapshotSelector::Id(head), None).await?;
         let decisions = pinned
@@ -1389,14 +1412,51 @@ impl MeterStore {
         let keep = crate::arrow::array::BooleanArray::from(
             decisions.iter().map(|d| d.write).collect::<Vec<_>>(),
         );
+        let displacements: Vec<super::Displacement> =
+            decisions.iter().map(|d| d.displacement.clone()).collect();
         if keep.true_count() > 0 {
             let fresh = crate::arrow::compute::filter_record_batch(&batch, &keep)?;
+            let commit_id = uuid::Uuid::now_v7().to_string();
+
+            // The statements run before the commit, in a transaction held open
+            // across it, so one that fails refuses the correction while it can
+            // still be withheld; the intent recorded first is what recovery
+            // decides by if the process dies between the two commits.
+            let staged = match statements {
+                [] => None,
+                _ => {
+                    let intent = crate::tiering::store::ColdIntent {
+                        table: table.to_owned(),
+                        commit_id: commit_id.clone(),
+                        base_snapshot: head,
+                        statements: serde_json::Value::Array(
+                            statements
+                                .iter()
+                                .map(crate::ApplicationStatement::to_json)
+                                .collect(),
+                        )
+                        .to_string(),
+                        outcome: crate::statement::outcome_json(&displacements).to_string(),
+                    };
+                    Some(self.hot.stage_cold_statements(&intent).await?)
+                }
+            };
+            #[cfg(feature = "testkit")]
+            if crate::testkit::interrupted(
+                self.interrupt_key(),
+                crate::testkit::Interrupt::BeforeCommit,
+            ) {
+                return Err(Error::Storage("interrupted before the cold commit".into()));
+            }
+
             // Conditional on `head`: a commit since the check fails this one, so
             // every predecessor checked above is still the current version.
-            self.cold
+            let committed = self
+                .cold
                 .append_if_snapshot(
                     table,
                     head,
+                    &commit_id,
                     crate::tiering::store::stream_of(vec![fresh]),
                     crate::tiering::store::WriteHints {
                         distinct_malo_ids: Some(
@@ -1409,12 +1469,111 @@ impl MeterStore {
                         ),
                     },
                 )
-                .await?;
+                .await;
+            if let Err(error) = committed {
+                // Not published, or not knowably: the open statements roll
+                // back, and the intent is decided now, while the lease is still
+                // held, by whether the commit id is in the history.
+                if let Some(staged) = staged {
+                    drop(staged);
+                    if let Err(resolve) = self.resolve_intents_held().await {
+                        warn!(table, %resolve, "could not settle the intent of a failed cold correction");
+                    }
+                }
+                return Err(error);
+            }
+            #[cfg(feature = "testkit")]
+            if crate::testkit::interrupted(
+                self.interrupt_key(),
+                crate::testkit::Interrupt::AfterCommit,
+            ) {
+                return Err(Error::Storage("interrupted after the cold commit".into()));
+            }
+            if let Some(staged) = staged
+                && let Err(error) = staged.commit().await
+            {
+                // Published, with its statements not yet committed: complete the
+                // intent now rather than leave it to the next maintenance cycle.
+                self.resolve_intents_held().await.map_err(|resolve| {
+                    Error::Storage(format!(
+                        "{table}: the correction is published but its application statements \
+                         did not commit ({error}) and could not be completed now ({resolve}); \
+                         they are recorded and run on the next maintenance cycle"
+                    ))
+                })?;
+            }
         }
         crate::observe::metrics()
             .late_corrections
             .add(keep.true_count() as u64, &crate::observe::table(table));
-        Ok(decisions.into_iter().map(|d| d.displacement).collect())
+        Ok(displacements)
+    }
+
+    /// Settle the cold writes of this table that died between their Iceberg
+    /// commit and their application statements, returning how many there were.
+    ///
+    /// A correction below the watermark records an intent before its Iceberg
+    /// commit and deletes it with its statements after. An intent still present
+    /// belongs to a writer that did not finish: its statements run now if the
+    /// commit id is in the table's history, and are dropped if it is not — so
+    /// they run exactly once exactly when the correction was published.
+    /// [`Maintenance`](crate::Maintenance) calls this every cycle, and every
+    /// cold correction calls it first.
+    ///
+    /// Takes the table's cold-append lease, waiting for a writer that holds it,
+    /// so an intent is never decided while its writer may still commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvariantViolated`] for an intent whose base snapshot has been
+    /// expired, which history can no longer decide; a failing statement as the
+    /// write would have reported it.
+    pub async fn resolve_intents(&self) -> Result<u64> {
+        if !self.cold.has_warehouse() {
+            return Ok(0);
+        }
+        let lease = self.hot.cold_append_lease(self.table()).await?;
+        let result = if lease.enforced() {
+            self.resolve_intents_held().await
+        } else {
+            Ok(0)
+        };
+        if let Err(error) = lease.release().await {
+            warn!(table = self.table(), %error, "could not release the cold-append claim");
+        }
+        result
+    }
+
+    /// [`resolve_intents`](Self::resolve_intents) with the lease already held.
+    async fn resolve_intents_held(&self) -> Result<u64> {
+        use crate::tiering::store::CommitLanding;
+        let table = self.table();
+        let pending = self.hot.pending_intents(table).await?;
+        for intent in &pending {
+            match self
+                .cold
+                .commit_landed(table, intent.base_snapshot, &intent.commit_id)
+                .await?
+            {
+                CommitLanding::Landed => self.hot.complete_intent(intent).await?,
+                CommitLanding::Absent => self.hot.abandon_intent(table, &intent.commit_id).await?,
+                CommitLanding::Unknown => {
+                    return Err(Error::InvariantViolated {
+                        table: table.to_owned(),
+                        detail: format!(
+                            "cold correction {} left application statements, and snapshot {} \
+                             it was conditional on has been expired, so whether it was \
+                             published cannot be read from the table's history. Check for a \
+                             snapshot whose summary carries meterstore.commit_id = {}, then \
+                             complete or delete the row in meterstore_intents",
+                            intent.commit_id, intent.base_snapshot, intent.commit_id
+                        ),
+                    });
+                }
+            }
+            info!(table, commit_id = %intent.commit_id, "settled a cold correction's intent");
+        }
+        Ok(pending.len() as u64)
     }
 
     /// Append a **Zählerstandsgang** — register readings at instants.
@@ -1750,105 +1909,6 @@ impl MeterStore {
             refs.insert(value.clone());
         }
         self.check_refs_resolve(registry, refs).await
-    }
-
-    /// Append values **the operator authors**, ensuring each one becomes
-    /// current.
-    ///
-    /// Use this for an operator-authored replacement. The submitted version is
-    /// a floor. When a higher version wins, the writer retries with its successor
-    /// in the stored scope. Each round uses the prior value reported by the
-    /// write itself ([`Displacement::superseded`]).
-    ///
-    /// Successful displacements report an insertion, a supersession or a duplicate
-    /// whose assertion already holds. [`Displacement::written`] identifies the
-    /// stored row. Use [`append`](Self::append) for producer-assigned versions.
-    ///
-    /// Each round commits separately. A later error returns [`Error::PartialAppend`]
-    /// with every confirmed effect, including shadowed rows. After
-    /// [`AUTHORITATIVE_ATTEMPTS`] rounds of contention, the cause is an integrity
-    /// violation. Reconcile the competing authors before retrying.
-    ///
-    /// [`Displacement::superseded`]: crate::session::Displacement::superseded
-    /// [`Displacement::written`]: crate::session::Displacement::written
-    pub async fn append_authoritative(
-        &self,
-        series: &[crate::encode::StoredSeries],
-    ) -> Result<AppendOutcome> {
-        let mut confirmed = AppendOutcome::default();
-        let result = self.author_rounds(series, &mut confirmed).await;
-        let mut outcome = confirmed.finish(result)?;
-        outcome
-            .displacements
-            .retain(|d| self.authored_value_holds(d));
-        Ok(outcome)
-    }
-
-    /// Whether the requested value took effect or already held at the time of the write.
-    fn authored_value_holds(&self, d: &super::Displacement) -> bool {
-        d.effect.changed_current_value()
-            || (d.effect == super::Effect::Duplicate
-                && d.superseded.as_ref().is_some_and(|p| {
-                    p.differing_assertion_field(&d.written, self.config.replay_fields())
-                        .is_none()
-                }))
-    }
-
-    async fn author_rounds(
-        &self,
-        series: &[crate::encode::StoredSeries],
-        confirmed: &mut AppendOutcome,
-    ) -> Result<()> {
-        self.require_current_knowledge("append_authoritative")?;
-
-        let discriminators = self.config.discriminator_columns();
-        let mut pending: Vec<crate::encode::StoredSeries> = series.to_vec();
-        // Displacements identify the encoded row. Keep checked identities in
-        // their stored spelling when matching a report to its source delivery.
-        for field in self
-            .config
-            .identity_columns()
-            .iter()
-            .filter(|field| crate::config::declared_value_check(field).is_some())
-        {
-            for stored in &mut pending {
-                if let Some(value) = stored.extra.get_mut(field.name()) {
-                    *value = crate::encode::check_declared_value(field, value.clone())?;
-                }
-            }
-        }
-
-        for _ in 0..AUTHORITATIVE_ATTEMPTS {
-            if pending.iter().all(|s| s.series.intervals.is_empty()) {
-                return Ok(());
-            }
-
-            let start = confirmed.displacements.len();
-            self.append_into(&pending, confirmed).await?;
-            let mut retry = Vec::new();
-            for d in &confirmed.displacements[start..] {
-                if !self.authored_value_holds(d) {
-                    retry.push(reauthored(&pending, &discriminators, d)?);
-                }
-            }
-            if retry.is_empty() {
-                return Ok(());
-            }
-            pending = retry;
-        }
-
-        // A conflict between two producers, not a store whose state is wrong:
-        // the store kept either assertion from silently winning, and the
-        // producers have to agree which one is authoritative.
-        Err(Error::IntegrityViolation {
-            table: self.config.name().to_string(),
-            constraint: Some("one_author_per_reading".to_string()),
-            detail: format!(
-                "{AUTHORITATIVE_ATTEMPTS} rounds of append_authoritative still did not take \
-                 effect: another writer is authoring the same readings continuously. That is \
-                 a conflict between two authors rather than something to retry through"
-            ),
-        })
     }
 
     /// Open a bulk writer for **current** interval data.
@@ -2200,10 +2260,14 @@ impl MeterStore {
         let mut out = Vec::with_capacity(incoming.len());
         for (position, row) in incoming.into_iter().enumerate() {
             if let Some(expected) = expected.and_then(|e| e.get(position)) {
-                // A retry whose first commit landed finds its own successor:
-                // answered as the replay below, not refused as stale.
-                let held = current.get(&row.key);
-                if !held.is_some_and(|held| held.already_publishes(&row.written)) {
+                // A retry whose first commit landed finds its own successor in
+                // the reading's history — current or since superseded: answered
+                // as the replay below, not refused as stale.
+                let replay = stored_versions
+                    .get(&(row.key.clone(), row.written.version.version().get()))
+                    .map(|(held, _)| held);
+                if !replay.is_some_and(|held| held.already_publishes(&row.written)) {
+                    let held = current.get(&row.key);
                     expected.require_current(
                         held.map(|held| &held.version),
                         (&row.key.malo_id, &row.key.obis_code, row.key.from),
@@ -2768,95 +2832,6 @@ fn boundary_backoff(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_millis(50 << attempt.min(6))
 }
 
-/// How many rounds [`MeterStore::append_authoritative`] will try before calling
-/// it a conflict.
-///
-/// Each round is one `append`, and a round only repeats where a *higher* version
-/// beat the one just written — so the loop converges unless another writer is
-/// authoring the same reading continuously. Four is generous for that: two
-/// authors racing settle in two, and a third round means something is wrong that
-/// a fourth will not fix.
-pub const AUTHORITATIVE_ATTEMPTS: usize = 4;
-
-/// Rebuild the one interval a displacement describes, one version above whatever
-/// currently holds it.
-///
-/// The version comes from [`ScopedVersion::next`] of the **stored** version, so
-/// it continues that sequence under that scope. Everything else — the series
-/// metadata, the identity columns, the commodity — is the caller's original, so
-/// the re-authored row is the same assertion at a version that can take effect.
-fn reauthored(
-    pending: &[crate::encode::StoredSeries],
-    discriminators: &[String],
-    displacement: &crate::session::Displacement,
-) -> Result<crate::encode::StoredSeries> {
-    use crate::encode::schema::micros;
-
-    // Compare the full key at stored precision. Channels, tenants and meters
-    // can share a MaLo and interval start while identifying different readings.
-    let matches = |s: &crate::encode::StoredSeries,
-                   i: &metering::series::interval::MeterInterval|
-     -> Result<bool> {
-        if s.series.malo_id.to_string() != displacement.malo_id
-            || micros(i.from()) != micros(displacement.from)
-            || s.version != displacement.written.version
-        {
-            return Ok(false);
-        }
-        let Some(code) = i.obis().or(s.series.obis_code) else {
-            return Ok(false);
-        };
-        if crate::encode::canonical_obis(&code.to_string())? != displacement.obis_code {
-            return Ok(false);
-        }
-        Ok(
-            discriminator_values(s.series.melo_id.as_ref(), &s.extra, discriminators)?
-                == displacement.identity,
-        )
-    };
-
-    let mut located = None;
-    for series in pending {
-        for interval in &series.series.intervals {
-            if matches(series, interval)? {
-                located = Some((series, interval.clone()));
-                break;
-            }
-        }
-        if located.is_some() {
-            break;
-        }
-    }
-
-    let (source, interval) = located.ok_or_else(|| Error::InvariantViolated {
-        table: displacement.malo_id.clone(),
-        detail: format!(
-            "a displacement was reported for {} {} at {} but no series in the batch \
-             carries that reading",
-            displacement.malo_id, displacement.obis_code, displacement.from
-        ),
-    })?;
-
-    // `superseded` is guaranteed present for the effects that reach here —
-    // `Shadowed` and `Duplicate` are only reached when a prior row was found.
-    let held = displacement
-        .superseded
-        .as_ref()
-        .ok_or_else(|| Error::InvariantViolated {
-            table: displacement.malo_id.clone(),
-            detail: format!(
-                "{:?} was reported for {} at {} with no superseded value, so there is \
-                 nothing to author above",
-                displacement.effect, displacement.malo_id, displacement.from
-            ),
-        })?;
-
-    let mut next = source.clone();
-    next.series.intervals = vec![interval];
-    next.version = held.version.next()?;
-    Ok(next)
-}
-
 /// The earliest and latest interval starts, including empty deliveries.
 fn hot_bounds(hot: &[crate::encode::StoredSeries]) -> Option<(Timestamp, Timestamp)> {
     let mut starts = hot
@@ -3115,6 +3090,15 @@ fn column_str<'a>(
                 .downcast_ref::<crate::arrow::array::StringArray>()
         })
         .ok_or_else(|| Error::decode(name, "expected a string column"))
+}
+
+#[cfg(feature = "testkit")]
+impl MeterStore {
+    /// Identifies this store's cold tier, which every session derived from it
+    /// shares, for [`crate::testkit::interrupt_cold_statements`].
+    pub(crate) fn interrupt_key(&self) -> usize {
+        Arc::as_ptr(&self.cold).cast::<()>() as usize
+    }
 }
 
 /// Builder for [`MeterStore`].
@@ -3783,12 +3767,12 @@ impl MeterStoreBuilder {
     }
 }
 
-/// The refusal for application statements on a write below the watermark.
+/// The refusal for application statements on an append below the watermark.
 fn cold_has_no_transaction(table: &str, watermark: TieringWatermark) -> Error {
     Error::config(format!(
-        "{table}: application statements commit in PostgreSQL's transaction, and these \
-         intervals are below the watermark {watermark}, in the Iceberg tier, which shares \
-         none. Commit the application's rows separately for a late correction"
+        "{table}: these intervals are below the watermark {watermark}, in the Iceberg tier, \
+         where an append with application statements is not offered. A conditional write \
+         (correct_if_current_with) carries statements on either tier"
     ))
 }
 

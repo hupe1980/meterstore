@@ -2,6 +2,53 @@
 
 MeterStore is pre-1.0. Releases can change the Rust API and SQL schema.
 
+## [0.25.0] — 2026-12-21
+
+### Breaking changes
+
+- `append_authoritative` and `AUTHORITATIVE_ATTEMPTS` are removed. An authored
+  value is published with `correct_if_current`, conditional on the state its
+  author reviewed; re-authoring above whatever won made a substitute outrank a
+  measurement its author never saw.
+- No write path stores version 0: it is `Version::ABSENT`, the version of an
+  empty slot.
+- `ColdStore::append_if_snapshot` takes the commit id the snapshot summary
+  carries; `HotStore` and `ColdStore` gain the intent methods below, with
+  refusing defaults. `TableMaintenance` has an `intents_resolved` field.
+- `SqlValue` has an array variant for each scalar type.
+
+### Features
+
+- **A gap is a predecessor.** `correct_if_current(_with)` takes
+  `Version::ABSENT` for a slot that holds nothing, so a day's Ersatzwerte —
+  gaps and replacements — publish in one call with their log. The store writes
+  the successor only: `1` over an empty slot, `V + 1` over `V`, so a
+  measurement delivered later supersedes the substitute, and one that arrived
+  before the write refuses it.
+- **Statements see what the write did.** Application statements read
+  `meterstore_written`, one row per displacement with its effect, the written
+  value and the superseded one, and bind arrays, so a delivery's § 146 Abs. 4
+  AO record or a day's substitute log is one statement in the write's own
+  transaction.
+- **Cold corrections take statements.** Below the watermark the store records
+  an intent, runs the statements in a transaction held across the Iceberg
+  commit and commits it after; a crash between the two is settled by the next
+  cold correction, the next maintenance cycle or `MeterStore::resolve_intents`,
+  under the table's cold-append lease.
+- A re-submitted correction is `Duplicate` when its successor is anywhere in
+  the reading's history, also after a later correction superseded it.
+
+### Fixes
+
+- The futures of `append_with` and `append_readings_with` are `Send`, so they
+  can be awaited from an Axum handler or `tokio::spawn`. Their interval starts
+  crossed an await as a borrowing iterator, which rustc cannot prove `Send`.
+  A compile check now asserts `Send` for every future a handler awaits.
+
+### Platform
+
+- 1172 tests pass (620 unit, 512 integration and 40 doc).
+
 ## [0.24.0] — 2026-12-20
 
 ### Breaking changes

@@ -331,3 +331,164 @@ async fn a_register_reading_commits_with_its_log_or_neither_does() {
         .unwrap();
     assert_eq!(logged, ["MVE024"]);
 }
+
+/// `reading_at` named against `predecessor`, as a conditional write takes it:
+/// `0` for an empty slot.
+fn expecting(at: Timestamp, kwh: i64, predecessor: u128) -> StoredSeries {
+    let mut series = reading_at(at, kwh, 1);
+    series.version = meterstore::ScopedVersion::new(
+        series.version.scope().clone(),
+        meterstore::Version::new(predecessor).unwrap(),
+    );
+    series
+}
+
+/// One audit row per slot, from two arrays: one round trip for a whole day.
+fn substitute_log() -> ApplicationStatement {
+    ApplicationStatement::new(
+        "INSERT INTO receipts (message_ref, kwh) SELECT * FROM unnest($1::text[], $2::numeric[])",
+    )
+    .unwrap()
+    .bind(vec!["gap", "fault"])
+    .bind(vec![Decimal::new(7, 0), Decimal::new(8, 0)])
+}
+
+/// A day's substitutes are gaps and replacements of faulty values, computed
+/// together from one reviewed state, so they publish together with their log.
+#[tokio::test]
+async fn a_days_substitutes_fill_gaps_and_replace_faults_in_one_commit() {
+    use meterstore::session::Effect;
+    let (_h, store, pool) = store().await;
+    let fault_at = START + SignedDuration::from_mins(15);
+    store
+        .append(&[reading_at(fault_at, 900, 20_260_720_000_005)])
+        .await
+        .expect("the faulty delivery");
+
+    let written = store
+        .correct_if_current_with(
+            &[
+                expecting(START, 7, 0),
+                expecting(fault_at, 8, 20_260_720_000_005),
+            ],
+            &[substitute_log()],
+        )
+        .await
+        .expect("one commit");
+
+    // The gap's substitute is the lowest stored version, the replacement one
+    // above the version it replaced: both rank below anything sent later.
+    assert_eq!(
+        written
+            .iter()
+            .map(|d| (d.effect, d.written.version.version().get()))
+            .collect::<Vec<_>>(),
+        [
+            (Effect::Inserted, 1),
+            (Effect::Superseded, 20_260_720_000_006)
+        ]
+    );
+    assert_eq!(receipts(&pool).await, ["fault", "gap"]);
+}
+
+/// A measured value that reached a gap after the substitution run refuses the
+/// whole run: the other substitutes were computed from neighbours that no
+/// longer hold, and none of the log may claim them.
+#[tokio::test]
+async fn a_measurement_in_the_gap_refuses_every_substitute() {
+    let (_h, store, pool) = store().await;
+    let fault_at = START + SignedDuration::from_mins(15);
+    store
+        .append(&[reading_at(fault_at, 900, 20_260_720_000_005)])
+        .await
+        .expect("the faulty delivery");
+    store
+        .append(&[reading_at(START, 10, 1_787_637_600_123)])
+        .await
+        .expect("the measurement, after the review");
+
+    let err = store
+        .correct_if_current_with(
+            &[
+                expecting(START, 7, 0),
+                expecting(fault_at, 8, 20_260_720_000_005),
+            ],
+            &[substitute_log()],
+        )
+        .await
+        .expect_err("the gap is no longer empty");
+    match err {
+        Error::PredecessorMismatch { slot, actual, .. } => {
+            assert_eq!(slot.from, START);
+            assert_eq!(actual.unwrap().version().get(), 1_787_637_600_123);
+        }
+        other => panic!("expected PredecessorMismatch, got {other:?}"),
+    }
+    assert!(receipts(&pool).await.is_empty());
+    assert_eq!(stored(&store).await, 2, "only the two deliveries");
+}
+
+/// The audit a delivery owes is about what the write did — which slots it
+/// superseded, and what they held — so a statement reads that outcome rather
+/// than guessing it beforehand.
+#[tokio::test]
+async fn an_audit_row_per_superseded_slot_from_the_write_outcome() {
+    let (_h, store, pool) = store().await;
+    store
+        .append(&[reading_at(START, 10, 20_260_720_000_001)])
+        .await
+        .expect("the first delivery");
+
+    let audit = ApplicationStatement::new(
+        "INSERT INTO receipts (message_ref, kwh, at)
+         SELECT effect, prior_value, \"from\"
+           FROM meterstore_written WHERE effect = 'SUPERSEDED'",
+    )
+    .unwrap();
+    store
+        .append_with(
+            &[
+                reading_at(START, 12, 20_260_720_000_002),
+                reading_at(START + SignedDuration::from_mins(15), 5, 20_260_720_000_001),
+            ],
+            &[audit],
+        )
+        .await
+        .expect("append_with");
+
+    let rows: Vec<(String, Decimal, Pg)> =
+        sqlx::query_as("SELECT message_ref, kwh, at FROM receipts")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1, "the inserted slot superseded nothing");
+    assert_eq!(rows[0].0, "SUPERSEDED");
+    assert_eq!(rows[0].1, Decimal::new(10, 0));
+    assert_eq!(rows[0].2.0, START);
+}
+
+/// The outcome relation is per transaction: on a pooled connection the next
+/// write's statements see only that write.
+#[tokio::test]
+async fn the_outcome_relation_holds_one_write() {
+    let (_h, store, pool) = store().await;
+    let count = |name: &str| {
+        ApplicationStatement::new(
+            "INSERT INTO receipts (message_ref, slots) SELECT $1, count(*) FROM meterstore_written",
+        )
+        .unwrap()
+        .bind(name)
+    };
+    for (n, name) in ["first", "second", "third"].into_iter().enumerate() {
+        let at = START + SignedDuration::from_mins(15 * n as i64);
+        store
+            .append_with(&[reading_at(at, 10, 1)], &[count(name)])
+            .await
+            .expect("append_with");
+    }
+    let slots: Vec<i64> = sqlx::query_scalar("SELECT slots FROM receipts ORDER BY message_ref")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(slots, [1, 1, 1]);
+}

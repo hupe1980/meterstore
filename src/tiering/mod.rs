@@ -21,4 +21,7 @@ pub mod archive;
 pub mod store;
 
 pub use archive::{ArchivalOutcome, Archiver};
-pub use store::{ColdStore, HotStore, PartitionId, SnapshotInfo, TableLease};
+pub use store::{
+    ColdIntent, ColdStore, CommitLanding, HotStore, PartitionId, SnapshotInfo, StagedStatements,
+    TableLease,
+};

@@ -31,6 +31,28 @@ const MIN_DIGITS: u32 = 14;
 pub struct Version(u128);
 
 impl Version {
+    /// The version of a slot that holds **no row** — the predecessor a
+    /// conditional write names for a gap.
+    ///
+    /// No row is ever stored at it, so it cannot be confused with a value, and
+    /// its successor is `1`, the lowest stored version: a substitute filling a
+    /// gap ranks below every version a sender issues, so any measured value
+    /// delivered later supersedes it. etcd names an absent key the same way, as
+    /// create-revision `0`.
+    ///
+    /// ```rust
+    /// use meterstore::Version;
+    ///
+    /// assert!(Version::ABSENT.is_absent());
+    /// assert_eq!(Version::ABSENT.get(), 0);
+    /// ```
+    pub const ABSENT: Self = Self(0);
+
+    /// Whether this is [`ABSENT`](Self::ABSENT), the version of an empty slot.
+    pub const fn is_absent(self) -> bool {
+        self.0 == 0
+    }
+
     /// Construct a version, rejecting values the storage encoding cannot hold.
     ///
     /// Values with fewer than 14 digits are accepted but flagged by
@@ -448,12 +470,20 @@ impl ScopedVersion {
 
     /// Check the version observed for one reading in the writer's transaction,
     /// naming the slot `(malo_id, obis_code, from)` if it differs.
+    ///
+    /// [`Version::ABSENT`] is current exactly when the reading has no row, in
+    /// any scope: a gap reviewed empty that has since received a value is
+    /// stale, whoever's value it is.
     pub(crate) fn require_current(
         &self,
         actual: Option<&Self>,
         (malo_id, obis_code, from): (&str, &str, jiff::Timestamp),
     ) -> Result<()> {
-        if actual != Some(self) {
+        let holds = match actual {
+            None => self.version.is_absent(),
+            Some(actual) => actual == self,
+        };
+        if !holds {
             return Err(Error::PredecessorMismatch {
                 slot: Box::new(crate::error::Slot {
                     malo_id: malo_id.to_owned(),
@@ -489,11 +519,12 @@ impl ScopedVersion {
 
     /// The next version **in this one's own scope**, so it supersedes it.
     ///
-    /// The mechanism behind
-    /// [`MeterStore::append_authoritative`](crate::MeterStore::append_authoritative):
-    /// a value the operator authors — a § 60 Abs. 2 MsbG Ersatzwert, a
-    /// correction — has to take effect, and the only lever the storage model
-    /// gives for that is a higher version.
+    /// The version
+    /// [`MeterStore::correct_if_current`](crate::MeterStore::correct_if_current)
+    /// writes: a value the operator authors — a § 60 Abs. 2 MsbG Ersatzwert, a
+    /// correction — ranks directly above the one it replaces, and below
+    /// anything the sender issues later. The successor of
+    /// [`Version::ABSENT`] is `1`.
     ///
     /// **The scope is carried over, never re-derived.** A version is comparable
     /// only within its `(operator, month)` scope, and the hot tier's exclusion
@@ -514,6 +545,26 @@ mod tests {
     use super::*;
     use crate::ts;
     use jiff::SignedDuration;
+
+    #[test]
+    fn absent_is_current_exactly_when_the_reading_has_no_row() {
+        let at = ts("2026-07-20T00:00Z");
+        let slot = ("12345678905", "1-0:1.8.0", at);
+        let scope = VersionScope::for_interval("9900000000003", at, Sparte::Strom).unwrap();
+        let absent = ScopedVersion::new(scope.clone(), Version::ABSENT);
+        assert!(absent.require_current(None, slot).is_ok());
+        assert_eq!(absent.next().unwrap().version().get(), 1);
+
+        // Any row at all makes the gap stale, the lowest version included.
+        let held = ScopedVersion::new(scope.clone(), Version::new(1).unwrap());
+        assert!(matches!(
+            absent.require_current(Some(&held), slot),
+            Err(Error::PredecessorMismatch { .. })
+        ));
+
+        // And a version other than ABSENT never matches an empty slot.
+        assert!(held.require_current(None, slot).is_err());
+    }
 
     #[test]
     fn an_operator_arrives_as_whatever_the_caller_is_holding() {

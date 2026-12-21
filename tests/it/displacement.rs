@@ -276,53 +276,47 @@ async fn the_report_matches_what_a_query_returns() {
 
 // ── Values the operator authors ──────────────────────────────────────────────
 
-#[tokio::test]
-async fn an_authored_value_takes_effect_over_a_higher_stated_version() {
-    // A § 60 Abs. 2 MsbG Ersatzwert replaces a FAULTY interval that arrived
-    // under a real MSCONS version, so the version the operator can put on its
-    // own value is *lower* than the one it has to beat. Through `append` the row
-    // is stored and silently shadowed — audited, confirmed, never current.
-    let (_h, store) = store().await;
+/// `series` restamped at `version`: the predecessor a conditional write names.
+fn expecting(
+    mut series: meterstore::prelude::StoredSeries,
+    version: u128,
+) -> meterstore::prelude::StoredSeries {
+    series.version = meterstore::ScopedVersion::new(
+        series.version.scope().clone(),
+        meterstore::Version::new(version).unwrap(),
+    );
+    series
+}
 
-    // A faulty reading arrives from the network operator at a high version.
+#[tokio::test]
+async fn an_authored_value_replaces_the_version_it_reviewed() {
+    // A § 60 Abs. 2 MsbG Ersatzwert replaces a FAULTY interval that arrived
+    // under a real MSCONS version. An arrival-derived version is lower than the
+    // one it has to beat, so through `append` the substitute is stored and
+    // silently shadowed — audited, confirmed, never current.
+    let (_h, store) = store().await;
     store
         .append(&[reading(10, 20_260_726_000_500, QualityFlag::Faulty)])
         .await
         .expect("the delivery");
 
-    // The operator authors a substitute. Its own version is far lower.
     let authored = reading(42, 1_787_637_600_123, QualityFlag::Substituted);
-
-    // Through `append` it is stored and silently outranked.
     let shadowed = store
         .append(std::slice::from_ref(&authored))
         .await
         .expect("append");
     assert_eq!(shadowed.displacements[0].effect, Effect::Shadowed);
-    assert_eq!(
-        current_value(&store).await,
-        "10",
-        "the plain append leaves the faulty value in force"
-    );
+    assert_eq!(current_value(&store).await, "10");
 
-    // Through `append_authoritative` it takes effect.
+    // Named against the version it reviewed, it takes effect one above it, in
+    // that version's own scope.
     let outcome = store
-        .append_authoritative(&[authored])
+        .correct_if_current(&[expecting(authored, 20_260_726_000_500)])
         .await
-        .expect("authoritative append");
-
-    assert_eq!(outcome.displacements.len(), 1);
-    let d = &outcome.displacements[0];
-    assert!(
-        d.effect.changed_current_value(),
-        "an authored value must take effect, got {:?}",
-        d.effect
-    );
-    assert_eq!(
-        d.written.version.version().get(),
-        20_260_726_000_501,
-        "one above the version that held it, in that version's own scope"
-    );
+        .expect("conditional write");
+    let d = &outcome[0];
+    assert_eq!(d.effect, Effect::Superseded);
+    assert_eq!(d.written.version.version().get(), 20_260_726_000_501);
     assert_eq!(
         d.written.version.scope(),
         d.superseded.as_ref().unwrap().version.scope(),
@@ -333,191 +327,60 @@ async fn an_authored_value_takes_effect_over_a_higher_stated_version() {
 
 #[tokio::test]
 async fn re_asserting_the_value_already_in_force_writes_nothing() {
-    // Idempotence. Authoring a value that already holds is a no-op, not a
-    // version bump — otherwise a retried confirmation would walk the version
-    // number upwards forever.
+    // A retried confirmation is answered, not re-applied: the version must not
+    // creep upwards on every attempt.
     let (_h, store) = store().await;
+    let authored = expecting(reading(42, 1, QualityFlag::Substituted), 0);
 
-    let authored = reading(42, 20_260_726_000_100, QualityFlag::Substituted);
     let first = store
-        .append_authoritative(std::slice::from_ref(&authored))
+        .correct_if_current(std::slice::from_ref(&authored))
         .await
         .expect("first");
-    assert_eq!(first.displacements[0].effect, Effect::Inserted);
-    let landed = first.displacements[0].written.version.version().get();
+    assert_eq!(first[0].effect, Effect::Inserted);
+    assert_eq!(first[0].written.version.version().get(), 1);
 
-    let again = store
-        .append_authoritative(&[authored])
-        .await
-        .expect("second");
-    assert_eq!(again.total(), 0, "nothing was written");
-    assert_eq!(again.displacements[0].effect, Effect::Duplicate);
-    assert_eq!(
-        again.displacements[0].written.version.version().get(),
-        landed,
-        "the version must not creep on a replay"
-    );
+    let again = store.correct_if_current(&[authored]).await.expect("second");
+    assert_eq!(again[0].effect, Effect::Duplicate);
+    assert_eq!(again[0].written.version.version().get(), 1);
     assert_eq!(current_value(&store).await, "42");
 }
 
 #[tokio::test]
-async fn an_authored_value_beats_a_chain_of_higher_versions() {
-    // More than one round: each retry re-authors above whatever now holds.
+async fn a_measurement_delivered_after_an_authored_value_wins() {
+    // The authored value ranks directly above what it replaced — the empty
+    // slot here — so whatever the sender delivers afterwards supersedes it,
+    // an arrival-derived version included. The store never makes an authored
+    // value outrank data its author did not see.
     let (_h, store) = store().await;
-
-    for (kwh, version) in [(10i64, 20_260_726_000_500u128), (11, 20_260_726_000_900)] {
-        store
-            .append(&[reading(kwh, version, QualityFlag::Measured)])
-            .await
-            .expect("delivery");
-    }
-
-    let outcome = store
-        .append_authoritative(&[reading_at(
-            START + SignedDuration::from_nanos(321),
-            42,
-            1,
-            QualityFlag::Corrected,
-        )])
+    store
+        .correct_if_current(&[expecting(reading(42, 1, QualityFlag::Substituted), 0)])
         .await
-        .expect("authoritative");
+        .expect("fill");
 
-    assert!(outcome.displacements[0].effect.changed_current_value());
-    assert_eq!(
-        outcome.displacements[0].written.version.version().get(),
-        20_260_726_000_901
-    );
-    assert_eq!(current_value(&store).await, "42");
+    let measured = store
+        .append(&[reading(11, 1_787_637_600_123, QualityFlag::Measured)])
+        .await
+        .expect("late measurement");
+    assert_eq!(measured.displacements[0].effect, Effect::Superseded);
+    assert_eq!(current_value(&store).await, "11");
 }
 
 #[tokio::test]
 async fn a_pinned_session_cannot_author_a_value() {
-    // The same posture `append` takes: every check the write path makes is a
-    // query against this session, so through a pinned handle each would be
-    // answered from a state that is deliberately not current.
+    // Every check the conditional write makes is a query against this
+    // session, so through a pinned handle each would be answered from a state
+    // that is deliberately not current.
     let (_h, store) = store().await;
     let known_at = store
         .as_known_at(ts("2026-07-26T06:00Z"))
         .await
         .expect("session");
     let err = known_at
-        .append_authoritative(&[reading(42, 1, QualityFlag::Corrected)])
+        .correct_if_current(&[expecting(reading(42, 1, QualityFlag::Corrected), 0)])
         .await
         .unwrap_err()
         .to_string();
-    assert!(err.contains("append_authoritative"), "{err}");
-}
-
-#[tokio::test]
-async fn interrupted_authored_round_reports_the_whole_confirmed_batch() {
-    let (h, store) = store().await;
-    let pool = crate::fixture_pool(h.url());
-    store
-        .append(&[reading(10, 5, QualityFlag::Measured)])
-        .await
-        .unwrap();
-    // The first round lands both rows. The successor in the second round
-    // reaches a real transaction which the fixture deliberately rejects.
-    sqlx::query("ALTER TABLE readings_versions ADD CONSTRAINT refuse_six CHECK (version <> 6)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let adjacent = START + SignedDuration::from_mins(15);
-    let batch = [
-        reading(42, 1, QualityFlag::Corrected),
-        reading_at(adjacent, 30, 1, QualityFlag::Measured),
-    ];
-    let err = store.append_authoritative(&batch).await.unwrap_err();
-    assert!(!err.is_retryable());
-    let meterstore::Error::PartialAppend { confirmed, source } = err else {
-        panic!("expected a confirmed first round, got {err}");
-    };
-    assert!(
-        matches!(*source, meterstore::Error::IntegrityViolation { ref constraint, .. }
-        if constraint.as_deref() == Some("refuse_six")),
-        "{source}"
-    );
-    assert_eq!((confirmed.hot_rows, confirmed.cold_rows), (2, 0));
-    assert_eq!(confirmed.displacements.len(), 2);
-    for (at, effect, original) in [
-        (START, Effect::Shadowed, &batch[0]),
-        (adjacent, Effect::Inserted, &batch[1]),
-    ] {
-        let report = confirmed
-            .displacements
-            .iter()
-            .find(|d| d.from == at)
-            .unwrap();
-        assert_eq!(report.effect, effect);
-        assert_eq!(report.written.version, original.version);
-        assert_eq!(report.written.recorded_at, original.recorded_at);
-    }
-    let stored: Vec<(Decimal, Decimal)> =
-        sqlx::query_as(r#"SELECT version, value FROM readings_versions ORDER BY "from", version"#)
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        stored,
-        [
-            (1.into(), 42.into()),
-            (5.into(), 10.into()),
-            (1.into(), 30.into())
-        ]
-    );
-}
-
-#[tokio::test]
-async fn interrupted_authored_delivery_omits_the_unpublished_cold_portion() {
-    let (h, store) = store().await;
-    let pool = crate::fixture_pool(h.url());
-    // Seed metadata remains readable. Publishing a new metadata location fails
-    // after cold reconciliation has already found the candidate insert.
-    sqlx::query(
-        "ALTER TABLE iceberg_tables ADD CONSTRAINT refuse_catalog_update CHECK (false) NOT VALID",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    let hot = reading(30, 1, QualityFlag::Measured);
-    let cold = reading_at(
-        START - SignedDuration::from_mins(15),
-        42,
-        1,
-        QualityFlag::Corrected,
-    );
-    let err = store
-        .append_authoritative(&[cold.clone(), hot.clone()])
-        .await
-        .unwrap_err();
-    let meterstore::Error::PartialAppend { confirmed, source } = err else {
-        panic!("expected the confirmed hot portion, got {err}");
-    };
-    assert!(matches!(*source, meterstore::Error::Storage(_)), "{source}");
-    assert_eq!((confirmed.hot_rows, confirmed.cold_rows), (1, 0));
-    assert_eq!(confirmed.displacements.len(), 1);
-    assert_eq!(confirmed.displacements[0].from, START);
-    assert_eq!(confirmed.displacements[0].effect, Effect::Inserted);
-    let failed_alone = store
-        .append_authoritative(std::slice::from_ref(&cold))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(failed_alone, meterstore::Error::Storage(_)),
-        "{failed_alone}"
-    );
-    sqlx::query("ALTER TABLE iceberg_tables DROP CONSTRAINT refuse_catalog_update")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let resumed = store.append_authoritative(&[cold, hot]).await.unwrap();
-    assert_eq!((resumed.hot_rows, resumed.cold_rows), (0, 1));
-    assert!(
-        resumed
-            .displacements
-            .iter()
-            .any(|d| d.from == START && d.effect == Effect::Duplicate)
-    );
+    assert!(err.contains("correct_if_current"), "{err}");
 }
 
 #[tokio::test]

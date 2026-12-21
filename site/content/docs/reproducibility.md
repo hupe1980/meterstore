@@ -104,7 +104,7 @@ stays scoped through either.
 
 ## What a pinned session refuses
 
-`append`, `append_readings`, `append_authoritative` and `hot_writer` are refused
+`append`, `append_readings`, `correct_if_current` and `hot_writer` are refused
 on any session not reading current best knowledge — `as_of`, `as_known_at`,
 `Historical` and `Operational` alike. The rule is that an operation whose
 **decision is a query against this session** must not run through one: is this a

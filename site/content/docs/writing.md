@@ -1,6 +1,6 @@
 +++
 title = "Writing readings"
-description = "Append metering deliveries, verify replays, apply conditional corrections and handle partially confirmed writes."
+description = "Append metering deliveries, publish Ersatzwerte and corrections without overwriting later measurements, commit audit rows in the same transaction and recover interrupted writes."
 weight = 4
 +++
 
@@ -164,26 +164,40 @@ Choose the write method by the promise you make to the caller.
 | Method | Use it when | If another version is current |
 |---|---|---|
 | `append` | A market partner supplied the version. | A lower version is recorded as a backfill. |
-| `correct_if_current` | The author approved a correction against specific slot versions. | One stale slot refuses the whole correction with `PredecessorMismatch`. |
-| `append_authoritative` | The operator requires the supplied assertion to become current. | The writer can author a successor above the current version. |
+| `correct_if_current` | The operator authors a value — an Ersatzwert, a manual entry, an approved correction — against the slot state it reviewed. | One stale slot refuses the whole write with `PredecessorMismatch`. |
 
-Use `append_authoritative` for an operator-authored replacement such as an
-Ersatzwert for a faulty interval. Its version is a floor. If a higher version
-holds, the writer retries with the successor in that version’s scope.
+An authored value is always written **conditional on what its author saw**:
+each series carries, as its `version`, the predecessor of its slots — the
+version `collect_deliveries()` returned, or `Version::ABSENT` for a slot that
+held nothing. The store writes the successor and no other version: `1` over an
+empty slot, `V + 1` over `V`, in the predecessor's own scope. So an authored
+value ranks directly above what it replaced and below anything the sender
+issues afterwards. A measured value delivered after a substitute supersedes it,
+and one that arrived before the write refuses it: the store never makes an
+authored value outrank data its author did not see.
+
+### One day's substitutes {#substitutes}
+
+Ersatzwertbildung for a day produces two kinds of slot: gaps that never
+arrived, and implausible values to replace. They are computed together, from
+neighbouring values, so they publish together:
 
 ```rust
-let outcome = store.append_authoritative(&[ersatzwert]).await?;
-// A duplicate already in force is also acknowledged.
-for d in outcome.displacements {
-    if d.effect.changed_current_value() {
-        audit.record(d.malo_id, d.from, d.written.version);
-    }
-}
+use meterstore::{ScopedVersion, Version};
+
+// A gap: nothing was there when the substitutes were formed.
+gap.version = ScopedVersion::new(scope.clone(), Version::ABSENT);
+// A replacement: the faulty value's own scoped version, as read.
+replacement.version = faulty.version.clone();
+
+let written = store.correct_if_current_with(&[gap, replacement], &[log]).await?;
+// written[0]: Inserted at version 1; written[1]: Superseded at faulty + 1.
 ```
 
-A duplicate whose assertion already holds needs no further write. On sustained
-contention, reconcile the confirmed work and the `one_author_per_reading`
-conflict with the other author.
+If any slot moved since the review — a measurement reached the gap, the sender
+corrected the faulty value — nothing is written and no statement runs; the
+error names the slot. Read the day again and form the substitutes again: a
+substitute computed from a neighbour that no longer holds is not one to keep.
 
 ### Correcting specific predecessors
 
@@ -203,8 +217,7 @@ Every predecessor is checked in the same storage operation that publishes the
 successors: a PostgreSQL transaction, or one conditional Iceberg commit. One
 stale slot refuses the whole correction and nothing is written.
 `Error::PredecessorMismatch { slot, expected, actual }` names that slot; `actual`
-is `None` for an absent one. Read it again and re-review before resubmitting. A
-replay after a successful correction sees the successors.
+is `None` for an empty one. Read it again and re-review before resubmitting.
 
 A correction lies on one side of the watermark — the tiers share no
 transaction — so one spanning it returns `MixedTierBatch`. Submitted per side,
@@ -214,17 +227,21 @@ each half is atomic on its own but not with the other. A slot named twice is an
 If archival moves the slot during a hot write (`BoundaryMoved`) or another
 Iceberg commit advances the snapshot (`ConcurrentWrite`), retry with the same
 approved predecessor. The next attempt checks it against the current tier.
-After a lost acknowledgement, read the slot and its history to establish
-whether the correction committed.
+
+**A retry is the recovery.** A correction whose acknowledgement was lost — a
+timeout, a crash — is submitted again unchanged. A slot whose history holds the
+correction's successor with the same values is answered `Duplicate` and written
+nothing, even if a later correction has superseded it since; only `Superseded`
+or `Inserted` says this call made the transition. A successor with other values
+is someone else's correction and refused with `PredecessorMismatch`. The
+successor — the reading and the version the store derived — is the operation's
+durable reference, in both tiers.
 
 ### Committing the application's own rows {#application-rows}
 
-The row an application writes because of a write — the audit record of a
-correction, the receipt of a delivery — is evidence only if it cannot exist
-without the readings, nor they without it. A second transaction after the
-store's leaves a window where one is durable and the other is not, and the
-store owns its connection. So the store runs the statement for you, in its own
-transaction, after the rows and before the commit:
+An audit record or a delivery receipt is evidence only if it commits with the
+readings. The store runs your statement in its own transaction, after the rows
+and before the commit:
 
 ```rust
 use meterstore::ApplicationStatement;
@@ -248,39 +265,70 @@ row or a failing statement leaves neither the readings nor the row.
 The statement is yours, trusted like a migration; data reaches it only as bound
 values. It is one statement whose placeholders are exactly `$1..$n` for the
 `n` values bound — `text`, `bigint`, `numeric`, `boolean` and `timestamptz`,
-each nullable — and any other column type takes a cast (`$1::uuid`). A
-mismatch is a configuration error before the transaction opens. `Debug` prints
-the statement and the type of each value, never a value.
+each nullable, and an array of each — and any other column type takes a cast
+(`$1::uuid`). A mismatch is a configuration error before the transaction
+opens. `Debug` prints the statement and the type of each value, never a value.
 
-Both writes need one PostgreSQL transaction, so every interval must be at or
-above the watermark. A batch below it is Iceberg's, which shares no
-transaction: `append_with` refuses it with `MixedTierBatch` or a configuration
-error, and `correct_if_current_with` refuses statements for a cold correction.
-Archival advancing past the batch meanwhile is the retryable `BoundaryMoved`.
+**One row per slot.** Bind arrays and expand them with `unnest`, so a day's
+audit is one statement and one round trip:
 
-**A retry is the recovery.** A correction whose acknowledgement was lost — a
-timeout, a crash — is retried with the same call. A slot already holding the
-correction's successor with the same values is answered `Duplicate` and written
-nothing; only `Superseded` says this call made the transition. A successor with
-other values is someone else's correction and refused with
-`PredecessorMismatch`. The commit lands only on the snapshot its check ran
-against, so a retry never appends a slot twice. A write that publishes nothing
-runs no statement, because the attempt that published committed them.
+```rust
+let log = ApplicationStatement::new(
+    "INSERT INTO substitute_value_log (malo_id, dtm_from, reason)
+     SELECT * FROM unnest($1::text[], $2::timestamptz[], $3::text[])",
+)?
+.bind(malo_ids)
+.bind(starts)
+.bind(reasons);
+```
 
-Below the watermark Iceberg shares no transaction with PostgreSQL, so order the
-application's row around the correction: commit it as *pending*, call
-`correct_if_current`, mark it done. After a crash, retry the pending ones.
+**What the write did.** A statement reads the write's outcome as the relation
+`meterstore_written`: one row per displacement, with `malo_id`, `obis_code`,
+`from`, `to`, `identity` (the declared identity columns as `jsonb`), `effect`
+(`INSERTED`, `SUPERSEDED`, `SHADOWED`, `DUPLICATE`), the written `value`,
+`unit`, `quality`, `version`, `version_scope` and `recorded_at`, and the
+superseded `prior_value`, `prior_unit`, `prior_quality` and `prior_version`. The
+§ 146 Abs. 4 AO record of a delivery that superseded stored values is then one
+statement in the delivery's own transaction:
+
+```rust
+let superseded = ApplicationStatement::new(
+    "INSERT INTO meter_read_corrections (malo_id, dtm_from, original_kwh, corrected_kwh, tenant)
+     SELECT malo_id, \"from\", prior_value, value, identity->>'tenant'
+       FROM meterstore_written WHERE effect = 'SUPERSEDED'",
+)?;
+store.append_with(&delivery, &[superseded]).await?;
+```
+
+It is a temporary table of the write's own session, emptied when the
+transaction ends, so the role the store connects as needs PostgreSQL's `TEMP`
+privilege on the database — granted to every role by default.
+
+A write that publishes nothing runs no statement, because the attempt that
+published committed them. `append_with` and `append_readings_with` take every
+interval at or above the watermark; a batch below it returns `MixedTierBatch`
+or a configuration error, and archival advancing past it meanwhile is the
+retryable `BoundaryMoved`.
+
+**Below the watermark.** `correct_if_current_with` takes statements on either
+tier. Iceberg shares no transaction with PostgreSQL, so the store records an
+intent in PostgreSQL, holds the statements' transaction open across the Iceberg
+commit and commits it afterwards; a failing statement refuses the correction
+before anything is published. After a crash between the two commits, the next
+cold correction, the next maintenance cycle (`TableMaintenance::intents_resolved`)
+or `MeterStore::resolve_intents` settles the intent under the table's
+cold-append lease: the statements run once if the commit is in the table's
+history and are dropped if it is not. An intent whose snapshot has expired is
+reported as `InvariantViolated`.
 
 ### Recovering an interrupted append
 
-A routed append can commit hot rows before a cold write fails. An authoritative
-append can commit several rounds as it raises versions. On
+A routed append can commit hot rows before a cold write fails. On
 `Error::PartialAppend { confirmed, source }`, inspect the confirmed counts and
 displacements, including shadowed insertions, and retain the underlying cause.
-A final commit whose acknowledgement was lost may also be visible. Read the
-affected versions before resuming an authored correction. If the process dies
-before receiving a result, recovery likewise starts from the durable version
-history and the producer's original receipt.
+A final commit whose acknowledgement was lost may also be visible. If the
+process dies before receiving a result, recovery starts from the durable
+version history and the producer's original receipt.
 
 ## Knowing what a write displaced
 

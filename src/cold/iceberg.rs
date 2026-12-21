@@ -454,6 +454,7 @@ impl IcebergCold {
             crate::tiering::store::stream_of(Vec::new()),
             WriteHints::default(),
             Summary::Preserve,
+            None,
         )
         .await
         .map(Some)
@@ -859,6 +860,7 @@ impl IcebergCold {
         batches: BatchStream,
         hints: WriteHints,
         summary: Summary,
+        commit_id: Option<&str>,
     ) -> Result<CommitInfo> {
         let mut base = self.load(table).await?;
         if let Summary::IfSnapshot(expected) = summary
@@ -868,8 +870,9 @@ impl IcebergCold {
         }
         let (data_files, rows) = self.write_data_files(&base, batches, hints).await?;
         // One id for every attempt of this commit, so an outcome the catalogue
-        // never answered can be resolved by looking for it.
-        let commit_id = uuid::Uuid::now_v7().to_string();
+        // never answered can be resolved by looking for it — the caller's, when
+        // it recorded the id before committing so recovery can look too.
+        let commit_id = commit_id.map_or_else(|| uuid::Uuid::now_v7().to_string(), str::to_owned);
 
         for attempt in 0..COMMIT_ATTEMPTS {
             let watermark = match summary.watermark_for(table, &base) {
@@ -1853,8 +1856,14 @@ impl ColdStore for IcebergCold {
         // The watermark rides along in the same commit as the data. That is the
         // atomicity that makes recovery trivial — and the reason the summary is
         // derived from the commit base rather than fixed up front.
-        self.append_with_summary(table, batches, hints, Summary::Advance(window, step, now))
-            .await
+        self.append_with_summary(
+            table,
+            batches,
+            hints,
+            Summary::Advance(window, step, now),
+            None,
+        )
+        .await
     }
 
     async fn expire_snapshots(
@@ -1933,11 +1942,44 @@ impl ColdStore for IcebergCold {
         &self,
         table: &str,
         snapshot: i64,
+        commit_id: &str,
         batches: BatchStream,
         hints: WriteHints,
     ) -> Result<CommitInfo> {
-        self.append_with_summary(table, batches, hints, Summary::IfSnapshot(snapshot))
-            .await
+        self.append_with_summary(
+            table,
+            batches,
+            hints,
+            Summary::IfSnapshot(snapshot),
+            Some(commit_id),
+        )
+        .await
+    }
+
+    async fn commit_landed(
+        &self,
+        table: &str,
+        base: i64,
+        commit_id: &str,
+    ) -> Result<crate::tiering::store::CommitLanding> {
+        use crate::tiering::store::CommitLanding;
+        let loaded = self.load(table).await?;
+        let since = snapshots_since(&loaded, Some(base));
+        if find_commit(&since, commit_id).is_some() {
+            return Ok(CommitLanding::Landed);
+        }
+        // The walk stops at `base` or where the chain ends; only the first
+        // proves the commit is not in between.
+        let reached_base = current_snapshot_id(&loaded) == Some(base)
+            || since
+                .last()
+                .and_then(|s| s.parent_snapshot_id())
+                .is_some_and(|parent| parent == base);
+        Ok(if reached_base {
+            CommitLanding::Absent
+        } else {
+            CommitLanding::Unknown
+        })
     }
 
     async fn append_only(
@@ -1954,7 +1996,7 @@ impl ColdStore for IcebergCold {
         // older boundary and make already-purged intervals vanish from every
         // query. `Preserve` re-reads it from whichever base the commit lands on,
         // including after a lost race.
-        self.append_with_summary(table, batches, hints, Summary::Preserve)
+        self.append_with_summary(table, batches, hints, Summary::Preserve, None)
             .await
     }
 }

@@ -329,6 +329,67 @@ impl ReaderPin {
     }
 }
 
+/// A cold write's application statements, recorded before its Iceberg commit.
+///
+/// PostgreSQL and Iceberg share no transaction, so a correction below the
+/// watermark commits in two places. The intent is what makes that one outcome:
+/// it is durable before the Iceberg commit, carries the commit id the snapshot
+/// summary will hold, and is deleted in the transaction that runs the
+/// statements. Whatever survives a crash is decided under the table's
+/// cold-append lease by asking Iceberg whether `commit_id` landed.
+///
+/// `statements` and `outcome` are JSON documents this crate writes and reads;
+/// a backend stores them as given.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ColdIntent {
+    /// The table the write is for.
+    pub table: String,
+    /// The `meterstore.commit_id` the Iceberg commit carries.
+    pub commit_id: String,
+    /// The snapshot the commit is conditional on: recovery looks for the commit
+    /// between it and the head.
+    pub base_snapshot: i64,
+    /// The application statements, as JSON.
+    pub statements: String,
+    /// The rows `meterstore_written` is filled from, as JSON.
+    pub outcome: String,
+}
+
+/// Redacted: an intent carries the bound values of the application's
+/// statements, which are as personal as the rows they write.
+impl std::fmt::Debug for ColdIntent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColdIntent")
+            .field("table", &self.table)
+            .field("commit_id", &self.commit_id)
+            .field("base_snapshot", &self.base_snapshot)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A cold write's statements, run and not yet committed.
+///
+/// Held open across the Iceberg commit, so a statement that fails refuses the
+/// write before anything is published. Dropped without
+/// [`commit`](Self::commit), it rolls back and leaves the intent for recovery.
+#[async_trait]
+pub trait StagedStatements: Send {
+    /// Commit the statements, deleting the intent with them.
+    async fn commit(self: Box<Self>) -> Result<()>;
+}
+
+/// Whether a cold commit is in the table's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitLanding {
+    /// A snapshot on the main branch carries the commit id.
+    Landed,
+    /// The history from the base to the head is intact and does not carry it.
+    Absent,
+    /// The base snapshot is no longer reachable from the head — expired — so
+    /// the history cannot answer.
+    Unknown,
+}
+
 /// The hot tier: PostgreSQL, time-partitioned, holding `from >= watermark`.
 #[async_trait]
 pub trait HotStore: Send + Sync {
@@ -367,6 +428,42 @@ pub trait HotStore: Send + Sync {
     /// reason `try_archive_lease` does.
     async fn cold_append_lease(&self, _table: &str) -> Result<Box<dyn TableLease>> {
         Ok(Box::new(UnenforcedLease))
+    }
+
+    /// Record `intent` durably, then run its statements in a transaction that
+    /// also deletes it, and return that transaction **uncommitted**.
+    ///
+    /// The caller commits to Iceberg and then commits the returned handle. A
+    /// statement that fails here deletes the intent and fails the write before
+    /// the Iceberg commit. The default refuses: a backend that cannot hold a
+    /// transaction across the cold commit cannot run statements beside it.
+    async fn stage_cold_statements(
+        &self,
+        intent: &ColdIntent,
+    ) -> Result<Box<dyn StagedStatements>> {
+        Err(crate::Error::config(format!(
+            "{} cannot run application statements beside a cold commit on this hot backend",
+            intent.table
+        )))
+    }
+
+    /// The intents of `table` that are still recorded, oldest first.
+    async fn pending_intents(&self, _table: &str) -> Result<Vec<ColdIntent>> {
+        Ok(Vec::new())
+    }
+
+    /// Run an intent's statements and delete it, in one transaction: its
+    /// Iceberg commit landed.
+    async fn complete_intent(&self, intent: &ColdIntent) -> Result<()> {
+        Err(crate::Error::config(format!(
+            "{} cannot complete a cold intent on this hot backend",
+            intent.table
+        )))
+    }
+
+    /// Delete an intent without running it: its Iceberg commit did not land.
+    async fn abandon_intent(&self, _table: &str, _commit_id: &str) -> Result<()> {
+        Ok(())
     }
 
     /// Ensure partitions exist from `from` through `until`.
@@ -728,17 +825,32 @@ pub trait ColdStore: Send + Sync {
         )))
     }
 
-    /// Publish a correction only if `snapshot` remains the current head.
+    /// Publish a correction only if `snapshot` remains the current head,
+    /// stamping `commit_id` in the snapshot summary.
     /// A changed head returns [`Error::ConcurrentWrite`] without publication.
     async fn append_if_snapshot(
         &self,
         table: &str,
         _snapshot: i64,
+        _commit_id: &str,
         _batches: BatchStream,
         _hints: WriteHints,
     ) -> Result<CommitInfo> {
         Err(Error::config(format!(
             "{table} does not support conditional cold writes"
+        )))
+    }
+
+    /// Whether the commit stamped `commit_id` is on the main branch after
+    /// `base`.
+    async fn commit_landed(
+        &self,
+        table: &str,
+        _base: i64,
+        _commit_id: &str,
+    ) -> Result<CommitLanding> {
+        Err(Error::config(format!(
+            "{table} cannot look a commit up by its id"
         )))
     }
 
@@ -874,6 +986,25 @@ impl<T: HotStore + ?Sized> HotStore for std::sync::Arc<T> {
 
     async fn cold_append_lease(&self, table: &str) -> Result<Box<dyn TableLease>> {
         (**self).cold_append_lease(table).await
+    }
+
+    async fn stage_cold_statements(
+        &self,
+        intent: &ColdIntent,
+    ) -> Result<Box<dyn StagedStatements>> {
+        (**self).stage_cold_statements(intent).await
+    }
+
+    async fn pending_intents(&self, table: &str) -> Result<Vec<ColdIntent>> {
+        (**self).pending_intents(table).await
+    }
+
+    async fn complete_intent(&self, intent: &ColdIntent) -> Result<()> {
+        (**self).complete_intent(intent).await
+    }
+
+    async fn abandon_intent(&self, table: &str, commit_id: &str) -> Result<()> {
+        (**self).abandon_intent(table, commit_id).await
     }
 
     async fn ensure_partitions(
@@ -1054,12 +1185,22 @@ impl<T: ColdStore + ?Sized> ColdStore for std::sync::Arc<T> {
         &self,
         table: &str,
         snapshot: i64,
+        commit_id: &str,
         batches: BatchStream,
         hints: WriteHints,
     ) -> Result<CommitInfo> {
         (**self)
-            .append_if_snapshot(table, snapshot, batches, hints)
+            .append_if_snapshot(table, snapshot, commit_id, batches, hints)
             .await
+    }
+
+    async fn commit_landed(
+        &self,
+        table: &str,
+        base: i64,
+        commit_id: &str,
+    ) -> Result<CommitLanding> {
+        (**self).commit_landed(table, base, commit_id).await
     }
 
     async fn reassert_watermark(&self, table: &str) -> Result<Option<CommitInfo>> {

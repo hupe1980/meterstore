@@ -49,6 +49,10 @@ pub struct TableMaintenance {
     pub snapshots_expired: usize,
     /// Rows found in the wrong tier. **Non-zero means results may be wrong.**
     pub invariant_violations: u64,
+    /// Cold corrections whose writer died between the Iceberg commit and its
+    /// application statements, settled this cycle
+    /// ([`MeterStore::resolve_intents`](crate::MeterStore::resolve_intents)).
+    pub intents_resolved: u64,
     /// Why this table's cycle did not complete, if it did not.
     ///
     /// Rendered rather than typed because it is a *report*: the cycle has already
@@ -496,6 +500,16 @@ impl Maintenance {
         //
         // Reading `status` below is not a mutation, so every replica still does
         // it — the invariant is worth checking from wherever it is noticed.
+        // Before expiry, which could otherwise remove the snapshot an intent
+        // is decided against.
+        let intents_resolved = store.resolve_intents().await?;
+        if intents_resolved > 0 {
+            warn!(
+                table = store.table(),
+                intents_resolved, "settled cold corrections whose writer died between two commits"
+            );
+        }
+
         let contended = archival.iter().all(|o| o.lease_contended);
         let snapshots_expired = match self.expire_snapshots && !contended {
             true => store.admin().expire_snapshots(now).await?,
@@ -516,6 +530,7 @@ impl Maintenance {
             archival,
             snapshots_expired,
             invariant_violations,
+            intents_resolved,
             failure: None,
         })
     }
@@ -644,6 +659,7 @@ mod tests {
             archival,
             snapshots_expired: 0,
             invariant_violations: 0,
+            intents_resolved: 0,
             failure: None,
         }
     }

@@ -21,10 +21,27 @@ use crate::pgtime::PgTimestamp;
 
 /// A value bound to a statement placeholder.
 ///
-/// The five types a row beside a reading needs. A column of another type takes
-/// a cast in the statement: `$1::uuid`, `$2::jsonb`. Every variant is nullable —
-/// `Option<T>` converts to the variant with `None` — so a NULL still has a type
-/// PostgreSQL can check against the column.
+/// The five types a row beside a reading needs, and an array of each. A column
+/// of another type takes a cast in the statement: `$1::uuid`, `$2::jsonb`. Every
+/// scalar is nullable — `Option<T>` converts to the variant with `None` — so a
+/// NULL still has a type PostgreSQL can check against the column; so is every
+/// array element.
+///
+/// An array binds one value per slot, so one statement writes one row per slot
+/// with `unnest`, in one round trip:
+///
+/// ```
+/// use meterstore::{ApplicationStatement, SqlValue};
+///
+/// let log = ApplicationStatement::new(
+///     "INSERT INTO substitute_log (malo_id, reason)
+///      SELECT * FROM unnest($1::text[], $2::text[])",
+/// )?
+/// .bind(vec!["41373559241", "41373559241"])
+/// .bind(vec![Some("meter fault"), None]);
+/// assert_eq!(log.values()[1].sql_type(), "text[]");
+/// # Ok::<(), meterstore::Error>(())
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub enum SqlValue {
     /// `text`.
@@ -37,6 +54,16 @@ pub enum SqlValue {
     Boolean(Option<bool>),
     /// `timestamptz`.
     Timestamp(Option<Timestamp>),
+    /// `text[]`.
+    TextArray(Vec<Option<String>>),
+    /// `bigint[]`.
+    IntegerArray(Vec<Option<i64>>),
+    /// `numeric[]`.
+    DecimalArray(Vec<Option<Decimal>>),
+    /// `boolean[]`.
+    BooleanArray(Vec<Option<bool>>),
+    /// `timestamptz[]`.
+    TimestampArray(Vec<Option<Timestamp>>),
 }
 
 impl SqlValue {
@@ -49,7 +76,82 @@ impl SqlValue {
             Self::Decimal(_) => "numeric",
             Self::Boolean(_) => "boolean",
             Self::Timestamp(_) => "timestamptz",
+            Self::TextArray(_) => "text[]",
+            Self::IntegerArray(_) => "bigint[]",
+            Self::DecimalArray(_) => "numeric[]",
+            Self::BooleanArray(_) => "boolean[]",
+            Self::TimestampArray(_) => "timestamptz[]",
         }
+    }
+
+    /// The value as JSON, tagged with its type, for an intent a cold write
+    /// records before its commit.
+    fn to_json(&self) -> serde_json::Value {
+        use serde_json::Value as J;
+        fn each<T>(v: &[Option<T>], f: impl Fn(&T) -> J) -> J {
+            J::Array(v.iter().map(|x| x.as_ref().map_or(J::Null, &f)).collect())
+        }
+        let text = |v: &String| J::String(v.clone());
+        let decimal = |v: &Decimal| J::String(v.to_string());
+        let timestamp = |v: &Timestamp| J::String(v.to_string());
+        let value = match self {
+            Self::Text(v) => v.as_ref().map_or(J::Null, text),
+            Self::Integer(v) => v.map_or(J::Null, J::from),
+            Self::Decimal(v) => v.as_ref().map_or(J::Null, decimal),
+            Self::Boolean(v) => v.map_or(J::Null, J::Bool),
+            Self::Timestamp(v) => v.as_ref().map_or(J::Null, timestamp),
+            Self::TextArray(v) => each(v, text),
+            Self::IntegerArray(v) => each(v, |x| J::from(*x)),
+            Self::DecimalArray(v) => each(v, decimal),
+            Self::BooleanArray(v) => each(v, |x| J::Bool(*x)),
+            Self::TimestampArray(v) => each(v, timestamp),
+        };
+        serde_json::json!({ "type": self.sql_type(), "value": value })
+    }
+
+    /// The inverse of [`to_json`](Self::to_json).
+    fn from_json(json: &serde_json::Value) -> Result<Self> {
+        use serde_json::Value as J;
+        let bad = || Error::decode("statements", format!("not a bound value: {json}"));
+        let value = json.get("value").ok_or_else(bad)?;
+        let text = |v: &J| v.as_str().map(str::to_owned).ok_or_else(bad);
+        let integer = |v: &J| v.as_i64().ok_or_else(bad);
+        let decimal = |v: &J| text(v)?.parse::<Decimal>().map_err(|_| bad());
+        let boolean = |v: &J| v.as_bool().ok_or_else(bad);
+        let timestamp = |v: &J| text(v)?.parse::<Timestamp>().map_err(|_| bad());
+        fn one<T>(v: &J, f: impl Fn(&J) -> Result<T>) -> Result<Option<T>> {
+            if v.is_null() {
+                Ok(None)
+            } else {
+                f(v).map(Some)
+            }
+        }
+        fn many<T>(
+            v: &J,
+            f: impl Fn(&J) -> Result<T>,
+            bad: impl Fn() -> Error,
+        ) -> Result<Vec<Option<T>>> {
+            v.as_array()
+                .ok_or_else(&bad)?
+                .iter()
+                .map(|x| one(x, &f))
+                .collect()
+        }
+        Ok(
+            match json.get("type").and_then(J::as_str).ok_or_else(bad)? {
+                "text" => Self::Text(one(value, text)?),
+                "bigint" => Self::Integer(one(value, integer)?),
+                "numeric" => Self::Decimal(one(value, decimal)?),
+                "boolean" => Self::Boolean(one(value, boolean)?),
+                "timestamptz" => Self::Timestamp(one(value, timestamp)?),
+                "text[]" => Self::TextArray(many(value, text, bad)?),
+                "bigint[]" => Self::IntegerArray(many(value, integer, bad)?),
+                "numeric[]" => Self::DecimalArray(many(value, decimal, bad)?),
+                "boolean[]" => Self::BooleanArray(many(value, boolean, bad)?),
+                "timestamptz[]" => Self::TimestampArray(many(value, timestamp, bad)?),
+                _ => return Err(bad()),
+            },
+        )
     }
 }
 
@@ -81,6 +183,27 @@ sql_value_from!(Integer, i64 => |v| v, i32 => i64::from, u32 => i64::from);
 sql_value_from!(Decimal, Decimal => |v| v);
 sql_value_from!(Boolean, bool => |v| v);
 sql_value_from!(Timestamp, Timestamp => |v| v);
+
+macro_rules! sql_array_from {
+    ($variant:ident, $($t:ty => $conv:expr),+ $(,)?) => {$(
+        impl From<Vec<$t>> for SqlValue {
+            fn from(v: Vec<$t>) -> Self {
+                Self::$variant(v.into_iter().map(|x| Some($conv(x))).collect())
+            }
+        }
+        impl From<Vec<Option<$t>>> for SqlValue {
+            fn from(v: Vec<Option<$t>>) -> Self {
+                Self::$variant(v.into_iter().map(|x| x.map($conv)).collect())
+            }
+        }
+    )+};
+}
+
+sql_array_from!(TextArray, String => |v| v, &str => |v: &str| v.to_owned(), &String => |v: &String| v.clone());
+sql_array_from!(IntegerArray, i64 => |v| v, i32 => i64::from, u32 => i64::from);
+sql_array_from!(DecimalArray, Decimal => |v| v);
+sql_array_from!(BooleanArray, bool => |v| v);
+sql_array_from!(TimestampArray, Timestamp => |v| v);
 
 /// A statement of the deployment's, committed in the store's write transaction.
 ///
@@ -114,9 +237,14 @@ sql_value_from!(Timestamp, Timestamp => |v| v);
 /// # Ok::<(), meterstore::Error>(())
 /// ```
 ///
-/// Accepted by [`MeterStore::append_with`](crate::MeterStore::append_with) and
-/// [`MeterStore::correct_if_current_with`](crate::MeterStore::correct_if_current_with),
-/// the two writes that commit in one PostgreSQL transaction.
+/// A statement reads what its write did from [`OUTCOME_RELATION`],
+/// `meterstore_written`: one row per displacement, with its effect, the written
+/// value and the value it superseded.
+///
+/// Accepted by [`MeterStore::append_with`](crate::MeterStore::append_with),
+/// [`MeterStore::append_readings_with`](crate::MeterStore::append_readings_with)
+/// and [`MeterStore::correct_if_current_with`](crate::MeterStore::correct_if_current_with),
+/// the last on either tier.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApplicationStatement {
     statement: String,
@@ -191,6 +319,129 @@ impl std::fmt::Debug for ApplicationStatement {
             .field("values", &self.values)
             .finish()
     }
+}
+
+impl ApplicationStatement {
+    /// The statement as JSON, for an intent a cold write records before its
+    /// commit and recovery runs after a crash.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "sql": self.statement,
+            "values": self.values.iter().map(SqlValue::to_json).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The inverse of [`to_json`](Self::to_json), checked again.
+    pub(crate) fn from_json(json: &serde_json::Value) -> Result<Self> {
+        let sql = json
+            .get("sql")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::decode("statements", "an intent statement has no text"))?;
+        let values = json
+            .get("values")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| Error::decode("statements", "an intent statement has no values"))?
+            .iter()
+            .map(SqlValue::from_json)
+            .collect::<Result<Vec<_>>>()?;
+        let statement = Self {
+            statement: single_statement(sql, "application statement")?,
+            values,
+        };
+        statement.check()?;
+        Ok(statement)
+    }
+}
+
+/// The relation an application statement reads to see what its write did.
+///
+/// One row per displacement, filled on the write's own connection inside its
+/// transaction, and emptied when that transaction ends — `ON COMMIT DELETE
+/// ROWS`, and a rollback discards the rows with everything else — so a pooled
+/// connection never shows one write's outcome to the next write's statements.
+pub const OUTCOME_RELATION: &str = "meterstore_written";
+
+const OUTCOME_DDL: &str = r#"CREATE TEMP TABLE IF NOT EXISTS meterstore_written (
+    malo_id text NOT NULL,
+    obis_code text NOT NULL,
+    "from" timestamptz NOT NULL,
+    "to" timestamptz,
+    identity jsonb NOT NULL,
+    effect text NOT NULL,
+    value numeric NOT NULL,
+    unit text NOT NULL,
+    quality text NOT NULL,
+    version numeric NOT NULL,
+    version_scope text NOT NULL,
+    recorded_at timestamptz NOT NULL,
+    prior_value numeric,
+    prior_unit text,
+    prior_quality text,
+    prior_version numeric
+) ON COMMIT DELETE ROWS"#;
+
+/// The displacements as the JSON rows `meterstore_written` is filled from.
+pub(crate) fn outcome_json(displacements: &[crate::session::Displacement]) -> serde_json::Value {
+    use crate::session::Effect;
+    let rows = displacements.iter().map(|d| {
+        let prior = d.superseded.as_ref();
+        serde_json::json!({
+            "malo_id": d.malo_id,
+            "obis_code": d.obis_code,
+            "from": d.from.to_string(),
+            "to": d.to.map(|t| t.to_string()),
+            "identity": d
+                .identity
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                .collect::<serde_json::Map<_, _>>(),
+            "effect": match d.effect {
+                Effect::Inserted => "INSERTED",
+                Effect::Superseded => "SUPERSEDED",
+                Effect::Shadowed => "SHADOWED",
+                Effect::Duplicate => "DUPLICATE",
+            },
+            "value": d.written.value.to_string(),
+            "unit": d.written.unit.as_str(),
+            "quality": d.written.quality.as_str(),
+            "version": d.written.version.version().to_string(),
+            "version_scope": d.written.version.scope().to_string(),
+            "recorded_at": d.written.recorded_at.to_string(),
+            "prior_value": prior.map(|p| p.value.to_string()),
+            "prior_unit": prior.map(|p| p.unit.as_str()),
+            "prior_quality": prior.map(|p| p.quality.as_str()),
+            "prior_version": prior.map(|p| p.version.version().to_string()),
+        })
+    });
+    serde_json::Value::Array(rows.collect())
+}
+
+/// Fill `meterstore_written` from `outcome` and run `statements`, on `conn`
+/// inside its open transaction. Nothing runs for an empty list.
+pub(crate) async fn run_with_outcome(
+    conn: &mut sqlx::PgConnection,
+    statements: &[ApplicationStatement],
+    outcome: &serde_json::Value,
+) -> crate::Result<()> {
+    if statements.is_empty() {
+        return Ok(());
+    }
+    let fill = async {
+        sqlx::query(OUTCOME_DDL).execute(&mut *conn).await?;
+        sqlx::query(
+            "INSERT INTO meterstore_written \
+             SELECT * FROM jsonb_populate_recordset(NULL::meterstore_written, $1::text::jsonb)",
+        )
+        .bind(outcome.to_string())
+        .execute(&mut *conn)
+        .await
+    };
+    fill.await.map_err(|e| {
+        crate::Error::Storage(format!(
+            "could not publish the write's outcome to its statements, so nothing was written: {e}"
+        ))
+    })?;
+    run_all(conn, statements).await
 }
 
 /// Check every statement before a transaction opens.
@@ -272,6 +523,13 @@ pub(crate) async fn execute(
             SqlValue::Decimal(v) => query.bind(*v),
             SqlValue::Boolean(v) => query.bind(*v),
             SqlValue::Timestamp(v) => query.bind(v.map(PgTimestamp)),
+            SqlValue::TextArray(v) => query.bind(v.clone()),
+            SqlValue::IntegerArray(v) => query.bind(v.clone()),
+            SqlValue::DecimalArray(v) => query.bind(v.clone()),
+            SqlValue::BooleanArray(v) => query.bind(v.clone()),
+            SqlValue::TimestampArray(v) => {
+                query.bind(v.iter().map(|t| t.map(PgTimestamp)).collect::<Vec<_>>())
+            }
         };
     }
     query.execute(conn).await.map(|done| done.rows_affected())
@@ -280,6 +538,42 @@ pub(crate) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_never_prints_an_array_element() {
+        let statement = ApplicationStatement::new("SELECT $1::text[], $2::bigint[]")
+            .unwrap()
+            .bind(vec!["41373559241", "Anna Beispiel"])
+            .bind(vec![Some(7_i64), None]);
+        let printed = format!("{statement:?}");
+        assert!(!printed.contains("41373559241"), "{printed}");
+        assert!(!printed.contains("Anna"), "{printed}");
+        assert!(printed.contains("text[]"), "{printed}");
+    }
+
+    #[test]
+    fn a_statement_survives_its_intent_unchanged() {
+        // An intent stores the statement until recovery runs it, perhaps in
+        // another process: every type, NULLs and array NULLs included, must
+        // come back as itself.
+        let at: Timestamp = "2026-07-20T00:15:00.123456Z".parse().unwrap();
+        let statement =
+            ApplicationStatement::new("SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11")
+                .unwrap()
+                .bind("x")
+                .bind(None::<i64>)
+                .bind(Decimal::new(-12_345, 3))
+                .bind(true)
+                .bind(at)
+                .bind(vec![Some("a"), None])
+                .bind(vec![1_i64, i64::MAX])
+                .bind(vec![Decimal::new(1, 9)])
+                .bind(vec![Some(false), None])
+                .bind(vec![at])
+                .bind(Vec::<i64>::new());
+        let back = ApplicationStatement::from_json(&statement.to_json()).unwrap();
+        assert_eq!(back, statement);
+    }
 
     #[test]
     fn placeholders_are_read_as_numbers() {

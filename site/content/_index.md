@@ -33,8 +33,17 @@ knew at that instant. [Reproduce a settlement](@/docs/reproducibility.md)
 
 Pass it as an `ApplicationStatement` to `append_with` or
 `correct_if_current_with`. It runs in the write's PostgreSQL transaction, so the
-audit row and the readings commit together or not at all. A retried correction
-returns `Duplicate`. [Commit application rows](@/docs/writing.md#application-rows)
+audit row and the readings commit together or not at all, and it can read what
+the write did from `meterstore_written`. Below the watermark the store records
+an intent and settles it after a crash. A retried correction returns
+`Duplicate`. [Commit application rows](@/docs/writing.md#application-rows)
+
+## How do I publish an Ersatzwert without overwriting a later measurement?
+
+Pass it to `correct_if_current` with the version the slot held when you formed
+it — `Version::ABSENT` for a gap. A measurement that arrived in between refuses
+the write; one that arrives afterwards supersedes it, because the store ranks
+the substitute directly above what it replaced. [Publish substitutes](@/docs/writing.md#substitutes)
 
 ## Can I start without Iceberg?
 
