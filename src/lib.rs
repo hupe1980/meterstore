@@ -54,6 +54,7 @@
 /// Use this path to share DataFusion's `RecordBatch` type.
 pub use datafusion::arrow;
 
+mod backoff;
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod cold;

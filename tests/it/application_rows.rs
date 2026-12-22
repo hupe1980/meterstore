@@ -492,3 +492,163 @@ async fn the_outcome_relation_holds_one_write() {
         .unwrap();
     assert_eq!(slots, [1, 1, 1]);
 }
+
+/// A session holding `mode` on `relation` until the returned connection is
+/// closed. Dropped, it would go back to the pool with its transaction open.
+async fn holding(
+    pool: &sqlx::PgPool,
+    relation: &str,
+    mode: &str,
+) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+    let mut conn = pool.acquire().await.expect("connection");
+    sqlx::query("BEGIN").execute(&mut *conn).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"LOCK TABLE "{relation}" IN {mode} MODE"#
+    )))
+    .execute(&mut *conn)
+    .await
+    .expect("lock");
+    conn
+}
+
+/// How many hot relations the table has, partitions included.
+async fn relations(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pg_class WHERE relname LIKE $1")
+        .bind(format!("{}%", TestHarness::TABLE))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn writers_into_a_new_window_do_not_wait_for_each_other() {
+    // The first batch of a day has every worker writing into a window with no
+    // partition. Its creation must not hold a lock past its own DDL: the
+    // first writer's transaction here outlasts the store's lock timeout, and
+    // a second writer into the same window must not queue behind it.
+    let (_h, store, pool) = store().await;
+    let fresh = START + SignedDuration::from_hours(24 * 3);
+    let slow = ApplicationStatement::new("SELECT pg_sleep(4)").unwrap();
+
+    let first = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            store
+                .append_with(&[reading_at(fresh, 10, 1)], &[slow])
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    store
+        .append_with(
+            &[reading_at(fresh + SignedDuration::from_mins(15), 11, 1)],
+            &[receipt("MSCONS-2")],
+        )
+        .await
+        .expect("the second writer does not wait for the first one's commit");
+    first.await.unwrap().expect("the first writer");
+    assert_eq!(stored(&store).await, 2);
+    assert_eq!(receipts(&pool).await, ["MSCONS-2"]);
+}
+
+#[tokio::test]
+async fn a_declined_lock_is_a_lock_timeout_wherever_the_write_waits() {
+    let (_h, store, pool) = store().await;
+
+    // On the readings: an INSERT waits for ROW EXCLUSIVE.
+    let held = holding(&pool, TestHarness::TABLE, "EXCLUSIVE").await;
+    let err = store
+        .append_with(&[reading_at(START, 10, 1)], &[receipt("MSCONS-1")])
+        .await
+        .expect_err("the table is locked");
+    held.close().await.unwrap();
+    assert!(
+        matches!(
+            &err,
+            Error::LockTimeout { relation, operation, waited_ms: Some(3_000) }
+                if relation == TestHarness::TABLE && operation == "write"
+        ),
+        "{err:?}"
+    );
+    assert!(err.is_retryable());
+
+    // On the application's own table.
+    let held = holding(&pool, "receipts", "EXCLUSIVE").await;
+    let err = store
+        .append_with(&[reading_at(START, 10, 1)], &[receipt("MSCONS-1")])
+        .await
+        .expect_err("the receipts table is locked");
+    held.close().await.unwrap();
+    assert!(
+        matches!(
+            &err,
+            Error::LockTimeout { operation, waited_ms: Some(3_000), .. }
+                if operation.starts_with("application statement")
+        ),
+        "{err:?}"
+    );
+
+    assert_eq!(stored(&store).await, 0, "nothing was written");
+    assert!(receipts(&pool).await.is_empty());
+    store
+        .append_with(&[reading_at(START, 10, 1)], &[receipt("MSCONS-1")])
+        .await
+        .expect("the same write, repeated");
+}
+
+#[tokio::test]
+async fn a_refused_statement_is_not_retryable() {
+    let (_h, store, pool) = store().await;
+    let err = store
+        .append_with(&[reading_at(START, 10, 1)], &[receipt("reject")])
+        .await
+        .expect_err("the receipt violates its CHECK");
+    assert!(
+        matches!(&err, Error::StatementFailed { sqlstate: Some(code), .. } if code == "23514"),
+        "{err:?}"
+    );
+    assert!(!err.is_retryable());
+    // PostgreSQL's DETAIL prints the failing row; the error carries none of it.
+    for text in [err.to_string(), format!("{err:?}")] {
+        assert!(!text.contains("12.345"), "{text}");
+    }
+    assert_eq!(stored(&store).await, 0);
+    assert!(receipts(&pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_repeated_write_adds_no_receipt() {
+    // A caller repeats a write whose COMMIT it could not see. The rows are a
+    // replay, so the statements do not run again.
+    let (_h, store, pool) = store().await;
+    for _ in 0..2 {
+        store
+            .append_with(&[reading_at(START, 10, 1)], &[receipt("MSCONS-1")])
+            .await
+            .expect("append_with");
+    }
+    assert_eq!(stored(&store).await, 1);
+    assert_eq!(receipts(&pool).await, ["MSCONS-1"]);
+}
+
+#[tokio::test]
+async fn no_partition_is_created_below_the_watermark() {
+    // The write path reaches the hot store with a boundary that moved after
+    // the store routed it: the watermark is read before anything is created.
+    use meterstore::tiering::store::HotStore;
+
+    let (h, _store, pool) = store().await;
+    let window = START + SignedDuration::from_hours(24 * 3);
+    h.seed_watermark(window + SignedDuration::from_hours(24))
+        .await
+        .expect("advance");
+    let before = relations(&pool).await;
+    let batch = meterstore::encode::to_record_batch(&[reading_at(window, 10, 1)]).unwrap();
+    let err = h
+        .hot()
+        .append_single_tier(h.config(), &batch, h.cold().as_ref(), None, &[])
+        .await
+        .expect_err("below the watermark");
+    assert!(matches!(err, Error::BoundaryMoved { .. }), "{err:?}");
+    assert_eq!(relations(&pool).await, before, "no partition was created");
+}

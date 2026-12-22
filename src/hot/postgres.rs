@@ -653,15 +653,38 @@ impl PostgresHot {
         // Both a serialization failure and a deadlock confirm a complete abort,
         // so the application's statements run again in the next attempt: the
         // aborted one committed none of them.
-        let mut attempts = 0;
+        let mut attempt = 0;
         loop {
-            attempts += 1;
             match self
                 .insert_reporting_once(table, merge_key, batch, guard, expected, statements)
                 .await
             {
-                Err(Error::ConcurrentWrite) if attempts < 3 => {
-                    tokio::time::sleep(std::time::Duration::from_millis(10 * attempts)).await;
+                Err(Error::ConcurrentWrite) if attempt + 1 < WRITE_ATTEMPTS => {
+                    tokio::time::sleep(crate::backoff::full_jitter(WRITE_BACKOFF_MS << attempt))
+                        .await;
+                    attempt += 1;
+                }
+                // A lock declined inside the write names the write: PostgreSQL
+                // reports no relation for a lock timeout, and the timeout in
+                // force on the guarded write is this store's.
+                Err(Error::LockTimeout {
+                    relation,
+                    operation,
+                    waited_ms: None,
+                }) => {
+                    return Err(Error::LockTimeout {
+                        relation: if relation == "<unknown>" {
+                            table.to_string()
+                        } else {
+                            relation
+                        },
+                        operation: if operation == "statement" {
+                            "write".to_string()
+                        } else {
+                            operation
+                        },
+                        waited_ms: guard.and(self.lock_timeout_ms()),
+                    });
                 }
                 outcome => return outcome,
             }
@@ -765,8 +788,13 @@ impl PostgresHot {
         let malo: Vec<String> = rows.iter().map(|(k, ..)| k.0.clone()).collect();
         let obis: Vec<String> = rows.iter().map(|(k, ..)| k.1.clone()).collect();
         let from: Vec<Timestamp> = rows.iter().map(|(k, ..)| k.2).collect();
+        let mut conn = None;
         let mut tx = match guard {
-            Some((step, cold)) => self.begin_single_tier(table, step, cold, &from).await?,
+            Some((step, cold)) => {
+                let conn = conn.insert(self.pool.acquire().await.map_err(pg)?);
+                self.begin_single_tier(conn, table, step, cold, &from)
+                    .await?
+            }
             None => self
                 .pool
                 .begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE")
@@ -1516,7 +1544,7 @@ impl PostgresHot {
             .bind(lock_key("partition", &name))
             .execute(&mut *conn)
             .await
-            .map_err(pg)?;
+            .map_err(|e| pg_ddl(&name, "lock partition creation", self.ddl_lock_timeout, e))?;
 
         // Whoever held the lock before us may have created it. Without this the
         // lock would only reorder the collision, not remove it.
@@ -1659,28 +1687,87 @@ impl PostgresHot {
     /// from the one this fixes.
     async fn begin_ddl(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
         let mut tx = self.pool.begin().await.map_err(pg)?;
-        if self.ddl_lock_timeout > SignedDuration::ZERO {
-            // Interpolated rather than bound: `SET` takes no parameters, and the
-            // value is an integer this crate computed from its own configuration.
-            let ms = self.ddl_lock_timeout.as_millis().max(1);
-            sqlx::query(checked(format!("SET LOCAL lock_timeout = {ms}"), [""; 0])?)
-                .execute(&mut *tx)
-                .await
-                .map_err(pg)?;
-        }
+        self.set_lock_timeout(&mut tx).await?;
         Ok(tx)
     }
 
-    /// The archive guard, partition DDL and insert use one connection. A second
-    /// pool checkout here could strand every writer behind its own guard.
-    async fn begin_single_tier(
+    /// `SET LOCAL lock_timeout` to this store's, in the open transaction.
+    async fn set_lock_timeout(&self, conn: &mut sqlx::PgConnection) -> Result<()> {
+        if let Some(ms) = self.lock_timeout_ms() {
+            // Interpolated rather than bound: `SET` takes no parameters, and the
+            // value is an integer this crate computed from its own configuration.
+            sqlx::query(checked(format!("SET LOCAL lock_timeout = {ms}"), [""; 0])?)
+                .execute(&mut *conn)
+                .await
+                .map_err(pg)?;
+        }
+        Ok(())
+    }
+
+    /// The lock timeout this store sets, or `None` when it leaves the
+    /// deployment's own in force.
+    fn lock_timeout_ms(&self) -> Option<u64> {
+        (self.ddl_lock_timeout > SignedDuration::ZERO)
+            .then(|| self.ddl_lock_timeout.as_millis().max(1) as u64)
+    }
+
+    /// Open the guarded single-tier write on the writer's own connection.
+    ///
+    /// A window without a partition gets one first, in a transaction of its own
+    /// that commits before the write opens. Inside the write it would hold the
+    /// partition's creation lock until the write commits — its application
+    /// statements included — and every other writer into that window, whatever
+    /// its MaLo, would queue behind it and time out. The same connection, used
+    /// in sequence, because a writer holding one checkout while waiting for a
+    /// second strands the pool.
+    ///
+    /// The watermark is read before anything is created, so no partition lands
+    /// in a window archival has published; the write re-reads it under the
+    /// archive guard.
+    async fn begin_single_tier<'c>(
         &self,
+        conn: &'c mut sqlx::PgConnection,
         table: &str,
         step: SignedDuration,
         cold: &dyn ColdStore,
         starts: &[Timestamp],
-    ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
-        let mut tx = self.begin_ddl().await?;
+    ) -> Result<sqlx::Transaction<'c, sqlx::Postgres>> {
+        use sqlx::Connection as _;
+
+        let first = *starts.iter().min().expect("nonempty batch");
+        let last = *starts.iter().max().expect("nonempty batch");
+        let below = |watermark: TieringWatermark| {
+            Error::boundary_moved(
+                table,
+                "write",
+                format!("single-tier append starts at {first}, below {watermark}"),
+            )
+        };
+
+        let mut missing = Vec::new();
+        let mut start = crate::watermark::align_to_step(first, step)?;
+        while start <= last {
+            let id = PartitionId::new(table, start);
+            if !relation_exists_in(conn, &id.relation_name()).await? {
+                missing.push(id);
+            }
+            start += step;
+        }
+        if !missing.is_empty() {
+            let watermark = cold.watermark(table).await?;
+            if first < watermark.get() {
+                return Err(below(watermark));
+            }
+            let mut ddl = conn.begin().await.map_err(pg)?;
+            self.set_lock_timeout(&mut ddl).await?;
+            for id in &missing {
+                self.create_partition_in(&mut ddl, table, id, step).await?;
+            }
+            ddl.commit().await.map_err(pg)?;
+        }
+
+        let mut tx = conn.begin().await.map_err(pg)?;
+        self.set_lock_timeout(&mut tx).await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
             .execute(&mut *tx)
             .await
@@ -1694,28 +1781,12 @@ impl PostgresHot {
             return Err(Error::LockTimeout {
                 relation: table.to_string(),
                 operation: "single-tier append during archival".to_string(),
-                waited_ms: 0,
+                waited_ms: Some(0),
             });
         }
-
-        let first = *starts.iter().min().expect("nonempty batch");
-        let last = *starts.iter().max().expect("nonempty batch");
         let watermark = cold.watermark(table).await?;
         if first < watermark.get() {
-            return Err(Error::boundary_moved(
-                table,
-                "write",
-                format!("single-tier append starts at {first}, below {watermark}"),
-            ));
-        }
-
-        let mut start = crate::watermark::align_to_step(first, step)?;
-        while start <= last {
-            let id = PartitionId::new(table, start);
-            if !relation_exists_in(&mut tx, &id.relation_name()).await? {
-                self.create_partition_in(&mut tx, table, &id, step).await?;
-            }
-            start += step;
+            return Err(below(watermark));
         }
         Ok(tx)
     }
@@ -1734,6 +1805,17 @@ impl PostgresHot {
         Ok(row)
     }
 }
+
+/// How often a hot write runs before a serialization failure or deadlock
+/// reaches the caller as [`ConcurrentWrite`](Error::ConcurrentWrite).
+///
+/// Writers into one table abort each other in bursts, so the retry is jittered
+/// ([`full_jitter`](crate::backoff::full_jitter)) to separate them, and bounded,
+/// because past a few attempts the contention is not transient.
+const WRITE_ATTEMPTS: u32 = 5;
+
+/// The first [`WRITE_ATTEMPTS`] backoff ceiling, doubled per attempt.
+const WRITE_BACKOFF_MS: u64 = 10;
 
 /// How long a late correction waits for another one to finish.
 ///
@@ -2455,6 +2537,17 @@ fn pg(e: sqlx::Error) -> Error {
     };
     match db.code().as_deref() {
         Some("40001" | "40P01") => Error::ConcurrentWrite,
+        // A lock not granted within a `lock_timeout` — the store's on its own
+        // transactions, or the deployment's. Nothing the statement did stays,
+        // which is what separates it from a `Storage` failure.
+        Some(LOCK_NOT_AVAILABLE) => Error::LockTimeout {
+            relation: db
+                .table()
+                .map(|t| without_partition_suffix(t).unwrap_or(t).to_string())
+                .unwrap_or_else(|| "<unknown>".to_string()),
+            operation: "statement".to_string(),
+            waited_ms: None,
+        },
         // A `check_violation` naming no constraint is PostgreSQL finding no
         // partition for the row: archival detached the window between the
         // write's routing and its insert. Every rule this crate declares is a
@@ -2504,18 +2597,6 @@ const LOCK_NOT_AVAILABLE: &str = "55P03";
 /// so the one error it exists to produce is named rather than flattened into a
 /// storage failure whose message a caller would have to grep.
 fn pg_ddl(relation: &str, operation: &str, timeout: SignedDuration, e: sqlx::Error) -> Error {
-    // The partition creation lock can outlive a serializable writer's
-    // snapshot: a competing creator has committed the relation, while this
-    // transaction still sees an empty catalogue. Retry with a fresh snapshot.
-    if operation == "create partition"
-        && e.as_database_error().is_some_and(|db| {
-            db.code().as_deref() == Some("42P07")
-                || (db.code().as_deref() == Some("23505")
-                    && db.constraint() == Some("pg_type_typname_nsp_index"))
-        })
-    {
-        return Error::ConcurrentWrite;
-    }
     let timed_out = e
         .as_database_error()
         .and_then(|db| db.code().map(|c| c == LOCK_NOT_AVAILABLE))
@@ -2525,7 +2606,7 @@ fn pg_ddl(relation: &str, operation: &str, timeout: SignedDuration, e: sqlx::Err
         true => Error::LockTimeout {
             relation: relation.to_string(),
             operation: operation.to_string(),
-            waited_ms: timeout.as_millis().max(0) as u64,
+            waited_ms: (timeout > SignedDuration::ZERO).then(|| timeout.as_millis() as u64),
         },
         false => pg(e),
     }
@@ -2666,7 +2747,7 @@ impl HotStore for PostgresHot {
             // an operator reads should be the budget that was spent, not the
             // wall clock, which on a loaded machine includes time this writer
             // was not waiting for anything.
-            waited_ms: COLD_APPEND_LEASE_BUDGET_MS,
+            waited_ms: Some(COLD_APPEND_LEASE_BUDGET_MS),
         })
     }
 
@@ -3492,7 +3573,7 @@ mod tests {
         let contended = Error::LockTimeout {
             relation: "readings_versions".to_string(),
             operation: "cold-append claim".to_string(),
-            waited_ms: COLD_APPEND_LEASE_BUDGET_MS,
+            waited_ms: Some(COLD_APPEND_LEASE_BUDGET_MS),
         };
         assert!(contended.is_retryable(), "nothing was changed");
         let rendered = contended.to_string();

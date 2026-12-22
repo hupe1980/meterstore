@@ -480,28 +480,48 @@ pub(crate) fn placeholders(statement: &str) -> BTreeSet<usize> {
 /// open transaction: the store's rows and the application's are then durable
 /// together or not at all.
 ///
-/// A serialization failure or deadlock stays the retryable
-/// [`Error::ConcurrentWrite`]; any other failure names the statement and says
-/// that nothing was written, because the caller's transaction rolls back.
+/// Nothing is written on any failure, because the caller's transaction rolls
+/// back; the variant says whether repeating the write can succeed. A
+/// serialization failure or deadlock is the retryable
+/// [`ConcurrentWrite`](crate::Error::ConcurrentWrite) and a declined lock
+/// [`LockTimeout`](crate::Error::LockTimeout); any other database error is the
+/// statement's own refusal, [`StatementFailed`](crate::Error::StatementFailed),
+/// which no retry changes. A failure that never reached the database — a lost
+/// connection — is [`Storage`](crate::Error::Storage).
 pub(crate) async fn run_all(
     conn: &mut sqlx::PgConnection,
     statements: &[ApplicationStatement],
 ) -> crate::Result<()> {
     for statement in statements {
         if let Err(e) = execute(&mut *conn, statement.statement(), statement.values()).await {
-            let code = e
-                .as_database_error()
-                .and_then(|db| db.code().map(|c| c.into_owned()));
-            return Err(match code.as_deref() {
-                Some("40001" | "40P01") => crate::Error::ConcurrentWrite,
-                _ => crate::Error::Storage(format!(
-                    "application statement {:?} failed, so nothing was written: {e}",
-                    statement.statement()
-                )),
-            });
+            return Err(statement_failure(statement.statement(), e));
         }
     }
     Ok(())
+}
+
+/// Classify one application statement's failure; see [`run_all`].
+fn statement_failure(statement: &str, e: sqlx::Error) -> crate::Error {
+    let Some(db) = e.as_database_error() else {
+        return crate::Error::Storage(format!(
+            "application statement {statement:?} failed, so nothing was written: {e}"
+        ));
+    };
+    match db.code().as_deref() {
+        Some("40001" | "40P01") => crate::Error::ConcurrentWrite,
+        Some("55P03") => crate::Error::LockTimeout {
+            relation: db.table().unwrap_or("<unknown>").to_string(),
+            operation: format!("application statement {statement:?}"),
+            waited_ms: None,
+        },
+        // The primary message only: PostgreSQL's `DETAIL` for a constraint
+        // violation prints the failing row, which is the application's data.
+        code => crate::Error::StatementFailed {
+            statement: statement.to_string(),
+            sqlstate: code.map(|c| c.to_string()),
+            message: db.message().to_string(),
+        },
+    }
 }
 
 /// Bind `values` as `$1..$n` and run `statement` on `conn`.

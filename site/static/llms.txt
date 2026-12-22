@@ -13,7 +13,7 @@
 - [Reproducibility](https://hupe1980.github.io/meterstore/docs/reproducibility/): Reproduce a settlement using a snapshot, version ceiling or transaction-time cutoff.
 - [Tenant privacy](https://hupe1980.github.io/meterstore/docs/privacy/): Separate registry namespaces, preview mapping expiry and audit erasure history.
 - [CLI](https://hupe1980.github.io/meterstore/docs/cli/): Run SQL, schedule archival and interpret JSON reports.
-- [Operations](https://hupe1980.github.io/meterstore/docs/operations/): Monitor watermarks and rehearse recovery.
+- [Operations](https://hupe1980.github.io/meterstore/docs/operations/): Monitor watermarks, rehearse recovery and decide which errors to retry.
 - [All guides](https://hupe1980.github.io/meterstore/docs/): Configuration, operations, external engines and retention.
 
 ## API

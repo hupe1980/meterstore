@@ -116,7 +116,12 @@ pub enum Error {
     },
 
     /// A backend aborted the write because concurrent operations could
-    /// not be serialized. The whole transaction can be retried.
+    /// not be serialized: a serialization failure or a deadlock. Nothing was
+    /// written.
+    ///
+    /// A hot write has already been retried by the store, its application
+    /// statements re-run in each new transaction, before this reaches the
+    /// caller; repeating the call is safe.
     #[error("concurrent write conflict: retry the transaction")]
     ConcurrentWrite,
 
@@ -210,19 +215,43 @@ pub enum Error {
     /// it as [`deferred`](field@crate::ArchivalOutcome::deferred) rather than as a
     /// failure. It means something else held a conflicting lock for longer than
     /// [`ddl_lock_timeout`](crate::PostgresHot::ddl_lock_timeout) — usually a long
-    /// analytical query or a session idle in a transaction.
+    /// analytical query, a session idle in a transaction, or archival detaching
+    /// the window a write needs. A write repeated after it is safe.
     #[error(
-        "{operation} on {relation} gave up after {waited_ms} ms waiting for a lock; \
-         nothing was changed. Look for a long-running query or a session idle in a \
-         transaction in pg_stat_activity"
+        "{operation} on {relation} gave up {} waiting for a lock; nothing was changed. \
+         Look for a long-running query or a session idle in a transaction in \
+         pg_stat_activity",
+        waited(*.waited_ms)
     )]
     LockTimeout {
         /// The relation the statement was waiting on.
         relation: String,
         /// What was being attempted, for the log line.
         operation: String,
-        /// How long it waited before giving up.
-        waited_ms: u64,
+        /// How long it waited before giving up: the store's timeout, `Some(0)`
+        /// for a lock it declined without queueing, and `None` when the timeout
+        /// in force was the deployment's own (`ddl_lock_timeout(0)`).
+        waited_ms: Option<u64>,
+    },
+
+    /// An application statement was refused by the database: its own
+    /// constraint, a `RAISE`, a type mismatch, a statement that will not plan.
+    ///
+    /// **Nothing was written** — neither the store's rows nor any statement's —
+    /// and repeating the call fails the same way: the statement or the data it
+    /// binds has to change. Carries PostgreSQL's primary message only, never its
+    /// `DETAIL`, which prints the failing row's values.
+    #[error(
+        "application statement {statement:?} failed{}: {message}; nothing was written",
+        sqlstate.as_deref().map(|c| format!(" ({c})")).unwrap_or_default()
+    )]
+    StatementFailed {
+        /// The statement as the application wrote it, with its placeholders.
+        statement: String,
+        /// PostgreSQL's five-character SQLSTATE, where it reported one.
+        sqlstate: Option<String>,
+        /// PostgreSQL's primary message.
+        message: String,
     },
 
     /// A write was refused by a rule that exists to stop a wrong number:
@@ -262,6 +291,10 @@ pub enum Error {
 
     /// A storage backend failed: a connection that dropped, a disk that filled, a
     /// catalogue that timed out. Retrying is the right default for all of it.
+    ///
+    /// **On a write, the outcome may be unknown**: a connection lost at `COMMIT`
+    /// may have committed. Repeating the same write is still safe — every write
+    /// method detects its own replay, inserts nothing and runs no statement.
     ///
     /// Wraps the backend's own message rather than its error type, so adding a
     /// backend does not widen this enum or leak a driver type into the public
@@ -342,6 +375,14 @@ impl Error {
             ),
             _ => false,
         }
+    }
+}
+
+/// "after 3000 ms", or "after the deployment's lock_timeout" when the store set none.
+fn waited(ms: Option<u64>) -> String {
+    match ms {
+        Some(ms) => format!("after {ms} ms"),
+        None => "after the deployment's lock_timeout".to_string(),
     }
 }
 
@@ -495,6 +536,15 @@ impl Error {
                 operation: operation.clone(),
                 waited_ms: *waited_ms,
             },
+            Self::StatementFailed {
+                statement,
+                sqlstate,
+                message,
+            } => Self::StatementFailed {
+                statement: statement.clone(),
+                sqlstate: sqlstate.clone(),
+                message: message.clone(),
+            },
             Self::IntegrityViolation {
                 table,
                 constraint,
@@ -645,7 +695,7 @@ mod tests {
             Error::LockTimeout {
                 relation: "readings_versions".into(),
                 operation: "detach partition".into(),
-                waited_ms: 3_000,
+                waited_ms: Some(3_000),
             }
             .is_retryable()
         );
@@ -677,6 +727,35 @@ mod tests {
             }
             .is_retryable()
         );
+    }
+
+    #[test]
+    fn retry_classification_of_write_failures() {
+        // A declined lock wrote nothing whoever set the timeout; an
+        // application's refused statement fails the same way on every attempt.
+        let declined = Error::LockTimeout {
+            relation: "readings".into(),
+            operation: "write".into(),
+            waited_ms: None,
+        };
+        assert!(declined.is_retryable());
+        assert!(
+            declined.to_string().contains("deployment's lock_timeout"),
+            "{declined}"
+        );
+
+        let refused = Error::StatementFailed {
+            statement: "INSERT INTO receipts VALUES ($1)".into(),
+            sqlstate: Some("23514".into()),
+            message: "new row violates check constraint".into(),
+        };
+        assert!(!refused.is_retryable());
+        assert!(refused.to_string().contains("(23514)"), "{refused}");
+        assert!(
+            refused.to_string().contains("nothing was written"),
+            "{refused}"
+        );
+        assert!(!refused.reissue().is_retryable());
     }
 
     #[test]

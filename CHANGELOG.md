@@ -2,6 +2,41 @@
 
 MeterStore is pre-1.0. Releases can change the Rust API and SQL schema.
 
+## [0.26.0] — 2026-12-22
+
+### Breaking changes
+
+- `metering` 0.40. Its breaking change (`CostShare`'s `bnum` 0.14 integers)
+  does not reach MeterStore's API.
+- `Error::LockTimeout::waited_ms` is `Option<u64>`: `None` when the timeout in
+  force was the deployment's own rather than `ddl_lock_timeout`.
+- `Error::StatementFailed { statement, sqlstate, message }`: an application
+  statement the database refused is no longer `Storage`, and is not retryable.
+
+### Fixes
+
+- **Parallel writers into a new window no longer wait on each other.** A
+  single-tier write held the new partition's creation lock until its own
+  commit, so other writers into that window timed out as
+  `storage error: … lock timeout`. The partition is now created in a short
+  transaction before the write opens, never below the watermark.
+- **A declined lock is `LockTimeout` wherever it happens** — the insert, the
+  application's statements, any statement under the deployment's
+  `lock_timeout` — never `Storage`. On a write it names the table and the
+  store's timeout.
+- The store retries a serialization failure or deadlock up to five times with
+  full-jitter backoff, sharing the cold commit's backoff.
+
+### Platform
+
+- 1175 tests pass (621 unit, 514 integration and 40 doc).
+
+### Documentation
+
+- The write methods state their retry contract: which failures can succeed on a
+  repeat, and that repeating is safe even when `Storage` leaves the outcome
+  unknown, because a write whose rows are already stored runs no statement.
+
 ## [0.25.0] — 2026-12-21
 
 ### Breaking changes

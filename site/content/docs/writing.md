@@ -52,7 +52,8 @@ extra_columns = [{ name = "spot", assertion = true }]
 | Producer receives | What to do |
 |---|---|
 | `MixedTierBatch` | Both tiers retain their previous readings. Split the delivery at the reported watermark (`from < watermark` goes cold), then submit each part as a separate delivery. |
-| `LockTimeout` during archival | Retry the whole single-tier append after backoff. The hot write uses a shared transaction lock, so other hot writers can proceed together. |
+| `LockTimeout` | Retry the whole single-tier append after backoff; nothing was written. Writers share the archive guard and create a new window's partition before their write opens, so parallel writers do not wait on each other. |
+| `StatementFailed` | One of your statements was refused. Nothing was written; fix the statement or its values rather than retrying. |
 | `IntegrityViolation` with `version_identifies_one_assertion` | Reconcile the source version. Send an intended correction at a higher version. |
 | `Encode` for `value` | Inspect the value against the table’s fixed precision and scale. Supply an exactly representable value. |
 

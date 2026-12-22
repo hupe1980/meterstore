@@ -931,6 +931,9 @@ impl MeterStore {
     /// reads the boundary once per run instead of twice per call, and refuses
     /// anything near it rather than routing — see there for when that trade is
     /// the right one and when it is not.
+    ///
+    /// Safe to repeat after any retryable failure: see *Retrying* on
+    /// [`append_with`](Self::append_with).
     pub async fn append(&self, series: &[crate::encode::StoredSeries]) -> Result<AppendOutcome> {
         let mut confirmed = AppendOutcome::default();
         let result = self.append_into(series, &mut confirmed).await;
@@ -1066,6 +1069,19 @@ impl MeterStore {
     /// configuration error when all of it does, and a retryable
     /// [`Error::BoundaryMoved`] when archival advances past it meanwhile.
     ///
+    /// # Retrying
+    ///
+    /// A serialization failure or deadlock is retried here, the statements
+    /// re-run in each fresh transaction, before [`Error::ConcurrentWrite`]
+    /// reaches the caller. Every failure says by
+    /// [`is_retryable`](Error::is_retryable) whether repeating can succeed:
+    /// [`LockTimeout`](Error::LockTimeout), `ConcurrentWrite`, `BoundaryMoved`
+    /// and [`Storage`](Error::Storage) can; a refusal of the input —
+    /// [`StatementFailed`](Error::StatementFailed) for a statement — cannot.
+    /// **Repeating is safe even when the outcome is unknown**, a `Storage`
+    /// failure at `COMMIT`: a write whose rows are already stored inserts
+    /// nothing and runs no statement. The same holds for every write method.
+    ///
     /// ```no_run
     /// use meterstore::{ApplicationStatement, MeterStore, Result};
     /// use meterstore::prelude::StoredSeries;
@@ -1109,7 +1125,8 @@ impl MeterStore {
     /// own `statements` in the same PostgreSQL transaction, as
     /// [`append_with`](Self::append_with) does for intervals: the provenance
     /// log of a register reading `metering` formed after the Zählerstand chain
-    /// is evidence only if it commits with the reading.
+    /// is evidence only if it commits with the reading. Retried as
+    /// [`append_with`](Self::append_with) is.
     pub async fn append_readings_with(
         &self,
         readings: &[crate::encode::StoredReadings],
@@ -1214,7 +1231,8 @@ impl MeterStore {
     /// nothing; only [`Effect::Superseded`](super::Effect::Superseded) or
     /// [`Effect::Inserted`](super::Effect::Inserted) says this call made the
     /// transition. A successor with other values is someone else's correction,
-    /// and refused as above.
+    /// and refused as above. The rest of the retry contract is
+    /// *Retrying* on [`append_with`](Self::append_with).
     ///
     /// ```no_run
     /// use meterstore::{Error, Result};

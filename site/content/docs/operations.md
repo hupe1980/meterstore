@@ -94,7 +94,9 @@ MeterStore does not use `CREATE TABLE … PARTITION OF`, which takes
 integrity constraints (so the `GiST` index is built where nobody can contend), adds
 a bound `CHECK` that lets the attach skip the validation scan, attaches it —
 `SHARE UPDATE EXCLUSIVE`, conflicting with no read and no write — and drops the
-redundant `CHECK`.
+redundant `CHECK`. Creation commits on its own before the write that needed it
+opens, so writers into a new window wait only for the DDL, never for each
+other's transactions.
 
 ### Detach cannot, so it declines to wait
 
@@ -107,7 +109,8 @@ ddl_lock_timeout = "3s"    # 0s disables it — PostgreSQL's default, and the ad
 ```
 
 A detach that cannot get its lock gives up **having changed nothing**; the cycle
-reports `deferred` and the next one tries again. Every second added to the timeout
+reports `deferred` and the next one tries again. A single-tier write runs under
+the same timeout and fails with a retryable `LockTimeout`. Every second added to the timeout
 is a second the whole table can stall for.
 
 No drop follows the cold commit: the partition is always left detached and
@@ -120,18 +123,22 @@ look in `pg_stat_activity`, usually a session idle in a transaction. The lag gau
 is read from the cold tier, so while that is unreachable it holds its last value:
 alert on `meterstore.archival.failures` beside it.
 
-## Errors, and which to retry
+## Errors, and which to retry {#errors-and-which-to-retry}
 
 `Error::is_retryable()` is the split: a lost connection and an unavailable lock
 are worth retrying; a refused delivery, an invalid configuration and a statement
-that will not plan are not.
+that will not plan are not. Repeating a write is safe after any retryable error,
+even when its outcome is unknown: a write whose rows are already stored inserts
+nothing and runs no application statement. The store retries serialization
+failures itself before `ConcurrentWrite` reaches you.
 
 | Error | Retryable | What it means |
 |---|---|---|
-| `LockTimeout` | yes | A conflicting lock prevented the operation. Strict hot appends can meet the archiver here. |
-| `ConcurrentWrite` | yes | Concurrent transactions prevented a serializable write. Retry the delivery after backoff. |
+| `LockTimeout` | yes | A lock was not granted within `ddl_lock_timeout`; nothing was written. Names the relation, the operation and the wait |
+| `ConcurrentWrite` | yes | A serialization failure or deadlock outlasted the store's own retries. Retry the delivery after backoff |
 | `MixedTierBatch` | no | Single-tier routing refused the batch. Split at the watermark in the error and submit each delivery separately. |
-| `Storage` | yes | The backend failed — a connection, a timeout, a full disk |
+| `Storage` | yes | The backend failed — a connection, a timeout, a full disk. On a write the outcome may be unknown; repeating it is safe |
+| `StatementFailed` | no | An application statement passed to a `*_with` write was refused — its constraint, a `RAISE`. Nothing was written; the statement or its values have to change |
 | `BoundaryMoved` | yes | A write, read or empty archival reservation met the tiering boundary mid-move. A fresh plan, or the same delivery again, sees where it now is |
 | `AlreadyArchived` | no | Another archiver committed this window first. The archiver reports it as a contended run, not a failure |
 | `DataFusion` | *depends* | The engine's own errors: a statement that will not plan is not retried, a warehouse that could not be reached is |

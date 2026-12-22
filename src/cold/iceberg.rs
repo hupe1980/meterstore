@@ -1384,21 +1384,9 @@ const COMMIT_BACKOFF_MS: u64 = 50;
 /// `50 << attempt` makes two writers that collided once collide again at 100 ms,
 /// and again at 200, which is the shape that turns one lost race into four.
 ///
-/// Full jitter — uniform over `[0, base)` rather than `base ± something` —
-/// because it is the variant that actually decorrelates: two writers picking
-/// independently from the same interval separate on the first retry.
+/// Full jitter: see [`crate::backoff::full_jitter`].
 fn backoff(attempt: u32) -> std::time::Duration {
-    let ceiling = COMMIT_BACKOFF_MS << attempt;
-    let mut bytes = [0u8; 8];
-    // A failure here is not worth propagating from a sleep. Falling back to the
-    // full ceiling waits a correct amount of time and merely gives up the
-    // decorrelation, which is a weaker retry rather than a wrong one.
-    let jittered = if getrandom::fill(&mut bytes).is_ok() {
-        u64::from_le_bytes(bytes) % ceiling.max(1)
-    } else {
-        ceiling
-    };
-    std::time::Duration::from_millis(jittered)
+    crate::backoff::full_jitter(COMMIT_BACKOFF_MS << attempt)
 }
 
 /// A cold-tier provider that reads the table's current snapshot on every scan.

@@ -90,7 +90,7 @@ either tier. [Configure settlement ingestion](https://hupe1980.github.io/meterst
 |---|---|---|
 | Rust | 1.95 | Minimum supported toolchain |
 | PostgreSQL | **15 or later** | Integration-tested on 15 and 19 |
-| `metering` | **0.39** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
+| `metering` | **0.40** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
 | Apache Iceberg | format v2 | [Deliberately not v3](https://hupe1980.github.io/meterstore/docs/architecture/#format-version) |
 
 The default features support SQL and REST Iceberg catalogs. Enable `s3tables`
@@ -142,7 +142,7 @@ so the period is incomplete even though the populated slot sums to 42.
 
 ## Status
 
-**1172 tests** cover version resolution, concurrency, recovery, transport and
+**1175 tests** cover version resolution, concurrency, recovery, transport and
 tenant isolation. Integration tests exercise PostgreSQL 15 and 19, Iceberg,
 DuckDB, PyIceberg and Flight SQL.
 

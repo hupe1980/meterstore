@@ -1,6 +1,6 @@
 [package]
 name = "meterstore"
-version = "0.25.0"
+version = "0.26.0"
 edition = "2024"
 authors = ["hupe1980"]
 description = "Query German metering time series across PostgreSQL and Apache Iceberg with one SQL statement in Rust."
@@ -52,7 +52,7 @@ sqlx = { version = "0.9", default-features = false, features = ["postgres", "run
 # Enable decimals on the driver to avoid pulling in SQLite. pgtime handles dates.
 sqlx-postgres = { version = "0.9", default-features = false, features = ["rust_decimal"] }
 
-metering = { version = "0.39.0", features = ["serde"] }
+metering = { version = "0.40.0", features = ["serde"] }
 
 # Keep serde off jiff and rust_decimal. Stored formats use explicit codecs.
 jiff = { version = "1", default-features = false, features = ["std"] }

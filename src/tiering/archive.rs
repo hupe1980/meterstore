@@ -922,7 +922,7 @@ mod tests {
         Error::LockTimeout {
             relation: relation.to_string(),
             operation: operation.to_string(),
-            waited_ms: 3_000,
+            waited_ms: Some(3_000),
         }
     }
 

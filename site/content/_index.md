@@ -45,6 +45,14 @@ it — `Version::ABSENT` for a gap. A measurement that arrived in between refuse
 the write; one that arrives afterwards supersedes it, because the store ranks
 the substitute directly above what it replaced. [Publish substitutes](@/docs/writing.md#substitutes)
 
+## Which write failures should I retry?
+
+Those for which `err.is_retryable()` is true: a declined lock, a serialization
+conflict, a lost connection. Repeating a write is safe even when its outcome is
+unknown, because rows already stored insert nothing and run no statement again.
+A refused delivery or a refused application statement (`StatementFailed`) fails
+the same way every time. [Errors and retries](@/docs/operations.md#errors-and-which-to-retry)
+
 ## Can I start without Iceberg?
 
 Yes. With `catalog = "none"` everything except archival runs on PostgreSQL

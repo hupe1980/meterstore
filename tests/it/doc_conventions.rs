@@ -458,3 +458,43 @@ fn a_boundary_move_is_raised_through_the_constructor_that_counts_it() {
         "boundary_moved_exhausted is for the end of the append retry loop only: {uncounted:#?}"
     );
 }
+
+#[test]
+fn the_test_count_is_one_figure() {
+    // The README's figure is the newest release's, and that release's figure is
+    // the sum of its own breakdown. A count edited in one place drifts from the
+    // other silently; the figures themselves come from test output.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).expect(name);
+    let number = |text: &str| -> u32 {
+        text.trim_matches(|c: char| !c.is_ascii_digit())
+            .parse()
+            .unwrap_or_else(|_| panic!("not a count: {text:?}"))
+    };
+
+    let readme = read("README.md");
+    let claimed = readme
+        .split("**")
+        .find(|part| part.ends_with(" tests"))
+        .map(number)
+        .expect("README.md states **N tests**");
+
+    let changelog = read("CHANGELOG.md");
+    let line = changelog
+        .lines()
+        .find(|l| l.contains(" tests pass ("))
+        .expect("the newest release states `N tests pass (…)`");
+    let (total, breakdown) = line.split_once(" tests pass (").unwrap();
+    let parts: u32 = breakdown
+        .split([',', ' '])
+        .filter(|w| w.chars().all(|c| c.is_ascii_digit()) && !w.is_empty())
+        .map(number)
+        .sum();
+
+    assert_eq!(number(total), parts, "CHANGELOG.md: {line}");
+    assert_eq!(
+        claimed,
+        number(total),
+        "README.md and CHANGELOG.md disagree"
+    );
+}
