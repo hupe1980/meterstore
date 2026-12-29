@@ -158,6 +158,13 @@ impl MeterStore {
             .await
             .map_err(Error::from)?;
         require_read_only(&plan)?;
+        if !self.row_scope.is_empty() && measures_execution(&plan) {
+            return Err(Error::config(
+                "EXPLAIN ANALYZE is not accepted on a scoped session: its operator metrics \
+                 count the rows the scope removes, which are other parties' rows. Use EXPLAIN \
+                 for the plan, or measure on an unscoped session",
+            ));
+        }
         Ok(DataFrame::new(state, plan))
     }
 
@@ -567,10 +574,9 @@ impl MeterStore {
 
     /// A session pinned to a past state, for a reproducible read.
     ///
-    /// This is the regulatory feature. MaBiS settlement must be reproducible, and
-    /// an Iceberg snapshot plus an optional version ceiling reconstructs exactly
-    /// what was known at a point in time — "the settlement as computed on the 8th
-    /// working day".
+    /// An Iceberg snapshot plus an optional version ceiling reconstructs what was
+    /// known at a point in time, such as a settlement's Datenstand
+    /// `[BK6-24-174 MaBiS Kap. 3.10 Tabelle 2]`.
     ///
     /// The returned store is **cold-only** and reads no PostgreSQL, because the
     /// hot tier keeps no history of itself: including it would make the answer
@@ -586,42 +592,14 @@ impl MeterStore {
         snapshot: crate::planner::SnapshotSelector,
         max_version: Option<crate::version::Version>,
     ) -> Result<Self> {
-        // Resolved eagerly so a bad selector fails here rather than inside the
-        // first query, where the error would arrive as an opaque scan failure.
-        self.cold
-            .snapshot_provider(self.config.name(), snapshot)
-            .await?;
-
-        // The boundary the pinned snapshot published, so results from this
-        // session report the state they actually ran against.
-        //
-        // Walked back from the pinned snapshot rather than read off it, for the
-        // same reason the cold tier's own lookup walks: a snapshot written out of
-        // band by a maintenance tool
-        // is a valid Iceberg commit that carries no watermark. Reading only the
-        // pinned one would report the epoch for a settlement rerun that ran
-        // against a real boundary. The list is newest-first, so the suffix from
-        // the pinned snapshot is its own history.
-        let snapshots = self.admin().snapshots().await?;
-        let pinned = snapshots.iter().position(|s| match snapshot {
-            crate::planner::SnapshotSelector::Id(id) => s.snapshot_id == id,
-            crate::planner::SnapshotSelector::Timestamp(at) => s.committed_at <= at,
-        });
-        let pinned_watermark = pinned
-            .and_then(|i| snapshots[i..].iter().find_map(|s| s.watermark))
-            .unwrap_or_else(TieringWatermark::empty);
-
-        // **A timestamp is resolved once, here, and the session pinned by id.**
-        // Resolved again at every scan, a later commit stamped at or before the
-        // instant — a writer whose clock runs behind — or an expiry of the
-        // snapshot it chose would make the session read a different snapshot
-        // from the one whose boundary it reports.
-        let snapshot = match (snapshot, pinned) {
-            (crate::planner::SnapshotSelector::Timestamp(_), Some(i)) => {
-                crate::planner::SnapshotSelector::Id(snapshots[i].snapshot_id)
-            }
-            (selector, _) => selector,
-        };
+        // Resolved once, here, and the session pinned by id. Resolved again at
+        // every scan, a later commit stamped at or before the instant — a writer
+        // whose clock runs behind — or an expiry of the snapshot it chose would
+        // make the session read a different snapshot from the one whose boundary
+        // it reports. A bad selector fails here too, rather than inside the first
+        // query as an opaque scan failure.
+        let (snapshot_id, pinned_watermark) = self.cold.pin(self.config.name(), snapshot).await?;
+        let snapshot = crate::planner::SnapshotSelector::Id(snapshot_id);
 
         // A reproducible read of a scoped store stays scoped, and keeps its
         // registry: a boundary that a derived session drops is not a boundary.
@@ -1019,9 +997,9 @@ impl MeterStore {
         self.check_tiers(watermark, !hot.is_empty(), !cold.is_empty())?;
         let hot_before = confirmed.hot_rows;
         let cold_before = confirmed.cold_rows;
-        if let Some((first, last)) = hot_bounds(&hot) {
+        if !hot.is_empty() {
             let batch = crate::encode::to_record_batch_for(&hot, &self.config)?;
-            let reported = self.append_hot(batch, first, last).await?;
+            let reported = self.append_hot(batch, hot_starts(&hot)).await?;
             confirmed.hot_rows += reported
                 .iter()
                 .filter(|d| d.effect != crate::session::Effect::Duplicate)
@@ -1060,8 +1038,8 @@ impl MeterStore {
     /// may be.
     ///
     /// **Every interval must be at or above the watermark.** One PostgreSQL
-    /// transaction holds the archival guard, re-reads the boundary and publishes
-    /// the batch — the [single-tier](crate::TableConfig::require_single_tier)
+    /// transaction keeps archival off the windows it reaches and publishes the
+    /// batch — the [single-tier](crate::TableConfig::require_single_tier)
     /// write — because a routed [`append`](Self::append) commits its tiers
     /// separately and may write its hot half twice, and neither can carry a
     /// statement atomically. A batch reaching the cold tier is refused before
@@ -1181,7 +1159,17 @@ impl MeterStore {
         let batch = batch()?;
         let displacements = self
             .hot
-            .append_single_tier(&self.config, &batch, self.cold.as_ref(), None, statements)
+            .append_single_tier(
+                &self.config,
+                &batch,
+                self.cold.as_ref(),
+                None,
+                crate::ApplicationRows {
+                    statements,
+                    namespace: self.subject_namespace(),
+                    subjects: &self.subjects_of(&batch)?,
+                },
+            )
             .await?;
         Ok(AppendOutcome {
             hot_rows: displacements
@@ -1369,22 +1357,25 @@ impl MeterStore {
                     &batch,
                     self.cold.as_ref(),
                     Some(&expected),
-                    statements,
+                    crate::ApplicationRows {
+                        statements,
+                        namespace: self.subject_namespace(),
+                        subjects: &self.subjects_of(&batch)?,
+                    },
                 )
                 .await;
         }
         let lease = self.hot.cold_append_lease(self.table()).await?;
         let result = if lease.enforced() {
-            // Whatever an earlier writer left is settled first, under the same
-            // lease: its statements may be what this correction's predecessor
-            // check would otherwise race.
-            match self.resolve_intents_held().await {
-                Ok(_) => {
-                    self.correct_cold_if_current(batch, &expected, statements)
-                        .await
-                }
-                Err(e) => Err(e),
+            // What an earlier writer left is settled first, while the lease is
+            // held anyway. One that cannot be settled is that correction's
+            // problem: this one's predecessor check reads stored readings, and
+            // the statements of an intent write none.
+            if let Err(error) = self.resolve_intents_held().await {
+                warn!(table = self.table(), %error, "an earlier cold correction is not settled");
             }
+            self.correct_cold_if_current(batch, &expected, statements)
+                .await
         } else {
             Err(Error::config(format!(
                 "{} requires an enforced cold-append lease for conditional corrections",
@@ -1447,6 +1438,8 @@ impl MeterStore {
                         table: table.to_owned(),
                         commit_id: commit_id.clone(),
                         base_snapshot: head,
+                        namespace: self.subject_namespace().to_owned(),
+                        subjects: self.subjects_of(&batch)?,
                         statements: serde_json::Value::Array(
                             statements
                                 .iter()
@@ -1456,7 +1449,8 @@ impl MeterStore {
                         .to_string(),
                         outcome: crate::statement::outcome_json(&displacements).to_string(),
                     };
-                    Some(self.hot.stage_cold_statements(&intent).await?)
+                    let staged = self.hot.stage_cold_statements(&intent).await?;
+                    Some((intent, staged))
                 }
             };
             #[cfg(feature = "testkit")]
@@ -1491,10 +1485,10 @@ impl MeterStore {
             if let Err(error) = committed {
                 // Not published, or not knowably: the open statements roll
                 // back, and the intent is decided now, while the lease is still
-                // held, by whether the commit id is in the history.
-                if let Some(staged) = staged {
+                // held.
+                if let Some((intent, staged)) = staged {
                     drop(staged);
-                    if let Err(resolve) = self.resolve_intents_held().await {
+                    if let Err(resolve) = self.settle_intent(&intent).await {
                         warn!(table, %resolve, "could not settle the intent of a failed cold correction");
                     }
                 }
@@ -1507,12 +1501,12 @@ impl MeterStore {
             ) {
                 return Err(Error::Storage("interrupted after the cold commit".into()));
             }
-            if let Some(staged) = staged
+            if let Some((intent, staged)) = staged
                 && let Err(error) = staged.commit().await
             {
                 // Published, with its statements not yet committed: complete the
                 // intent now rather than leave it to the next maintenance cycle.
-                self.resolve_intents_held().await.map_err(|resolve| {
+                self.settle_intent(&intent).await.map_err(|resolve| {
                     Error::Storage(format!(
                         "{table}: the correction is published but its application statements \
                          did not commit ({error}) and could not be completed now ({resolve}); \
@@ -1533,16 +1527,24 @@ impl MeterStore {
     /// A correction below the watermark records an intent before its Iceberg
     /// commit and deletes it with its statements after. An intent still present
     /// belongs to a writer that did not finish: its statements run now if the
-    /// commit id is in the table's history, and are dropped if it is not — so
-    /// they run exactly once exactly when the correction was published.
+    /// commit id is in the table's history, and are dropped once it can no longer
+    /// get there — so they run exactly once exactly when the correction was
+    /// published. While the snapshot the commit is conditional on is still the
+    /// head, a request the catalogue has yet to apply would still be admitted, so
+    /// an empty commit moves the head past it first.
     /// [`Maintenance`](crate::Maintenance) calls this every cycle, and every
     /// cold correction calls it first.
     ///
     /// Takes the table's cold-append lease, waiting for a writer that holds it,
     /// so an intent is never decided while its writer may still commit.
     ///
+    /// Every intent is attempted. One that cannot be settled stays recorded, and
+    /// stops neither the others nor a later correction.
+    ///
     /// # Errors
     ///
+    /// The first failure, after the last attempt: the catalogue's own, retryable,
+    /// when it did not answer;
     /// [`Error::InvariantViolated`] for an intent whose base snapshot has been
     /// expired, which history can no longer decide; a failing statement as the
     /// write would have reported it.
@@ -1564,34 +1566,97 @@ impl MeterStore {
 
     /// [`resolve_intents`](Self::resolve_intents) with the lease already held.
     async fn resolve_intents_held(&self) -> Result<u64> {
-        use crate::tiering::store::CommitLanding;
         let table = self.table();
-        let pending = self.hot.pending_intents(table).await?;
-        for intent in &pending {
-            match self
-                .cold
-                .commit_landed(table, intent.base_snapshot, &intent.commit_id)
-                .await?
-            {
-                CommitLanding::Landed => self.hot.complete_intent(intent).await?,
-                CommitLanding::Absent => self.hot.abandon_intent(table, &intent.commit_id).await?,
-                CommitLanding::Unknown => {
-                    return Err(Error::InvariantViolated {
-                        table: table.to_owned(),
-                        detail: format!(
-                            "cold correction {} left application statements, and snapshot {} \
-                             it was conditional on has been expired, so whether it was \
-                             published cannot be read from the table's history. Check for a \
-                             snapshot whose summary carries meterstore.commit_id = {}, then \
-                             complete or delete the row in meterstore_intents",
-                            intent.commit_id, intent.base_snapshot, intent.commit_id
-                        ),
-                    });
+        let mut settled = 0;
+        let mut failure = None;
+        for intent in &self.hot.pending_intents(table).await? {
+            match self.settle_intent(intent).await {
+                Ok(()) => {
+                    settled += 1;
+                    info!(table, commit_id = %intent.commit_id, "settled a cold correction's intent");
+                }
+                Err(error) => {
+                    warn!(
+                        table,
+                        commit_id = %intent.commit_id,
+                        %error,
+                        "a cold correction's intent stays unsettled"
+                    );
+                    failure.get_or_insert(error);
                 }
             }
-            info!(table, commit_id = %intent.commit_id, "settled a cold correction's intent");
         }
-        Ok(pending.len() as u64)
+        failure.map_or(Ok(settled), Err)
+    }
+
+    /// Run one intent's statements if its commit landed, or drop them once it
+    /// cannot land any more. The cold-append lease is held.
+    async fn settle_intent(&self, intent: &crate::tiering::store::ColdIntent) -> Result<()> {
+        use crate::tiering::store::CommitLanding;
+        let table = self.table();
+        let landing = || {
+            self.cold
+                .commit_landed(table, intent.base_snapshot, &intent.commit_id)
+        };
+        let mut found = landing().await?;
+        if found == CommitLanding::Pending {
+            // Either this commit or the withheld one takes the base; both are
+            // conditional on it. A conflict says the other has.
+            match self
+                .cold
+                .append_if_snapshot(
+                    table,
+                    intent.base_snapshot,
+                    &uuid::Uuid::now_v7().to_string(),
+                    crate::tiering::store::stream_of(Vec::new()),
+                    crate::tiering::store::WriteHints::default(),
+                )
+                .await
+            {
+                Ok(_) | Err(Error::ConcurrentWrite) => found = landing().await?,
+                Err(error) => return Err(error),
+            }
+        }
+        match found {
+            CommitLanding::Landed => self.hot.complete_intent(intent).await,
+            CommitLanding::Absent => self.hot.abandon_intent(table, &intent.commit_id).await,
+            CommitLanding::Pending => Err(Error::Storage(format!(
+                "{table}: whether cold correction {} was published is not decided yet",
+                intent.commit_id
+            ))),
+            CommitLanding::Unknown => Err(Error::InvariantViolated {
+                table: table.to_owned(),
+                detail: format!(
+                    "cold correction {} left application statements, and snapshot {} it was \
+                     conditional on has been expired, so whether it was published cannot be \
+                     read from the table's history. Check for a snapshot whose summary carries \
+                     meterstore.commit_id = {}, then complete or delete the row in \
+                     meterstore_intents",
+                    intent.commit_id, intent.base_snapshot, intent.commit_id
+                ),
+            }),
+        }
+    }
+
+    /// The registry namespace this table's subject references belong to.
+    fn subject_namespace(&self) -> &str {
+        self.registry.as_ref().map_or("", |r| r.namespace())
+    }
+
+    /// The distinct subject references `batch` carries, in order; none without a
+    /// registry.
+    fn subjects_of(&self, batch: &crate::arrow::array::RecordBatch) -> Result<Vec<String>> {
+        use crate::arrow::array::AsArray;
+        let (Some(name), Some(_)) = (self.config.subject_column(), &self.registry) else {
+            return Ok(Vec::new());
+        };
+        let Some(column) = batch.column_by_name(name) else {
+            return Ok(Vec::new());
+        };
+        let column = crate::arrow::compute::cast(column, &crate::arrow::datatypes::DataType::Utf8)?;
+        let distinct: std::collections::BTreeSet<&str> =
+            column.as_string::<i32>().iter().flatten().collect();
+        Ok(distinct.into_iter().map(str::to_owned).collect())
     }
 
     /// Append a **Zählerstandsgang** — register readings at instants.
@@ -1690,13 +1755,12 @@ impl MeterStore {
         let hot_before = confirmed.hot_rows;
         let cold_before = confirmed.cold_rows;
         if !hot.is_empty() {
-            let starts = || hot.iter().flat_map(|d| d.readings.iter().map(|r| r.at));
-            let (first, last) = (
-                starts().min().expect("non-empty"),
-                starts().max().expect("non-empty"),
-            );
+            let starts = hot
+                .iter()
+                .flat_map(|d| d.readings.iter().map(|r| r.at))
+                .collect();
             let batch = crate::encode::readings_to_record_batch_for(&hot, &self.config)?;
-            let reported = self.append_hot(batch, first, last).await?;
+            let reported = self.append_hot(batch, starts).await?;
             confirmed.hot_rows += reported
                 .iter()
                 .filter(|d| d.effect != crate::session::Effect::Duplicate)
@@ -1736,20 +1800,27 @@ impl MeterStore {
     async fn append_hot(
         &self,
         batch: crate::arrow::array::RecordBatch,
-        first: Timestamp,
-        last: Timestamp,
+        starts: Vec<Timestamp>,
     ) -> Result<Vec<super::Displacement>> {
         if self.config.requires_single_tier() {
             return self
                 .hot
-                .append_single_tier(&self.config, &batch, self.cold.as_ref(), None, &[])
+                .append_single_tier(
+                    &self.config,
+                    &batch,
+                    self.cold.as_ref(),
+                    None,
+                    Default::default(),
+                )
                 .await;
         }
         let table = self.config.name();
         let step = self.config.archival_step();
-        self.hot
-            .ensure_partitions(table, first, last + step, step)
-            .await?;
+        for window in crate::watermark::windows_of(starts, step)? {
+            self.hot
+                .ensure_partitions(table, window, window + step, step)
+                .await?;
+        }
         self.hot
             .append_reporting(table, &self.config.merge_key(), &[batch])
             .await
@@ -1939,8 +2010,9 @@ impl MeterStore {
     /// one meter-day.
     ///
     /// The default routing policy reads the boundary once per writer.
-    /// A [single-tier table](crate::TableConfig::require_single_tier) verifies
-    /// it again in each hot insert transaction, under a shared archive lock.
+    /// A [single-tier table](crate::TableConfig::require_single_tier) reads it
+    /// again for each batch, and keeps archival off the windows the batch reaches
+    /// until it commits.
     ///
     /// # Why reusing a boundary is safe here, and where it stops being
     ///
@@ -2020,7 +2092,7 @@ impl MeterStore {
     /// operation must not run through one.
     ///
     /// **The write path.** Every check it makes — that a replay is a replay, that
-    /// a reading carries one network operator, what the write displaced — is a
+    /// a reading carries one operator, what the write displaced — is a
     /// query against this session, so it would be answered from the pinned or
     /// half-visible view rather than from what is actually stored. The rows would
     /// land in the real table; only the reasoning about them would be wrong.
@@ -2045,7 +2117,7 @@ impl MeterStore {
         Err(Error::config(format!(
             "{operation} is not available on a session in {:?} mode: this store reads a \
              pinned or restricted view, and the decision it makes is a query against what \
-             the session can see — a replay, a second network operator and a displacement \
+             the session can see — a replay, a second operator and a displacement \
              report would all be settled from the wrong state. Use the store this one was \
              derived from",
             self.mode,
@@ -2127,7 +2199,7 @@ impl MeterStore {
     ///
     /// The hot tier gets this from the database: a primary key on
     /// `(merge key, version)` makes a redelivery a no-op, and an exclusion
-    /// constraint refuses a second network operator for one reading. **Iceberg
+    /// constraint refuses a second operator for one reading. **Iceberg
     /// has no constraints**, and [`append`](Self::append) routes a
     /// below-watermark interval straight to it — so a late correction, the
     /// delivery most likely to carry a stale operator *and* most likely to be
@@ -2135,7 +2207,7 @@ impl MeterStore {
     ///
     /// Three outcomes, and the prior state that produced them:
     ///
-    /// - **A second network operator** for one reading. Versions from two scopes
+    /// - **A second operator** for one reading. Versions from two scopes
     ///   are incomparable, so both survive resolution and every sum doubles.
     /// - **A redelivery** — already stored at this exact `(merge key, version)`.
     ///   Reported [`Duplicate`](crate::session::Effect::Duplicate) and dropped,
@@ -2152,9 +2224,11 @@ impl MeterStore {
     ///
     /// # Cost
     ///
-    /// One query, scoped to the measuring points and interval range being
+    /// One query, scoped to the measuring points and archival windows being
     /// written, so it is proportional to the correction rather than to the
-    /// history.
+    /// history. The whole window rather than the exact range: a stored span that
+    /// begins before the first row can still reach into it, and the window's
+    /// files are the ones read either way.
     async fn reconcile_cold(
         &self,
         incoming: Vec<IncomingRow>,
@@ -2176,6 +2250,9 @@ impl MeterStore {
         let (Some(lo), Some(hi)) = (lo, hi) else {
             return Ok(Vec::new());
         };
+        let step = self.config.archival_step();
+        let lo = crate::watermark::align_to_step(lo, step)?;
+        let hi = crate::watermark::align_to_step(hi, step)? + step;
 
         // Every stored version for the affected readings, not just the winner:
         // the winner alone cannot say whether *this* version is already present,
@@ -2208,7 +2285,7 @@ impl MeterStore {
             r#"SELECT "{malo}", "{obis}", "{from}", "{value}", "{unit}", "{quality}",
                       "{version}", "{scope}", "{recorded}", "{melo}", "to"{identity_select}
                FROM {raw}
-               WHERE "{from}" >= $1 AND "{from}" <= $2
+               WHERE "{from}" >= $1 AND "{from}" < $2
                  AND "{malo}" IN ({places})"#,
             malo = col::MALO_ID,
             melo = col::MELO_ID,
@@ -2230,6 +2307,7 @@ impl MeterStore {
         // it: the first decides displacement, the second decides replay.
         let mut current: std::collections::HashMap<ColdKey, StoredValue> = Default::default();
         let mut stored_versions = std::collections::HashMap::new();
+        let mut spans = Spans::default();
 
         for batch in existing.batches() {
             for row in decode_cold_rows(batch, identity, assertions)? {
@@ -2265,6 +2343,7 @@ impl MeterStore {
                         current.insert(key.clone(), held.clone());
                     }
                 }
+                spans.insert(&key, &held);
                 stored_versions.insert((key, held.version.version().get()), (held, melo));
             }
         }
@@ -2301,11 +2380,11 @@ impl MeterStore {
                     table: self.config.name().to_string(),
                     constraint: Some("one_operator_per_reading".to_string()),
                     detail: format!(
-                        "reading {} {} at {} is already stored under network operator {} \
+                        "reading {} {} at {} is already stored under operator {} \
                      but this delivery asserts {}. A version is comparable only \
                      within its (operator, month) scope, so both would survive resolution \
                      and double every sum over them. Check that the scope carries the \
-                     *network operator* rather than a forwarding party or a tenant",
+                     party that assigned the version (NAD+MS) rather than a forwarding party or a tenant",
                         row.key.malo_id,
                         row.key.obis_code,
                         row.key.from,
@@ -2366,6 +2445,23 @@ impl MeterStore {
                 });
                 continue;
             }
+
+            // What a hot partition's exclusion refuses, over the same rows: spans
+            // of one channel at one version that overlap within a window, whether
+            // the other one is stored or came in this batch.
+            if let Some((from, to)) = spans.overlapping(&row.key, &row.written) {
+                return Err(Error::IntegrityViolation {
+                    table: self.config.name().to_string(),
+                    constraint: Some("spans_do_not_overlap".to_string()),
+                    detail: format!(
+                        "reading {} {} at {} overlaps the span {from} to {to} at the same \
+                         version {version}, so every sum over the two counts the shared time \
+                         twice. A different grid is a new assertion and needs a higher version",
+                        row.key.malo_id, row.key.obis_code, row.key.from,
+                    ),
+                });
+            }
+            spans.insert(&row.key, &row.written);
 
             let prior = current.get(&row.key).cloned();
             let effect = match &prior {
@@ -2446,12 +2542,7 @@ impl MeterStore {
         // `wanted` is a `BTreeSet` drained in order, so the reference reported
         // is the same one on every run of the same batch.
         if let Some(missing) = wanted.iter().find(|r| !live.contains(*r)) {
-            return Err(Error::config(format!(
-                "subject reference {missing} has no live mapping: it was \
-                 either never registered, erased, or its retention epoch has \
-                 expired — in the latter two cases this write is a replay that \
-                 would re-link a subject whose linkage is gone"
-            )));
+            return Err(crate::erasure::no_live_mapping(missing));
         }
         Ok(())
     }
@@ -2525,6 +2616,12 @@ impl AttributeAudit {
     pub const fn is_measurable(&self) -> bool {
         self.merge_keys > 0
     }
+}
+
+/// Whether `plan` runs a query to report on its execution (`EXPLAIN ANALYZE`).
+fn measures_execution(plan: &datafusion::logical_expr::LogicalPlan) -> bool {
+    matches!(plan, datafusion::logical_expr::LogicalPlan::Analyze(_))
+        || plan.inputs().into_iter().any(measures_execution)
 }
 
 /// Refuse a statement that is not a query.
@@ -2616,6 +2713,56 @@ struct IncomingRow {
     /// second meter's register as a replay of the first.
     melo: Option<String>,
     written: crate::session::StoredValue,
+}
+
+/// The spans held at each channel and version. An instant has none.
+#[derive(Default)]
+struct Spans(
+    std::collections::HashMap<(ColdKey, u128), std::collections::BTreeMap<Timestamp, Timestamp>>,
+);
+
+impl Spans {
+    /// The merge key without `from`, at one version.
+    fn channel(key: &ColdKey, held: &crate::session::StoredValue) -> (ColdKey, u128) {
+        let key = ColdKey {
+            from: Timestamp::UNIX_EPOCH,
+            ..key.clone()
+        };
+        (key, held.version.version().get())
+    }
+
+    fn insert(&mut self, key: &ColdKey, held: &crate::session::StoredValue) {
+        if let Some(to) = held.to {
+            self.0
+                .entry(Self::channel(key, held))
+                .or_default()
+                .insert(key.from, to);
+        }
+    }
+
+    /// The span nearest `key` on either side that shares time with it.
+    ///
+    /// The nearest is enough: spans that were each checked on the way in are
+    /// disjoint, so one further off reaches it only through a nearer one.
+    fn overlapping(
+        &self,
+        key: &ColdKey,
+        written: &crate::session::StoredValue,
+    ) -> Option<(Timestamp, Timestamp)> {
+        let to = written.to?;
+        let held = self.0.get(&Self::channel(key, written))?;
+        let before = held.range(..key.from).next_back();
+        let after = held
+            .range((
+                std::ops::Bound::Excluded(key.from),
+                std::ops::Bound::Excluded(to),
+            ))
+            .next();
+        before
+            .filter(|(_, end)| **end > key.from)
+            .or(after)
+            .map(|(from, to)| (*from, *to))
+    }
 }
 
 /// What [`MeterStore::reconcile_cold`] decided about one asserted interval.
@@ -2850,14 +2997,12 @@ fn boundary_backoff(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_millis(50 << attempt.min(6))
 }
 
-/// The earliest and latest interval starts, including empty deliveries.
-fn hot_bounds(hot: &[crate::encode::StoredSeries]) -> Option<(Timestamp, Timestamp)> {
-    let mut starts = hot
-        .iter()
+/// Every interval start of these deliveries.
+fn hot_starts(hot: &[crate::encode::StoredSeries]) -> Vec<Timestamp> {
+    hot.iter()
         .flat_map(|s| &s.series.intervals)
-        .map(|i| i.from());
-    let first = starts.next()?;
-    Some(starts.fold((first, first), |(lo, hi), at| (lo.min(at), hi.max(at))))
+        .map(|i| i.from())
+        .collect()
 }
 
 #[async_trait::async_trait]
@@ -3011,18 +3156,19 @@ impl HotWriter<'_> {
         // rather than landing its current half and leaving the caller to work
         // out which intervals made it.
         let watermark = self.watermark();
-        let Some((first, last)) = hot_bounds(series) else {
+        let Some(first) = hot_starts(series).into_iter().min() else {
             return Ok(0);
         };
         if first < watermark.get() {
-            store.check_tiers(watermark, last >= watermark.get(), true)?;
+            let hot = hot_starts(series).iter().any(|at| *at >= watermark.get());
+            store.check_tiers(watermark, hot, true)?;
             return Err(Error::config(format!(
                 "interval starting {first} is below the tier boundary {watermark} and belongs \
                  to the cold tier. Use MeterStore::append for archived intervals"
             )));
         }
 
-        match self.write(series, first, last).await {
+        match self.write(series).await {
             Err(e @ Error::BoundaryMoved { .. }) => {
                 self.refresh().await?;
                 Err(e)
@@ -3041,19 +3187,14 @@ impl HotWriter<'_> {
     }
 
     /// The write itself, once the batch is known to lie above the boundary.
-    async fn write(
-        &self,
-        series: &[crate::encode::StoredSeries],
-        first: Timestamp,
-        last: Timestamp,
-    ) -> Result<u64> {
+    async fn write(&self, series: &[crate::encode::StoredSeries]) -> Result<u64> {
         let store = self.store;
         let table = store.config.name();
         let step = store.config.archival_step();
 
         if store.config.requires_single_tier() {
             let batch = crate::encode::to_record_batch_for(series, &store.config)?;
-            let written = store.append_hot(batch, first, last).await?;
+            let written = store.append_hot(batch, hot_starts(series)).await?;
             return Ok(written
                 .iter()
                 .filter(|d| d.effect != super::Effect::Duplicate)
@@ -3063,26 +3204,15 @@ impl HotWriter<'_> {
         // Only the bounds this writer has not already confirmed. A run of
         // meter-days touches the same one or two partitions over and over, and
         // the catalogue lookup per partition per batch is pure repetition.
-        let (from, until) = {
-            let ensured = self.ensured.lock().expect("writer state");
-            let mut needed = crate::watermark::align_to_step(first, step)?;
-            let end = crate::watermark::align_to_step(last, step)? + step;
-            while needed < end && ensured.contains(&needed) {
-                needed += step;
+        for window in crate::watermark::windows_of(hot_starts(series), step)? {
+            if self.ensured.lock().expect("writer state").contains(&window) {
+                continue;
             }
-            (needed, end)
-        };
-        if from < until {
             store
                 .hot
-                .ensure_partitions(table, from, until, step)
+                .ensure_partitions(table, window, window + step, step)
                 .await?;
-            let mut ensured = self.ensured.lock().expect("writer state");
-            let mut confirmed = from;
-            while confirmed < until {
-                ensured.insert(confirmed);
-                confirmed += step;
-            }
+            self.ensured.lock().expect("writer state").insert(window);
         }
 
         let batch = crate::encode::to_record_batch_for(series, &store.config)?;
@@ -3119,6 +3249,35 @@ impl MeterStore {
     }
 }
 
+/// Destroy both halves of a table, or whatever is left of them.
+pub(crate) async fn purge_table(
+    hot: &dyn HotStore,
+    cold: Option<&dyn ColdStore>,
+    table: &str,
+    confirm: &str,
+) -> Result<()> {
+    if confirm != table {
+        return Err(Error::config(format!(
+            "refusing to purge: this names {table:?} but the confirmation named \
+             {confirm:?}. The name is repeated because a purge destroys every \
+             reading in the table with no recovery path"
+        )));
+    }
+
+    // Cold first. If this succeeds and the hot drop then fails, what remains
+    // is a PostgreSQL table holding only the unarchived window — visible,
+    // countable, and re-purgeable. The other order would leave archived data
+    // in object storage with nothing in PostgreSQL to name it, which is the
+    // state that looks like success and is not.
+    if let Some(cold) = cold {
+        cold.purge_table(table).await?;
+    }
+    hot.drop_table(table).await?;
+
+    warn!(table, "table purged: every reading destroyed in both tiers");
+    Ok(())
+}
+
 /// Builder for [`MeterStore`].
 #[derive(Default)]
 pub struct MeterStoreBuilder {
@@ -3128,7 +3287,6 @@ pub struct MeterStoreBuilder {
     cold_provider: Option<Arc<dyn datafusion::catalog::TableProvider>>,
     config: Option<ValidatedTableConfig>,
     mode: ReadMode,
-    register_as: Option<String>,
     registry: Option<crate::erasure::SubjectRegistry>,
     session: Option<SessionContext>,
 }
@@ -3354,25 +3512,13 @@ impl<'a> StoreAdmin<'a> {
     /// mapping should go. Use
     /// [`MeterCatalog::erase_subject`](crate::MeterCatalog::erase_subject) for that.
     pub async fn purge_table(&self, confirm: &str) -> Result<()> {
-        let table = self.store.config.name();
-        if confirm != table {
-            return Err(Error::config(format!(
-                "refusing to purge: this store manages {table:?} but the confirmation \
-                 named {confirm:?}. The name is repeated because a purge destroys \
-                 every reading in the table with no recovery path"
-            )));
-        }
-
-        // Cold first. If this succeeds and the hot drop then fails, what remains
-        // is a PostgreSQL table holding only the unarchived window — visible,
-        // countable, and re-purgeable. The other order would leave archived data
-        // in object storage with nothing in PostgreSQL to name it, which is the
-        // state that looks like success and is not.
-        self.store.cold.purge_table(table).await?;
-        self.store.hot.drop_table(table).await?;
-
-        warn!(table, "table purged: every reading destroyed in both tiers");
-        Ok(())
+        purge_table(
+            self.store.hot.as_ref(),
+            Some(self.store.cold.as_ref()),
+            self.store.config.name(),
+            confirm,
+        )
+        .await
     }
 
     /// Check a declared **attribute** column against the rows already stored.
@@ -3544,15 +3690,12 @@ impl MeterStoreBuilder {
     /// makes a naive uniqueness check wrong. Both are derived from the
     /// physical name by adding or stripping `_versions`, so `readings` and
     /// `readings_versions` are two configurations that register exactly the same
-    /// pair. `register_as` overrides the second, which is a third way for two
-    /// tables to collide.
+    /// pair.
     pub fn registered_names(&self) -> Option<(String, String)> {
         let config = self.config.as_ref()?;
         Some((
             raw_name(config.name()),
-            self.register_as
-                .clone()
-                .unwrap_or_else(|| resolved_name(config.name()).to_string()),
+            resolved_name(config.name()).to_string(),
         ))
     }
 
@@ -3593,12 +3736,6 @@ impl MeterStoreBuilder {
     /// has no mapping to destroy — the column would be decoration.
     pub fn subject_registry(mut self, registry: crate::erasure::SubjectRegistry) -> Self {
         self.registry = Some(registry);
-        self
-    }
-
-    /// Override the name the table is registered under.
-    pub fn register_as(mut self, name: impl Into<String>) -> Self {
-        self.register_as = Some(name.into());
         self
     }
 
@@ -3709,9 +3846,7 @@ impl MeterStoreBuilder {
         ctx.register_table(&raw, Arc::clone(&tiered) as Arc<dyn TableProvider>)
             .map_err(Error::from)?;
 
-        let resolved = self
-            .register_as
-            .unwrap_or_else(|| resolved_name(config.name()).to_string());
+        let resolved = resolved_name(config.name()).to_string();
 
         // Resolution must partition by the same key the storage layer treats as
         // identity. A deployment that extends it — a tenant discriminator, say —

@@ -15,6 +15,7 @@ use std::sync::Arc;
 use meterstore::cold::IcebergCold;
 use meterstore::config::TableConfig;
 use meterstore::hot::PostgresHot;
+use meterstore::planner::SnapshotSelector;
 use meterstore::tiering::Archiver;
 use meterstore::tiering::store::{ColdStore, HotStore, PartitionId, WriteHints, stream_of};
 use meterstore::watermark::{ArchivalWindow, TieringWatermark};
@@ -726,6 +727,95 @@ async fn expiry_removes_exactly_what_meterstore_selected() {
          must not expire past it"
     );
     assert_eq!(h.cold.watermark(TABLE).await.unwrap().get(), D24);
+}
+
+/// Name a snapshot the way Spark's `CREATE TAG` does: a new metadata file, and
+/// the catalogue pointed at it. `iceberg` 0.11 has no public action for it.
+async fn tag_snapshot(h: &Harness, tag: &str, snapshot: i64) {
+    let table = h.cold.load(TABLE).await.expect("load");
+    let mut metadata = serde_json::to_value(table.metadata()).expect("metadata");
+    metadata["refs"][tag] = serde_json::json!({"snapshot-id": snapshot, "type": "tag"});
+
+    let current = table.metadata_location().expect("location").to_string();
+    let (directory, _) = current.rsplit_once('/').expect("a metadata directory");
+    let tagged = format!("{directory}/00099-00000000-0000-4000-8000-000000000099.metadata.json");
+    table
+        .file_io()
+        .new_output(&tagged)
+        .expect("output")
+        .write(metadata.to_string().into())
+        .await
+        .expect("write metadata");
+    let moved = sqlx::query(
+        "UPDATE iceberg_tables SET metadata_location = $1 WHERE metadata_location = $2",
+    )
+    .bind(&tagged)
+    .bind(&current)
+    .execute(&h.pool)
+    .await
+    .expect("move the catalogue pointer");
+    assert_eq!(moved.rows_affected(), 1);
+}
+
+#[tokio::test]
+async fn a_tagged_snapshot_outlives_expiry_and_never_answers_for_a_later_instant() {
+    // A tag names a settlement somebody means to keep. The catalogue refuses to
+    // expire it, so selecting it would fail every expiry of the table; keeping it
+    // leaves a gap behind it, and an as-of read inside that gap has no answer.
+    let h = Harness::start().await;
+    for (from, to) in [(D20, D21), (D21, D22), (D22, D23), (D23, D24)] {
+        h.cold
+            .append_and_commit(
+                TABLE,
+                stream_of(Vec::new()),
+                WriteHints::default(),
+                ArchivalWindow::new(from, to).unwrap(),
+                SignedDuration::from_hours(24),
+                to,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let loaded = h.cold.load(TABLE).await.expect("load");
+    let mut taken: Vec<_> = loaded
+        .metadata()
+        .snapshots()
+        .map(|s| (s.timestamp_ms(), s.snapshot_id()))
+        .collect();
+    taken.sort_unstable();
+    let [(_, first), (second_ms, _), ..] = taken[..] else {
+        panic!("four commits leave at least two snapshots: {taken:?}");
+    };
+    let within_the_gap =
+        SnapshotSelector::Timestamp(Timestamp::from_millisecond(second_ms).unwrap());
+    h.cold
+        .snapshot_provider(TABLE, within_the_gap)
+        .await
+        .expect("the instant is answerable while its snapshot exists");
+
+    tag_snapshot(&h, "settlement-2026-01", first).await;
+    let expired = h
+        .cold
+        .expire_snapshots(TABLE, SignedDuration::ZERO, 1, ts("2030-01-01T00:00Z"))
+        .await
+        .expect("one tag must not stop the table's expiry");
+    assert_eq!(
+        expired,
+        taken.len() - 2,
+        "all but the tagged and the current"
+    );
+
+    h.cold
+        .snapshot_provider(TABLE, SnapshotSelector::Id(first))
+        .await
+        .expect("the tagged settlement stays reproducible by id");
+    let err = h
+        .cold
+        .snapshot_provider(TABLE, within_the_gap)
+        .await
+        .expect_err("the state current at that instant is gone");
+    assert!(err.to_string().contains("unbroken history"), "{err}");
 }
 
 #[tokio::test]

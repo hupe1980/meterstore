@@ -25,7 +25,7 @@ use jiff::Timestamp;
 use metering::ids::obis::ObisCode;
 use metering::ids::{MaloId, MeloId};
 use metering::series::interval::QualityFlag;
-use metering::series::interval::Sparte;
+use metering::series::interval::{Sparte, Unit};
 
 use crate::encode::schema::col;
 use crate::error::{Error, Result};
@@ -42,6 +42,8 @@ use crate::error::{Error, Result};
 pub struct ResolvedSeries {
     /// The commodity the measuring point meters.
     pub sparte: Sparte,
+    /// What the values are counted in; one unit for the whole series.
+    pub unit: Unit,
     /// Values of the deployment's declared extra columns, keyed by column name.
     pub extra: BTreeMap<String, ScalarValue>,
     /// The version-resolved interval series.
@@ -156,6 +158,9 @@ impl<'a> SeriesQuery<'a> {
                 accepted.push(column);
             }
         }
+        // Gas is stored in m³ and in kWh on one channel, and a folded read has to
+        // be told which.
+        accepted.push(col::UNIT.to_string());
 
         if !accepted.iter().any(|c| c == name) {
             return Err(Error::config(format!(
@@ -353,9 +358,14 @@ impl<'a> SeriesQuery<'a> {
     /// The cut is the session's. On a session from
     /// [`as_known_at`](crate::MeterStore::as_known_at) `known_at` is that
     /// instant and a later correction is invisible; on an ordinary session it is
-    /// the instant the export ran. The scope is the session's too: under
-    /// [`scoped`](crate::MeterStore::scoped), another party's location exports
-    /// no rows rather than an error that would confirm it exists.
+    /// the instant the export ran, and the rows are read as known at it: a
+    /// reading whose `recorded_at` lies in the future is left out, so
+    /// `as_known_at(known_at)` reproduces the file.
+    ///
+    /// The file holds one party's rows. Every identity column the table declares
+    /// has to be settled, by [`scoped`](crate::MeterStore::scoped) or
+    /// [`column_eq`](Self::column_eq). Under a scope, another party's location
+    /// exports no rows rather than an error that would confirm it exists.
     ///
     /// ```no_run
     /// # async fn demo(store: meterstore::MeterStore) -> Result<(), Box<dyn std::error::Error>> {
@@ -369,7 +379,8 @@ impl<'a> SeriesQuery<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::Config`] on a session that reads one tier or a pinned snapshot
+    /// [`Error::Config`] while an identity column is neither scoped nor filtered,
+    /// and on a session that reads one tier or a pinned snapshot
     /// ([`Historical`](crate::planner::ReadMode::Historical),
     /// [`Operational`](crate::planner::ReadMode::Operational),
     /// [`AsOf`](crate::planner::ReadMode::AsOf)): a history missing a tier, or cut
@@ -377,9 +388,17 @@ impl<'a> SeriesQuery<'a> {
     /// that misstates it. Use [`as_known_at`](crate::MeterStore::as_known_at).
     pub async fn export(self) -> Result<super::QueryResult> {
         use crate::planner::ReadMode;
-        let known_at = match self.store.read_mode() {
-            ReadMode::AsKnownAt(at) => at,
-            ReadMode::Unified => Timestamp::now(),
+        let pinned;
+        let (known_at, store) = match self.store.read_mode() {
+            ReadMode::AsKnownAt(at) => (at, self.store),
+            // Read *at* the instant the file states, not merely labelled with
+            // it: a correction arriving while the export runs is newer than the
+            // `known_at` a recipient would later reproduce it from.
+            ReadMode::Unified => {
+                let now = Timestamp::now();
+                pinned = self.store.as_known_at(now).await?;
+                (now, &pinned)
+            }
             other => {
                 return Err(Error::config(format!(
                     "an export reads both tiers at a knowledge instant, and a {other:?} session \
@@ -388,6 +407,20 @@ impl<'a> SeriesQuery<'a> {
                 )));
             }
         };
+        // The file is handed to one party, so it may hold only one party's rows.
+        for column in store.config().identity_column_names() {
+            let settled = store.row_scope().iter().any(|(c, _)| *c == column)
+                || self.filters.iter().any(|(c, _)| *c == column);
+            if !settled {
+                return Err(Error::config(format!(
+                    "{} identifies a reading by {column:?}, so an export without it could \
+                     hold several parties' readings of one Marktlokation. Name one with \
+                     MeterStore::scoped or .column_eq({column:?}, ..), or --scope \
+                     {column}=VALUE on the command line",
+                    store.table(),
+                )));
+            }
+        }
         let (conditions, mut params) = self.predicate();
         params.push(crate::encode::schema::timestamp_scalar(known_at));
         let columns = [
@@ -411,11 +444,11 @@ impl<'a> SeriesQuery<'a> {
         let sql = format!(
             r#"SELECT {columns}, ${known} AS known_at FROM "{table}" WHERE {conditions} ORDER BY {order}"#,
             known = params.len(),
-            table = self.store.resolved_table(),
+            table = store.resolved_table(),
             conditions = conditions.join(" AND "),
-            order = merge_key_order(&self.store.config().merge_key()),
+            order = merge_key_order(&store.config().merge_key()),
         );
-        self.store.query_with_params(&sql, params).await
+        store.query_with_params(&sql, params).await
     }
 
     /// As [`collect`](Self::collect), but also returning the commodity **and** the
@@ -798,6 +831,37 @@ pub(crate) fn key_order_without_start(merge_key: &[String]) -> String {
         .join(", ")
 }
 
+/// The audit trail of a fold: each contributing delivery's once.
+///
+/// A run ends at every record batch and wherever a correction sits in the middle
+/// of a delivery, and each run carries its delivery's whole trail. Added run by
+/// run, an event would be recorded as often as the scan happened to split.
+///
+/// Fed in `recorded_at` order, so only one instant's trails are held to compare.
+#[derive(Default)]
+pub(crate) struct Trail {
+    entries: Vec<ProvenanceEntry>,
+    at: Option<Timestamp>,
+    added: Vec<Vec<ProvenanceEntry>>,
+}
+
+impl Trail {
+    pub(crate) fn add(&mut self, recorded_at: Timestamp, trail: Vec<ProvenanceEntry>) {
+        if self.at != Some(recorded_at) {
+            self.at = Some(recorded_at);
+            self.added.clear();
+        }
+        if !self.added.contains(&trail) {
+            self.entries.extend(trail.iter().cloned());
+            self.added.push(trail);
+        }
+    }
+
+    pub(crate) fn into_entries(self) -> Vec<ProvenanceEntry> {
+        self.entries
+    }
+}
+
 /// Fold decoded rows into one series.
 ///
 /// Decoding groups rows by the identity it can see in the batch, which splits a
@@ -826,7 +890,7 @@ fn merge(
 
     let mut intervals = Vec::new();
     let mut source: Option<MeasurementSource> = None;
-    let mut provenance: Vec<ProvenanceEntry> = Vec::new();
+    let mut trail = Trail::default();
     let mut melo_id: Option<MeloId> = None;
     let mut resolution = None;
     let mut recorded_at: Option<Timestamp> = None;
@@ -834,6 +898,7 @@ fn merge(
     // the newest keeps it consistent with the other fields above if they ever do
     // not.
     let mut sparte: Option<Sparte> = None;
+    let mut unit: Option<Unit> = None;
     // The deployment's declared attribute/identity columns (e.g. tenant, source,
     // reporting party). Folded from the newest delivery like every field above, so
     // a caller reconstructing domain rows can recover them instead of guessing.
@@ -842,7 +907,7 @@ fn merge(
     for series in stored {
         intervals.extend(series.series.intervals);
         source = Some(series.series.source);
-        provenance.extend(series.series.provenance);
+        trail.add(series.recorded_at, series.series.provenance);
         if series.series.melo_id.is_some() {
             melo_id = series.series.melo_id;
         }
@@ -851,6 +916,7 @@ fn merge(
         }
         recorded_at = Some(series.recorded_at);
         sparte = Some(series.sparte);
+        unit = Some(series.unit);
         extra = series.extra;
     }
 
@@ -870,7 +936,9 @@ fn merge(
     // `MeasurementSeries::new` takes the ingestion time rather than reading a
     // clock, so a series read twice is byte-identical. Both unwraps are backed by
     // the non-empty check above: at least one delivery contributed.
-    let (Some(source), Some(recorded_at), Some(sparte)) = (source, recorded_at, sparte) else {
+    let (Some(source), Some(recorded_at), Some(sparte), Some(unit)) =
+        (source, recorded_at, sparte, unit)
+    else {
         return Ok(None);
     };
 
@@ -879,11 +947,13 @@ fn merge(
     series.resolution = resolution;
     // `new` seeds a provenance entry of its own; the stored trail is the record
     // that matters, so it replaces rather than extends it.
+    let provenance = trail.into_entries();
     if !provenance.is_empty() {
         series.provenance = provenance;
     }
     Ok(Some(ResolvedSeries {
         sparte,
+        unit,
         extra,
         series,
     }))
@@ -897,7 +967,7 @@ fn merge(
 /// two scopes for one reading leave two winners agreeing on every part of that
 /// key, and `metering::aggregate` sums both.
 ///
-/// Both write paths refuse a second network operator, so reaching here means
+/// Both write paths refuse a second operator, so reaching here means
 /// `PostgresHot::integrity_constraints(false)` or a writer that is not this
 /// crate. [`Error::InvariantViolated`] rather than `IntegrityViolation`: nothing
 /// is being refused at a boundary, something that should not be true already is.
@@ -908,6 +978,20 @@ fn refuse_repeated_instants(
     // Sorted by `from` on the way in, so a repeat is adjacent.
     for pair in intervals.windows(2) {
         if pair[0].from() != pair[1].from() {
+            // A delivery that restates part of an hour in quarter-hours
+            // supersedes none of it: the starts differ, so both survive.
+            if pair[0].to() > pair[1].from() {
+                return Err(Error::config(format!(
+                    "{malo_id} holds overlapping values: {} to {} and {} to {}. One was \
+                     delivered on another grid without restating the whole of the other, \
+                     and a sum over both counts the overlap twice. Read them apart with \
+                     collect_deliveries, or deliver the missing slots",
+                    pair[0].from(),
+                    pair[0].to(),
+                    pair[1].from(),
+                    pair[1].to(),
+                )));
+            }
             continue;
         }
         return Err(Error::InvariantViolated {
@@ -915,7 +999,7 @@ fn refuse_repeated_instants(
             detail: format!(
                 "two values survived resolution for one reading at {at}: {a} and {b}. \
                  Resolution partitions by the merge key and version_scope, so the cause \
-                 is almost always two network operators for one reading — which both \
+                 is almost always two operators for one reading — which both \
                  write paths refuse, unless integrity constraints are off or something \
                  other than meterstore wrote these rows. Folding them into one series \
                  would sum to twice the truth",
@@ -926,6 +1010,21 @@ fn refuse_repeated_instants(
         });
     }
     Ok(())
+}
+
+/// Refuse to fold two units into one series.
+///
+/// Gas is stored in m³ as metered and in kWh as billed, on one OBIS code. The
+/// folded types carry one unit, so a mixed fold would add the two together.
+pub(crate) fn refuse_mixed_units(malo_id: &MaloId, first: Unit, other: Unit) -> Result<()> {
+    if first == other {
+        return Ok(());
+    }
+    Err(Error::config(format!(
+        "{malo_id} holds values in {first} and in {other} over this range, and one series \
+         has one unit. Narrow the read with .column_eq(\"{}\", ..)",
+        col::UNIT,
+    )))
 }
 
 /// The channel and the merge-key discriminators one decoded group carries — what
@@ -962,6 +1061,7 @@ fn refuse_mixed_readings(
 
     let first = key_of(&stored[0])?;
     for other in &stored[1..] {
+        refuse_mixed_units(&stored[0].series.malo_id, stored[0].unit, other.unit)?;
         let key = key_of(other)?;
         if key == first {
             continue;
@@ -1355,7 +1455,7 @@ mod tests {
     #[test]
     fn two_values_at_one_instant_are_refused_rather_than_summed() {
         // The case `refuse_mixed_readings` cannot see. Resolution partitions by
-        // the merge key *and* `version_scope`, so two network operators for one
+        // the merge key *and* `version_scope`, so two operators for one
         // reading leave two winners agreeing on channel and discriminators —
         // same instant, two values, and the fold would hand `metering::aggregate`
         // both. Both write paths refuse a second operator, so getting here means
@@ -1429,6 +1529,57 @@ mod tests {
             "{err}"
         );
         assert!(err.contains(".column_eq("), "{err}");
+    }
+
+    #[test]
+    fn two_units_are_not_one_series() {
+        // Gas is stored in m³ as metered and in kWh as billed, on one channel. A
+        // folded series carries one unit, so a mixed one adds the two together.
+        let day = |at: &str, unit| {
+            let mut s = stored(vec![interval(ts(at), 10)], ts("2026-07-21T00:00Z"));
+            s.sparte = Sparte::Gas;
+            s.unit = unit;
+            s
+        };
+        let metered = day("2026-07-20T00:00Z", Unit::CubicMetre);
+        let billed = day("2026-07-20T00:15Z", Unit::KiloWattHour);
+        let err = merge(malo(), None, &[], vec![metered.clone(), billed])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(".column_eq(\"unit\""), "{err}");
+
+        let one = merge(malo(), None, &[], vec![metered]).unwrap().unwrap();
+        assert_eq!(one.unit, Unit::CubicMetre);
+    }
+
+    #[test]
+    fn an_hour_restated_in_part_is_not_folded() {
+        // The quarter-hours start at other instants than the hour, so version
+        // resolution keeps all of them and a sum counts 45 minutes twice.
+        let from = ts("2026-07-20T10:00Z");
+        let hour = MeterInterval::new(
+            from,
+            from + jiff::SignedDuration::from_hours(1),
+            Decimal::new(4, 0),
+            QualityFlag::Measured,
+        )
+        .unwrap()
+        .with_obis("1-0:1.8.0".parse().unwrap());
+        let quarters = (1..4)
+            .map(|n| interval(from + jiff::SignedDuration::from_mins(15 * n), 1))
+            .collect();
+        let err = merge(
+            malo(),
+            None,
+            &[],
+            vec![
+                stored(vec![hour], ts("2026-07-21T00:00Z")),
+                stored(quarters, ts("2026-07-22T00:00Z")),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("overlapping"), "{err}");
     }
 
     #[test]
@@ -1587,6 +1738,37 @@ mod tests {
             .unwrap()
             .expect("rows were supplied");
         assert_eq!(series.provenance, trail);
+    }
+
+    #[test]
+    fn a_delivery_split_into_runs_keeps_one_trail() {
+        // One delivery comes back as several runs — a record batch ends, or a
+        // correction sits in its middle — and its events happened once.
+        let received = ts("2026-07-21T00:00Z");
+        let run = |at: &str| stored(vec![interval(ts(at), 1)], received);
+        let correction = stored(
+            vec![interval(ts("2026-07-20T00:15Z"), 2)],
+            ts("2026-07-22T00:00Z"),
+        );
+        let once = [
+            run("2026-07-20T00:00Z").series.provenance,
+            correction.series.provenance.clone(),
+        ]
+        .concat();
+
+        let ResolvedSeries { series, .. } = merge(
+            malo(),
+            Some("1-0:1.8.0"),
+            &[],
+            vec![
+                run("2026-07-20T00:00Z"),
+                correction,
+                run("2026-07-20T00:30Z"),
+            ],
+        )
+        .unwrap()
+        .expect("rows were supplied");
+        assert_eq!(series.provenance, once);
     }
 
     #[test]

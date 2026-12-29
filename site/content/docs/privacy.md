@@ -2,6 +2,9 @@
 title = "Privacy and retention"
 description = "Scope the subject registry by tenant, preview mapping expiry and audit erasures. Stored readings retain their MaLo identifier."
 weight = 11
+
+[extra]
+seo_title = "Privacy and retention: § 60 MsbG and GDPR erasure"
 +++
 
 ## Is a load profile personal data?
@@ -128,8 +131,11 @@ let records = catalog
 `erase_subject`, given a reference, resolves it to its identifier and destroys
 **every** epoch behind it, one audit record per year. A reference whose year the
 sweep has already expired is **refused** with `Error::SubjectUnresolvable` and
-nothing is written — use `erase_subject_by_id`. A reference already erased by a
-request returns the record the trail holds.
+nothing is written — use `erase_subject_by_id`. A reference an earlier request
+erased returns that record while its suppression is in force, because nobody can
+have registered the identifier since. Without a suppression key, or after the
+suppression was lifted, the person may be linked again under a new reference that
+the old one cannot find, so the repeat is refused the same way.
 
 **The receipt commits with the unlinking.** The application's own rows an
 erasure rewrites, and the receipt it keeps, are evidence only if they cannot
@@ -330,6 +336,10 @@ erasure_cascade = [
 ]
 ```
 
+An erasure is refused with the retryable `CorrectionUnsettled` while a correction
+below the watermark has not settled its application rows for the subject: no
+cascade reaches them yet. A maintenance cycle settles it; repeat the request then.
+
 Expiry skips request cascades. Configure `erasure_secret` to suppress
 re-registration and retain the keys needed to recognise existing tags.
 A deployment with neither a subject column nor an existing subject map
@@ -391,7 +401,7 @@ the systems that retain these other links.
 | Credentials | Environment-variable interpolation; never logged, `Debug` redacts a connection URL to its scheme |
 | SQL injection | Whitelisted expression grammar, typed parameter binding. Caller values are never concatenated into SQL; declared column names are restricted to plain identifiers, since an identifier cannot be parameterised |
 | Caller-supplied SQL | `query`, `sql` and `stream` plan without running and refuse anything that is not a query. DataFusion's surface is wider than `SELECT`: `CREATE EXTERNAL TABLE … LOCATION` reads any path the process can, `COPY … TO` writes one, and an external table over the warehouse's Parquet walks past a scoped session because it never touches the provider that enforces the scope. See [Confining a session](@/docs/querying.md#confining-a-session) |
-| Least privilege | No `SUPERUSER`. `CREATE` on the schema and on the database (for the trusted `btree_gist` extension), ownership of its own tables for `DETACH`/`DROP`, and `INSERT`/`DELETE` on `meterstore_pins` for every role that queries — see [Requirements](@/docs/getting-started.md#requirements) |
+| Least privilege | No `SUPERUSER`. `CREATE` on the schema and on the database (for the trusted `btree_gist` extension), ownership of its own tables for `DETACH`/`DROP`, and `SELECT`/`INSERT`/`DELETE` on `meterstore_pins`, `USAGE` on its sequence and `SELECT` on `meterstore_reclaimed` for every role that queries — see [Requirements](@/docs/getting-started.md#requirements) |
 | Transport | PostgreSQL connections opened from configuration are **verified TLS by default** (`sslmode=verify-full`); the silently-falling-back modes are refused, and plaintext needs `sslmode=disable` written out — see [encrypted connections](@/docs/configuration.md#encrypted-connections). REST catalogue requests require HTTPS. Object storage is reached over the scheme its URI names |
 | At rest | Object-store SSE. Per-subject encryption is deliberately not used |
 | Serving surfaces | Read-only — the endpoints refuse mutating calls *and* the query path refuses non-query statements — and both hand back a service rather than binding a port, so authentication is yours to supply |

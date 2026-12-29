@@ -79,7 +79,8 @@ impl DatabaseOptions {
 
     /// The most connections the pool opens. Zero is refused when the pool is
     /// opened: a pool that can hand out no connection blocks the first query
-    /// for ever rather than failing.
+    /// for ever rather than failing. A store needs at least two: archival and a
+    /// cold correction hold one for their lease and work on another.
     #[must_use]
     pub fn max_connections(mut self, n: u32) -> Self {
         self.max_connections = n;

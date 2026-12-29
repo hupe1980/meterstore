@@ -38,6 +38,7 @@ mod foreign_catalog;
 mod hot_only;
 mod hot_postgres;
 mod hot_writer;
+mod intent_settling;
 mod interop;
 mod interop_adbc;
 mod interop_duckdb;

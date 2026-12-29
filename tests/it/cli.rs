@@ -442,6 +442,47 @@ async fn purge_needs_the_table_named_twice() {
         .expect("status");
 }
 
+#[tokio::test]
+async fn an_interrupted_purge_is_finished_from_the_shell() {
+    // The cold half is destroyed first. A run that stops there leaves a table
+    // no store can open, and the command that finishes it must not need one.
+    let url = meterstore::testkit::postgres::fresh_database()
+        .await
+        .expect("postgres");
+    let warehouse = tempfile::tempdir().expect("temp warehouse");
+    let file = config_file(&url, warehouse.path());
+    cli(file.path(), Command::Create)
+        .run()
+        .await
+        .expect("create");
+    let deployment = meterstore::Settings::from_path(file.path())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let cold = deployment.cold.as_ref().expect("a warehouse").cold();
+    meterstore::ColdStore::purge_table(cold.as_ref(), "readings_versions")
+        .await
+        .expect("the cold half");
+
+    // By the resolved name, which is the one an operator sees in SQL.
+    cli(
+        file.path(),
+        Command::Purge {
+            table: "readings".to_string(),
+            confirm: "readings_versions".to_string(),
+        },
+    )
+    .run()
+    .await
+    .expect("the rest of it");
+    let left: bool = sqlx::query_scalar("SELECT to_regclass('readings_versions') IS NOT NULL")
+        .fetch_one(&crate::fixture_pool(&url))
+        .await
+        .unwrap();
+    assert!(!left, "the hot half is still there");
+}
+
 /// A configuration whose table declares a `subject_column`, so the deployment
 /// carries a subject registry.
 fn config_with_subjects(url: &str, warehouse: &std::path::Path) -> tempfile::NamedTempFile {
@@ -764,12 +805,16 @@ async fn export_writes_a_locations_history_to_the_named_file() {
 
     let now = jiff::Timestamp::now().as_second();
     let today = jiff::Timestamp::from_second(now - now.rem_euclid(86_400)).expect("today");
-    let day = meterstore::testkit::MeteringWorkload::new(today)
+    let mut day = meterstore::testkit::MeteringWorkload::new(today)
         .seed(0xE7)
         .malo_ids(1)
         .days(1)
         .generate()
         .expect("workload");
+    for delivery in &mut day {
+        // The workload records a day when it ends, and an export answers as of now.
+        delivery.recorded_at = jiff::Timestamp::now();
+    }
     let malo = day[0].series.malo_id.to_string();
     let deployment = meterstore::Settings::from_path(path)
         .expect("settings")
@@ -793,6 +838,7 @@ async fn export_writes_a_locations_history_to_the_named_file() {
         to: None,
         obis: None,
         known_at: None,
+        scope: Vec::new(),
     };
 
     let csv = out.path().join("history.csv");
@@ -829,5 +875,70 @@ async fn export_writes_a_locations_history_to_the_named_file() {
         left.len(),
         2,
         "no partial or refused file is left: {left:?}"
+    );
+}
+
+/// systemd and every container runtime stop a process with SIGTERM and kill it
+/// when the grace period ends, so ignoring it means dying in mid-cycle.
+#[cfg(unix)]
+#[tokio::test]
+async fn maintain_stops_cleanly_on_sigterm() {
+    use std::io::{BufRead, BufReader, Read};
+
+    let url = meterstore::testkit::postgres::fresh_database()
+        .await
+        .expect("postgres");
+    let warehouse = tempfile::tempdir().expect("temp warehouse");
+    let file = config_file(&url, warehouse.path());
+    cli(file.path(), Command::Create)
+        .run()
+        .await
+        .expect("create");
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_meterstore"))
+        .args([
+            "--config",
+            file.path().to_str().unwrap(),
+            "--log",
+            "info",
+            "maintain",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the binary starts");
+    let mut log = BufReader::new(child.stderr.take().expect("stderr"));
+    let (code, text) = tokio::task::spawn_blocking(move || {
+        let mut text = String::new();
+        // The first line it logs is written with the loop already running.
+        while !text.contains("maintenance") {
+            assert!(log.read_line(&mut text).expect("log") > 0, "exited: {text}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .expect("kill");
+        assert!(sent.success());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait") {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                child.kill().expect("kill");
+                panic!("still running 30 s after SIGTERM: {text}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        log.read_to_string(&mut text).expect("log");
+        (status.code(), text)
+    })
+    .await
+    .expect("join");
+    assert_eq!(code, Some(0), "stopped by the signal, not after it: {text}");
+    assert!(
+        text.contains("stopping after the cycle in flight"),
+        "{text}"
     );
 }

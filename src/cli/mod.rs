@@ -12,7 +12,7 @@
 //!
 //! There is no `meterstore append`. A reading arrives as an MSCONS message, an
 //! SMGW push or a CSV a utility exports its own way, and each needs a mapping
-//! this crate has no opinion about — which OBIS code, which network operator
+//! this crate has no opinion about — which OBIS code, which operator
 //! issued the version, which Messlokation.
 
 use std::path::PathBuf;
@@ -295,6 +295,12 @@ pub enum Command {
         /// Export what was known at this instant, RFC 3339.
         #[arg(long, value_name = "TS")]
         known_at: Option<String>,
+        /// Confine the export to one party: `--scope tenant=north`.
+        ///
+        /// Required once per identity column the table declares, because the file
+        /// leaves the store and may hold only one party's readings.
+        #[arg(long, value_name = "COLUMN=VALUE")]
+        scope: Vec<String>,
     },
 
     /// Show the query plan and the tiers it would read, without running it.
@@ -564,6 +570,7 @@ async fn run(cli: &Cli) -> Result<()> {
             to,
             obis,
             known_at,
+            scope,
         } => {
             export(
                 cli,
@@ -572,6 +579,7 @@ async fn run(cli: &Cli) -> Result<()> {
                 table.as_deref(),
                 [from.as_deref(), to.as_deref(), known_at.as_deref()],
                 obis.as_deref(),
+                scope,
             )
             .await
         }
@@ -682,10 +690,13 @@ async fn status(cli: &Cli) -> Result<()> {
     let catalog = open(cli).await?;
     let now = Timestamp::now();
 
-    let mut rows = Vec::with_capacity(catalog.len());
-    for store in catalog.tables() {
-        rows.push(store.admin().status(now).await?);
-    }
+    let mut failures = Failures::default();
+    let rows: Vec<TableStatus> = catalog
+        .status(now)
+        .await
+        .into_iter()
+        .filter_map(|(table, status)| failures.keep(&table, status))
+        .collect();
     render::status(&rows, cli.format)?;
 
     // A non-zero exit is what a monitoring check reads, so an unhealthy table
@@ -704,6 +715,9 @@ async fn status(cli: &Cli) -> Result<()> {
             ),
         });
     }
+
+    // After the invariant, which is the one answer that must not be hidden.
+    failures.finish()?;
 
     let starved: Vec<&TableStatus> = rows.iter().filter(|r| !r.healthy).collect();
     match starved.is_empty() {
@@ -729,12 +743,44 @@ async fn archive(cli: &Cli, only: Option<&str>, max_windows: usize) -> Result<()
     let catalog = load(cli).await?;
     let now = Timestamp::now();
 
+    let mut failures = Failures::default();
     let mut lines = Vec::new();
     for store in selected(&catalog, only)? {
-        let outcomes = store.admin().archive(now, max_windows).await?;
-        lines.push(render::ArchiveLine::of(store.table(), &outcomes));
+        let outcomes = store.admin().archive(now, max_windows).await;
+        if let Some(outcomes) = failures.keep(store.table(), outcomes) {
+            lines.push(render::ArchiveLine::of(store.table(), &outcomes));
+        }
     }
-    render::archive(&lines, cli.format)
+    render::archive(&lines, cli.format)?;
+    failures.finish()
+}
+
+/// The tables a command could not answer for, while it goes on with the rest.
+#[derive(Default)]
+struct Failures(Vec<(String, Error)>);
+
+impl Failures {
+    /// The table's answer, or `None` with its error kept and named on stderr.
+    fn keep<T>(&mut self, table: &str, answer: Result<T>) -> Option<T> {
+        match answer {
+            Ok(answer) => Some(answer),
+            Err(e) => {
+                eprintln!("meterstore: {table}: {e}");
+                self.0.push((table.to_string(), e));
+                None
+            }
+        }
+    }
+
+    /// The error the command exits with: one no retry fixes ahead of one a
+    /// retry might, or a supervisor would keep retrying past it.
+    fn finish(mut self) -> Result<()> {
+        self.0.sort_by_key(|(_, e)| e.is_retryable());
+        match self.0.into_iter().next() {
+            None => Ok(()),
+            Some((_, e)) => Err(e),
+        }
+    }
 }
 
 async fn maintain(
@@ -786,12 +832,30 @@ async fn maintain(
     // simply ending: `shutdown` lets the cycle in flight finish, which for a
     // cycle mid-archival is the difference between an orphaned partition and a
     // clean stop.
-    tokio::signal::ctrl_c()
-        .await
-        .map_err(|e| Error::Storage(format!("cannot listen for ctrl-c: {e}")))?;
+    stop_requested().await?;
     tracing::info!("stopping after the cycle in flight");
     handle.shutdown().await;
     Ok(())
+}
+
+/// Wait for an operator or a supervisor to ask for a stop.
+///
+/// Ctrl-C from a terminal, SIGTERM from systemd and every container runtime. The
+/// second matters most: a process that ignores it is killed mid-cycle once the
+/// grace period ends.
+async fn stop_requested() -> Result<()> {
+    let listening = |e| Error::Storage(format!("cannot listen for a stop signal: {e}"));
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate()).map_err(listening)?;
+        tokio::select! {
+            interrupted = tokio::signal::ctrl_c() => interrupted.map_err(listening),
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.map_err(listening)
 }
 
 async fn reassert_watermark(cli: &Cli, only: Option<&str>) -> Result<()> {
@@ -1016,6 +1080,7 @@ async fn export(
     only: Option<&str>,
     [from, to, known_at]: [Option<&str>; 3],
     obis: Option<&str>,
+    scope: &[String],
 ) -> Result<()> {
     // Everything that can be refused without a connection is refused first.
     let kind = ExportFile::of(output)?;
@@ -1024,9 +1089,19 @@ async fn export(
     let known_at = known_at
         .map(|t| parse_instant("--known-at", t))
         .transpose()?;
+    let scope = scope
+        .iter()
+        .map(|s| {
+            s.split_once('=').ok_or_else(|| {
+                Error::config(format!(
+                    "--scope takes COLUMN=VALUE, and {s:?} has no \"=\""
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     let catalog = open(cli).await?;
-    let store = match selected(&catalog, only)?.as_slice() {
+    let mut store = match selected(&catalog, only)?.as_slice() {
         [store] => (*store).clone(),
         several => {
             return Err(Error::config(format!(
@@ -1035,6 +1110,9 @@ async fn export(
             )));
         }
     };
+    for (column, value) in scope {
+        store = store.scoped(column, value).await?;
+    }
     let store = match known_at {
         Some(at) => store.as_known_at(at).await?,
         None => store,
@@ -1166,7 +1244,9 @@ async fn serve(
     let (signal, mut stop) = tokio::sync::watch::channel(false);
     let cancel = server.clone();
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        if let Err(error) = stop_requested().await {
+            tracing::error!(%error, "shutting down: a stop could not be waited for");
+        }
         tracing::info!("shutting down");
         cancel.shutdown();
         signal.send_replace(true);
@@ -1256,11 +1336,11 @@ async fn erasures(
 }
 
 async fn purge(cli: &Cli, table: &str, confirm: &str) -> Result<()> {
-    let catalog = open(cli).await?;
-    let [store] = selected(&catalog, Some(table))?[..] else {
-        unreachable!("a named selection is exactly one table")
-    };
-    store.admin().purge_table(confirm).await?;
+    Settings::from_path(&cli.config)?
+        .connect()
+        .await?
+        .purge_table(table, confirm)
+        .await?;
     println!("{table}: destroyed");
     Ok(())
 }

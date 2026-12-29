@@ -753,15 +753,15 @@ async fn a_sweep_needs_no_session_at_all_so_a_restricted_view_cannot_skew_it() {
 fn gas_reading_at(from: Timestamp, subject: Option<&str>) -> StoredSeries {
     let interval = metering::series::interval::MeterInterval::new(
         from,
-        from + SignedDuration::from_mins(15),
+        from + SignedDuration::from_hours(1),
         rust_decimal::Decimal::new(42, 0),
         metering::QualityFlag::Measured,
     )
     .expect("a non-empty interval")
-    .with_obis("7-1:99.33.0".parse().unwrap());
+    .with_obis("7-20:99.33.17".parse().unwrap());
     let series = MeasurementSeries::new(
         "11111111115".parse().unwrap(),
-        "7-1:99.33.0".parse().ok(),
+        "7-20:99.33.17".parse().ok(),
         vec![interval],
         MeasurementSource::ManualEntry {
             operator_id: "test".to_string(),

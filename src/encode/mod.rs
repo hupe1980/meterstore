@@ -64,31 +64,34 @@ impl StoredSeries {
     /// A series of the default commodity (electricity, kWh) with no
     /// deployment-specific columns.
     ///
-    /// Defaulting to Strom is safe rather than convenient: gas and water are
-    /// reached through [`of`](Self::of), and a caller who sets the Sparte but
-    /// forgets the unit is caught at write time rather than storing a volume
-    /// labelled as energy.
+    /// Gas and water are reached through [`of`](Self::of).
     pub fn new(series: MeasurementSeries, version: ScopedVersion, recorded_at: Timestamp) -> Self {
         Self::of(Sparte::Strom, series, version, recorded_at)
     }
 
-    /// A series of a named commodity, in that commodity's **billing** unit.
+    /// A series of a named commodity, in the unit its OBIS code names.
     ///
-    /// Billing rather than measured, because that is the unit a stored series
-    /// almost always holds: gas arrives as m³ and is converted at ingest, which
-    /// is `metering`'s job and has happened by the time a series reaches storage.
-    /// A deployment archiving unconverted Betriebsvolumen says so with
-    /// [`in_unit`](Self::in_unit).
+    /// kWh for active energy, kvarh for reactive, kW for a maximum, m³ for a gas
+    /// volume. Gas converted to energy has a code of its own, `7-20:99.33.17` with
+    /// the Abrechnungsbrennwert \[Codeliste 2.5c § 2.3\]; a write that labels a
+    /// volume code kWh is refused. A code that names no unit, or a series with no
+    /// code, gets the commodity's billing unit;
+    /// [`in_unit`](Self::in_unit) states another.
     pub fn of(
         sparte: Sparte,
         series: MeasurementSeries,
         version: ScopedVersion,
         recorded_at: Timestamp,
     ) -> Self {
+        let code = series
+            .intervals
+            .first()
+            .and_then(MeterInterval::obis)
+            .or(series.obis_code);
         Self {
             series,
             sparte,
-            unit: sparte.billing_unit(),
+            unit: default_unit(sparte, code.as_ref()),
             version,
             recorded_at,
             extra: BTreeMap::new(),
@@ -166,8 +169,7 @@ pub struct StoredReadings {
 impl StoredReadings {
     /// A Zählerstandsgang for one register of one measuring point.
     ///
-    /// Defaults to the commodity's **billing** unit, for the same reason
-    /// [`StoredSeries::of`] does.
+    /// The unit defaults as [`StoredSeries::of`] describes.
     pub fn new(
         malo_id: MaloId,
         obis_code: ObisCode,
@@ -186,7 +188,7 @@ impl StoredReadings {
             source,
             provenance: Vec::new(),
             sparte,
-            unit: sparte.billing_unit(),
+            unit: default_unit(sparte, Some(&obis_code)),
             version,
             recorded_at,
             extra: BTreeMap::new(),
@@ -225,30 +227,73 @@ impl StoredReadings {
     }
 }
 
-/// Reject a unit the commodity cannot be expressed in.
+/// The unit a delivery is in when the caller names none; see
+/// [`StoredSeries::of`].
+fn default_unit(sparte: Sparte, code: Option<&ObisCode>) -> Unit {
+    code.and_then(ObisCode::unit)
+        .unwrap_or_else(|| sparte.billing_unit())
+}
+
+/// Whether the commodity can be expressed in `unit`: what its register advances
+/// in ([`Sparte::measured_unit`]) or what it settles in
+/// ([`Sparte::billing_unit`]). They differ only for gas, metered in m³ and billed
+/// in kWh.
+fn sparte_admits(sparte: Sparte, unit: Unit) -> bool {
+    unit == sparte.measured_unit() || unit == sparte.billing_unit()
+}
+
+/// Reject a commodity or a unit the values of `code` cannot be in.
 ///
-/// A Sparte admits exactly two: what its register advances in
-/// ([`Sparte::measured_unit`]) and what it settles in
-/// ([`Sparte::billing_unit`]). For Strom, Wärme and Wasser those coincide, so
-/// there is one; only gas has both, being metered in m³ and billed in kWh.
+/// Reactive energy is kvarh and a maximum is kW. Either labelled `KWH` sums
+/// straight into an energy total, with nothing to notice it. So does a gas
+/// volume labelled `KWH`: `metering` reads a value's unit from its code, and a
+/// converted series has a code of its own, `7-20:99.33.17` with the
+/// Abrechnungsbrennwert \[Codeliste 2.5c § 2.3\]. Both halves are checked
+/// because neither is enough: electricity and heat share kWh, and gas is counted
+/// in m³ and in kWh.
 ///
-/// This is the check that makes [`col::UNIT`] worth reading. Without it the
-/// column records whatever the caller believed, and a water series labelled `KWH`
-/// would sum straight into an electricity total with nothing to notice it. The
-/// rule itself lives in `metering` — this only enforces it.
-fn check_unit(sparte: Sparte, unit: Unit, malo_id: &MaloId) -> Result<()> {
-    if unit == sparte.measured_unit() || unit == sparte.billing_unit() {
+/// A code that names neither leaves it to the commodity. The rules themselves
+/// live in `metering` — this only enforces them.
+fn check_unit(sparte: Sparte, unit: Unit, malo_id: &MaloId, code: &ObisCode) -> Result<()> {
+    if let Some(named) = code.sparte()
+        && named != sparte
+    {
+        return Err(Error::encode(
+            col::SPARTE,
+            format!(
+                "{malo_id}: {code} is a {named} code, so its values cannot be stored as {sparte}"
+            ),
+        ));
+    }
+    match code.unit() {
+        Some(named) if named == unit => Ok(()),
+        Some(named) => Err(Error::encode(
+            col::UNIT,
+            format!("{malo_id}: {code} holds {named}, so its values cannot be stored as {unit}"),
+        )),
+        None if sparte_admits(sparte, unit) => Ok(()),
+        None => Err(Error::encode(
+            col::UNIT,
+            format!(
+                "{malo_id}: {sparte} is measured in {} and billed in {}, so it cannot be \
+                 stored as {unit}",
+                sparte.measured_unit(),
+                sparte.billing_unit(),
+            ),
+        )),
+    }
+}
+
+/// The read side of [`check_unit`]: refuse a row neither its code nor its
+/// commodity accounts for.
+///
+/// Wider than the write rule, because history is not rewritten: a row whose unit
+/// fits its commodity or its code is handed back with the labels it carries.
+fn check_stored_unit(sparte: Sparte, unit: Unit, malo_id: &MaloId, code: &ObisCode) -> Result<()> {
+    if sparte_admits(sparte, unit) || code.unit() == Some(unit) {
         return Ok(());
     }
-    Err(Error::encode(
-        col::UNIT,
-        format!(
-            "{malo_id}: {sparte} is measured in {} and billed in {}, so it cannot be \
-             stored as {unit}",
-            sparte.measured_unit(),
-            sparte.billing_unit(),
-        ),
-    ))
+    check_unit(sparte, unit, malo_id, code)
 }
 
 /// Parse a stored `malo_id` back into the domain type.
@@ -733,7 +778,21 @@ fn resolve_extra(
 /// Canonicalising rather than merely accepting, because a checked column may be
 /// an identity column — one identifier in two spellings would be two merge keys,
 /// the failure [`canonical_obis`](crate::canonical_obis) prevents for OBIS.
+///
+/// A [`coded_column`](crate::config::coded_column)'s vocabulary is enforced here
+/// too. PostgreSQL's `CHECK` covers the hot tier only, and a delivery below the
+/// watermark never reaches PostgreSQL.
 pub(crate) fn check_declared_value(field: &Field, value: ScalarValue) -> Result<ScalarValue> {
+    if let (Some(allowed), ScalarValue::Utf8(Some(text))) = (
+        field.metadata().get(crate::config::CHECK_VALUES_KEY),
+        &value,
+    ) && !allowed.split(',').any(|code| code == text)
+    {
+        return Err(Error::encode(
+            field.name(),
+            format!("{text:?} is not one of the declared codes [{allowed}]"),
+        ));
+    }
     let Some(code) = crate::config::declared_value_check(field) else {
         return Ok(value);
     };
@@ -804,6 +863,37 @@ fn check_scope(version: &ScopedVersion, at: Timestamp, sparte: Sparte) -> Result
     ))
 }
 
+/// Refuse an interval whose span is not the grid its series declares.
+///
+/// Completeness counts a series against its declared grid and a typed read builds
+/// its `metering::Series` on it: a month stored as `PT15M` reports 2 879 missing
+/// quarter-hours and cannot be read back. The grid is often not the caller's own
+/// statement but the OBIS code's default, so the message says how to state it.
+///
+/// `P1D` and longer have no fixed length and are not checked.
+fn check_span(series: &MeasurementSeries, interval: &MeterInterval) -> Result<()> {
+    let Some(resolution) = series.resolution else {
+        return Ok(());
+    };
+    let Some(seconds) = resolution.fixed_seconds() else {
+        return Ok(());
+    };
+    let span = interval.to() - interval.from();
+    if span == jiff::SignedDuration::from_secs(i64::from(seconds)) {
+        return Ok(());
+    }
+    Err(Error::encode(
+        col::RESOLUTION,
+        format!(
+            "{}: the value at {} covers {span}, and its series is on the {resolution} grid. \
+             State the delivery's own grid with MeasurementSeries::with_resolution, or set \
+             `resolution` to None for one that has none",
+            series.malo_id,
+            interval.from(),
+        ),
+    ))
+}
+
 /// Encode interval series with the deployment's declared extra columns.
 ///
 /// A **non-nullable** declared column must have a value on every delivery: those
@@ -836,7 +926,6 @@ fn to_record_batch_at_scale(
     let mut columns = RowColumns::with_extra(extra);
 
     for s in stored {
-        check_unit(s.sparte, s.unit, &s.series.malo_id)?;
         let (kind, detail) = encode_source(&s.series.source)?;
         // A delivery with no values contributes no rows, so it has nothing to
         // label. Resolving the declared columns for it would fail a batch on a
@@ -865,6 +954,8 @@ fn to_record_batch_at_scale(
 
         for interval in &s.series.intervals {
             check_scope(&s.version, interval.from(), s.sparte)?;
+            let code = obis_for(&s.series, interval)?;
+            check_unit(s.sparte, s.unit, &s.series.malo_id, &code)?;
             let from = schema::micros(interval.from());
             let to = schema::micros(interval.to());
             if to <= from {
@@ -873,10 +964,11 @@ fn to_record_batch_at_scale(
                     "an interval must cover at least one stored microsecond",
                 ));
             }
+            check_span(&s.series, interval)?;
 
             columns.push(
                 &fields,
-                obis_for(&s.series, interval)?.to_string(),
+                code.to_string(),
                 from,
                 Some(to),
                 to_scaled_i128(interval.value(), value_scale)?,
@@ -940,7 +1032,6 @@ fn readings_to_record_batch_at_scale(
     let mut columns = RowColumns::with_extra(extra);
 
     for s in stored {
-        check_unit(s.sparte, s.unit, &s.malo_id)?;
         let (kind, detail) = encode_source(&s.source)?;
         // A delivery with no values contributes no rows, so it has nothing to
         // label. Resolving the declared columns for it would fail a batch on a
@@ -967,6 +1058,8 @@ fn readings_to_record_batch_at_scale(
 
         for reading in &s.readings {
             check_scope(&s.version, reading.at, s.sparte)?;
+            let code = reading.obis_code.unwrap_or(s.obis_code);
+            check_unit(s.sparte, s.unit, &s.malo_id, &code)?;
             columns.push(
                 &fields,
                 // A reading may name its own register; the delivery's is the
@@ -1194,10 +1287,8 @@ pub fn from_record_batch(batch: &RecordBatch) -> Result<Vec<StoredSeries>> {
                 true => None,
                 false => Some(decode_melo(melo.value(i))?),
             };
-            // The same rule as on the write path. A row that reached storage
-            // before the check existed, or through a writer that bypassed it,
-            // must not be handed back as if its dimension were sound.
-            check_unit(sparte, unit, &malo_id)?;
+            let code: ObisCode = decode_code(col::OBIS_CODE, obis.value(i))?;
+            check_stored_unit(sparte, unit, &malo_id, &code)?;
 
             out.push(StoredSeries {
                 extra,
@@ -1211,7 +1302,7 @@ pub fn from_record_batch(batch: &RecordBatch) -> Result<Vec<StoredSeries>> {
                     // was `.parse().ok()`, which turned a malformed key into a
                     // series carrying no channel at all — silently, and only on
                     // the half of the pair a reader is least likely to check.
-                    obis_code: Some(decode_code(col::OBIS_CODE, obis.value(i))?),
+                    obis_code: Some(code),
                     resolution: res,
                     source,
                     intervals: Vec::new(),
@@ -1354,7 +1445,8 @@ pub fn readings_from_record_batch(batch: &RecordBatch) -> Result<Vec<StoredReadi
             let sparte: Sparte = decode_code(col::SPARTE, sparte.value(i))?;
             let unit: Unit = decode_code(col::UNIT, unit.value(i))?;
             let malo_id = decode_malo(malo.value(i))?;
-            check_unit(sparte, unit, &malo_id)?;
+            let code: ObisCode = decode_code(col::OBIS_CODE, obis.value(i))?;
+            check_stored_unit(sparte, unit, &malo_id, &code)?;
 
             out.push(StoredReadings {
                 malo_id,
@@ -1362,7 +1454,7 @@ pub fn readings_from_record_batch(batch: &RecordBatch) -> Result<Vec<StoredReadi
                     true => None,
                     false => Some(decode_melo(melo.value(i))?),
                 },
-                obis_code: decode_code(col::OBIS_CODE, obis.value(i))?,
+                obis_code: code,
                 readings: Vec::new(),
                 cadence,
                 source,
@@ -1458,6 +1550,23 @@ pub fn extra_field(name: &str, ty: crate::arrow::datatypes::DataType) -> Field {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PostgreSQL's `CHECK` guards the hot tier only; a delivery below the
+    /// watermark goes to Iceberg, where a code outside the set is permanent.
+    #[test]
+    fn a_coded_columns_vocabulary_is_checked_at_encode() {
+        let field = crate::config::coded_column("ingest_source", &["MSCONS", "SMGW"], true);
+        let text = |s: &str| ScalarValue::Utf8(Some(s.to_string()));
+        assert_eq!(
+            check_declared_value(&field, text("SMGW")).unwrap(),
+            text("SMGW")
+        );
+        assert!(check_declared_value(&field, ScalarValue::Utf8(None)).is_ok());
+        for wrong in ["BOGUS", "mscons", "MSCONS,SMGW", ""] {
+            let err = check_declared_value(&field, text(wrong)).unwrap_err();
+            assert!(err.to_string().contains("ingest_source"), "{err}");
+        }
+    }
     use crate::arrow::datatypes::DataType;
     use crate::config::ValueCheck;
     use crate::ts;
@@ -1596,6 +1705,31 @@ mod tests {
                 Version::new(20_260_727_000_001).unwrap(),
             ),
             recorded_at: ts("2026-07-27T10:00Z"),
+        }
+    }
+
+    #[test]
+    fn an_interval_off_its_declared_grid_is_refused() {
+        // Stored, it would be counted as one quarter-hour of 2 880 and could not
+        // be read back as a series.
+        let june = MeterInterval::new(
+            ts("2026-05-31T22:00Z"),
+            ts("2026-06-30T22:00Z"),
+            Decimal::new(310, 0),
+            QualityFlag::Measured,
+        )
+        .unwrap();
+        let mut month = series(vec![june]);
+        let err = to_record_batch(&[month.clone()]).unwrap_err().to_string();
+        assert!(
+            err.contains("PT15M") && err.contains("with_resolution"),
+            "{err}"
+        );
+
+        // A calendar grid has no fixed length, and a series may declare none.
+        for grid in [Some(Resolution::Month), None] {
+            month.series.resolution = grid;
+            to_record_batch(&[month.clone()]).unwrap_or_else(|e| panic!("{grid:?}: {e}"));
         }
     }
 
@@ -1823,9 +1957,11 @@ mod tests {
     fn interval_must_span_at_least_one_stored_microsecond() {
         let start = ts("2026-07-20T00:00Z");
         let interval = |end| {
-            series(vec![
+            let mut s = series(vec![
                 MeterInterval::new(start, end, Decimal::ONE, QualityFlag::Measured).unwrap(),
-            ])
+            ]);
+            s.series.resolution = None;
+            s
         };
         let error = to_record_batch(&[interval(start + jiff::SignedDuration::from_nanos(999))])
             .unwrap_err();
@@ -2004,7 +2140,9 @@ mod tests {
         .expect("a non-empty interval")
         .with_obis("1-0:1.8.0".parse().unwrap());
 
-        let batch = to_record_batch(&[series(vec![odd.clone()])]).unwrap();
+        let mut irregular = series(vec![odd.clone()]);
+        irregular.series.resolution = None;
+        let batch = to_record_batch(&[irregular]).unwrap();
         let out = from_record_batch(&batch).unwrap();
 
         assert_eq!(out[0].series.intervals[0].from(), odd.from());
@@ -2946,6 +3084,24 @@ mod tests {
             .collect()
     }
 
+    /// Make a series one of `sparte`, in its billing unit and under a code of it.
+    fn relabel(stored: &mut StoredSeries, sparte: Sparte) {
+        let code: ObisCode = match sparte {
+            Sparte::Gas => "7-20:99.33.17",
+            Sparte::Waerme => "6-0:1.0.0",
+            Sparte::Wasser => "8-0:1.0.0",
+            _ => "1-0:1.8.0",
+        }
+        .parse()
+        .unwrap();
+        stored.sparte = sparte;
+        stored.unit = sparte.billing_unit();
+        stored.series.obis_code = Some(code);
+        for interval in &mut stored.series.intervals {
+            *interval = interval.clone().with_obis(code);
+        }
+    }
+
     #[test]
     fn the_stored_balancing_day_is_the_calendars_answer_for_every_row() {
         // The answer to the one real objection to storing a derived value: it
@@ -2962,8 +3118,7 @@ mod tests {
 
         for sparte in [Sparte::Strom, Sparte::Gas, Sparte::Waerme, Sparte::Wasser] {
             let mut s = series(intervals.clone());
-            s.sparte = sparte;
-            s.unit = sparte.billing_unit();
+            relabel(&mut s, sparte);
             // October, so the scope the encoder demands is October's.
             s.version = ScopedVersion::new(
                 scope_for(intervals[0].from()),
@@ -2996,8 +3151,7 @@ mod tests {
             quarter(before, "1.0", QualityFlag::Measured),
             quarter(after, "2.0", QualityFlag::Measured),
         ]);
-        s.sparte = Sparte::Gas;
-        s.unit = Sparte::Gas.billing_unit();
+        relabel(&mut s, Sparte::Gas);
 
         let batch = to_record_batch(&[s]).unwrap();
         assert_eq!(
@@ -3020,5 +3174,55 @@ mod tests {
         assert_eq!(batch.num_rows(), 0);
         assert_eq!(batch.schema(), schema::storage_schema(&[]));
         assert!(from_record_batch(&batch).unwrap().is_empty());
+    }
+
+    /// The OBIS code says what a register counts. kvarh or kW stored as `KWH`
+    /// sums into an energy total, and no later check can tell.
+    #[test]
+    fn a_unit_the_code_does_not_name_is_refused() {
+        let malo = "11111111115".parse().unwrap();
+        let admits = |sparte, unit, code: &str| {
+            let code: ObisCode = code.parse().unwrap();
+            check_unit(sparte, unit, &malo, &code).is_ok()
+        };
+        for (sparte, unit, code) in [
+            (Sparte::Strom, Unit::KiloWattHour, "1-0:1.8.0"),
+            (Sparte::Strom, Unit::KiloVarHour, "1-0:3.8.0"),
+            (Sparte::Strom, Unit::KiloWatt, "1-0:1.6.0"),
+            // A gas volume, and the hourly energy converted from one.
+            (Sparte::Gas, Unit::CubicMetre, "7-0:3.0.0"),
+            (Sparte::Gas, Unit::KiloWattHour, "7-20:99.33.17"),
+        ] {
+            assert!(admits(sparte, unit, code), "{code} in {unit}");
+        }
+        for (sparte, unit, code) in [
+            (Sparte::Strom, Unit::KiloWattHour, "1-0:3.8.0"),
+            (Sparte::Strom, Unit::KiloWattHour, "1-0:1.6.0"),
+            (Sparte::Strom, Unit::KiloVarHour, "1-0:1.8.0"),
+            (Sparte::Wasser, Unit::KiloWattHour, "8-0:1.0.0"),
+            (Sparte::Gas, Unit::KiloWattHour, "7-0:3.0.0"),
+            (Sparte::Gas, Unit::CubicMetre, "7-20:99.33.17"),
+            // The unit is the code's, the commodity is not.
+            (Sparte::Gas, Unit::KiloVarHour, "1-0:3.8.0"),
+            (Sparte::Waerme, Unit::KiloWattHour, "1-0:1.29.0"),
+        ] {
+            assert!(!admits(sparte, unit, code), "{code} in {unit}");
+        }
+        // Unnamed, the unit is the code's own.
+        let reactive: ObisCode = "1-0:3.8.0".parse().unwrap();
+        assert_eq!(
+            default_unit(Sparte::Strom, Some(&reactive)),
+            Unit::KiloVarHour
+        );
+        let volume: ObisCode = "7-0:3.0.0".parse().unwrap();
+        assert_eq!(default_unit(Sparte::Gas, Some(&volume)), Unit::CubicMetre);
+        // A stored row keeps the labels it was written with.
+        for (sparte, unit, code) in [
+            (Sparte::Strom, Unit::KiloWattHour, reactive),
+            (Sparte::Gas, Unit::KiloWattHour, volume),
+            (Sparte::Gas, Unit::KiloVarHour, reactive),
+        ] {
+            check_stored_unit(sparte, unit, &malo, &code).unwrap();
+        }
     }
 }

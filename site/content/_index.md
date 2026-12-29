@@ -5,6 +5,14 @@ template = "index.html"
 sort_by = "weight"
 +++
 
+## What is MeterStore for?
+
+Storing and settling interval and register readings of electricity, gas, heat and
+water in the German market. It keeps every MSCONS correction version, counts gaps
+by the DST-aware calendar and the Gastag, and reproduces a past settlement. It
+runs inside your Rust application or as a command-line tool.
+[Get started](@/docs/getting-started.md)
+
 ## How does one SQL query read both tiers?
 
 MeterStore splits the time range at the watermark. The `readings` view resolves
@@ -48,8 +56,9 @@ the substitute directly above what it replaced. [Publish substitutes](@/docs/wri
 ## Which write failures should I retry?
 
 Those for which `err.is_retryable()` is true: a declined lock, a serialization
-conflict, a lost connection. Repeating a write is safe even when its outcome is
-unknown, because rows already stored insert nothing and run no statement again.
+conflict, a lost connection. Repeating a write at the same version is safe even
+when its outcome is unknown, because rows already stored insert nothing and run
+no statement again.
 A refused delivery or a refused application statement (`StatementFailed`) fails
 the same way every time. [Errors and retries](@/docs/operations.md#errors-and-which-to-retry)
 
@@ -66,7 +75,5 @@ caller's tenant. CSV works the same way. [Export a location](@/docs/querying.md#
 
 ## How do I keep tenant erasure histories separate?
 
-Set `privacy.registry_namespace` per tenant in shared PostgreSQL tables.
-A dedicated schema can use the default namespace. Preview eligible mappings
-with `meterstore retention-preview --years 3`. Expiry leaves the location
-identifier in each reading. [Configure tenant privacy](@/docs/privacy.md#tenants-sharing-a-registry)
+Set `privacy.registry_namespace` per tenant in shared PostgreSQL tables. Each
+namespace has its own mappings, suppressions and audit trail. [Configure tenant privacy](@/docs/privacy.md#tenants-sharing-a-registry)

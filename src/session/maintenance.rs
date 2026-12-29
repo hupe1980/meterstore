@@ -502,7 +502,13 @@ impl Maintenance {
         // it — the invariant is worth checking from wherever it is noticed.
         // Before expiry, which could otherwise remove the snapshot an intent
         // is decided against.
-        let intents_resolved = store.resolve_intents().await?;
+        let (intents_resolved, unsettled) = match store.resolve_intents().await {
+            Ok(settled) => (settled, None),
+            Err(error) => {
+                warn!(table = store.table(), %error, "cold corrections are not settled");
+                (0, Some(format!("cold corrections not settled: {error}")))
+            }
+        };
         if intents_resolved > 0 {
             warn!(
                 table = store.table(),
@@ -512,10 +518,12 @@ impl Maintenance {
 
         let contended = archival.iter().all(|o| o.lease_contended);
         let snapshots_expired = match self.expire_snapshots && !contended {
-            true => store.admin().expire_snapshots(now).await?,
-            false => 0,
+            true => store.admin().expire_snapshots(now).await,
+            false => Ok(0),
         };
 
+        // Read before a failed expiry is reported: rows in the wrong tier are the
+        // one condition worth paging for, and housekeeping must not hide them.
         let status = store.admin().status(now).await?;
         let invariant_violations = status.invariant_violations.max(0) as u64;
         if invariant_violations > 0 {
@@ -525,13 +533,23 @@ impl Maintenance {
             );
         }
 
+        let (snapshots_expired, unexpired) = match snapshots_expired {
+            Ok(expired) => (expired, None),
+            Err(error) => {
+                warn!(table = store.table(), %error, "snapshot expiry failed");
+                (0, Some(format!("snapshot expiry: {error}")))
+            }
+        };
+        let failures: Vec<String> = unsettled.into_iter().chain(unexpired).collect();
+        let failure = (!failures.is_empty()).then(|| failures.join("; "));
+
         Ok(TableMaintenance {
             table: store.table().to_string(),
             archival,
             snapshots_expired,
             invariant_violations,
             intents_resolved,
-            failure: None,
+            failure,
         })
     }
 

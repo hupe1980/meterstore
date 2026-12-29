@@ -2,6 +2,9 @@
 title = "Operations"
 description = "Schedule archival, monitor watermark lag, diagnose failures and rehearse recovery of PostgreSQL and Iceberg data."
 weight = 8
+
+[extra]
+seo_title = "Operations: scheduling, locks, metrics and recovery"
 +++
 
 ## Scheduling
@@ -52,6 +55,17 @@ for table in outcome.unhealthy() {
 }
 ```
 
+**A failing table does not end the cycle.** It becomes a row with a `failure` and
+the rest are still maintained, so one quarantined schema or unreachable catalogue
+does not freeze archival everywhere. `healthy()` is false while any table failed.
+
+**The clock is a parameter.** Every archival, maintenance and status call takes
+`now`; `Maintenance::spawn` and the CLI read the process clock once per cycle.
+Routing reads no clock — it routes on `from` — so wall time decides only *when* a
+window becomes eligible, and one thing more: a reader pin's expiry is stamped from
+the **process** clock and expired against the **database's** `now()`, so a process
+running behind the database shortens every pin by the skew.
+
 ### The retention sweep {#the-retention-sweep}
 
 Preview the eligible mappings with `meterstore retention-preview --years 3`.
@@ -67,17 +81,6 @@ Expiry removes live registry mappings in batches. A database failure appears
 in `outcome.failures()` as `<retention>`. Inspect `outcome.mapping_expiry` for
 a successful sweep and `outcome.mappings_expired()` for the count.
 [Calendar boundaries and retained identifiers](@/docs/privacy.md#the-duty-on-a-clock).
-
-**A failing table does not end the cycle.** It becomes a row with a `failure` and
-the rest are still maintained, so one quarantined schema or unreachable catalogue
-does not freeze archival everywhere. `healthy()` is false while any table failed.
-
-**The clock is a parameter.** Every archival, maintenance and status call takes
-`now`; `Maintenance::spawn` and the CLI read the process clock once per cycle.
-Routing reads no clock — it routes on `from` — so wall time decides only *when* a
-window becomes eligible, and one thing more: a reader pin's expiry is stamped from
-the **process** clock and expired against the **database's** `now()`, so a process
-running behind the database shortens every pin by the skew.
 
 ## Locks, and why DDL gives up {#locks-and-why-ddl-gives-up}
 
@@ -129,7 +132,9 @@ alert on `meterstore.archival.failures` beside it.
 are worth retrying; a refused delivery, an invalid configuration and a statement
 that will not plan are not. Repeating a write is safe after any retryable error,
 even when its outcome is unknown: a write whose rows are already stored inserts
-nothing and runs no application statement. The store retries serialization
+nothing and runs no application statement. That holds for the **same version**: a
+delivery versioned by its receipt has to be repeated with the
+[same receipt](@/docs/writing.md#arrival). The store retries serialization
 failures itself before `ConcurrentWrite` reaches you.
 
 | Error | Retryable | What it means |
@@ -140,6 +145,7 @@ failures itself before `ConcurrentWrite` reaches you.
 | `Storage` | yes | The backend failed — a connection, a timeout, a full disk. On a write the outcome may be unknown; repeating it is safe |
 | `StatementFailed` | no | An application statement passed to a `*_with` write was refused — its constraint, a `RAISE`. Nothing was written; the statement or its values have to change |
 | `BoundaryMoved` | yes | A write, read or empty archival reservation met the tiering boundary mid-move. A fresh plan, or the same delivery again, sees where it now is |
+| `CorrectionUnsettled` | yes | An erasure found a cold correction whose application rows name the subject and are not settled. Nothing was erased. If it persists after a maintenance cycle, the cycle's `failure` names what holds it up |
 | `AlreadyArchived` | no | Another archiver committed this window first. The archiver reports it as a contended run, not a failure |
 | `DataFusion` | *depends* | The engine's own errors: a statement that will not plan is not retried, a warehouse that could not be reached is |
 | `IntegrityViolation` | no | The store refused a delivery. The delivery has to change |
@@ -147,7 +153,7 @@ failures itself before `ConcurrentWrite` reaches you.
 | `Quarantined` | no | An incompatible schema change. An operator has to resolve it |
 
 `IntegrityViolation` means the store **stopped** something from becoming true — an
-overlapping delivery, two network operators for one reading, a value restated
+overlapping delivery, two operators for one reading, a value restated
 under an existing version; the producer acts. `InvariantViolated` means something
 already is true that should not be; an operator acts. Do not page on the first.
 
@@ -331,8 +337,16 @@ Left out, the tool assumes Iceberg's 512 MiB default, reads a 40 MB daily file a
 the portfolio (roughly 40 MB a day at 100 k measuring points); an archival run
 reports the bytes per file it wrote while nothing is declared.
 
-MeterStore removes its own orphan files only when the catalogue **refused** the
-commit; files from a commit with an unknown outcome stay (see the failure matrix).
+MeterStore removes its own files when a write fails part-way or the catalogue
+**refuses** the commit; files from a commit with an unknown outcome stay (see the
+failure matrix).
+
+### Catalogues that maintain tables {#catalogues-that-maintain-tables}
+
+| Catalogue | By default | What to do for the readings table |
+|---|---|---|
+| **AWS S3 Tables** | [Compacts every table](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance.html) and manages its snapshots, keeping 120 hours | Set `icebergCompaction` and `icebergSnapshotManagement` to `disabled` with `PutTableMaintenanceConfiguration`. S3 Tables does not apply the retention MeterStore publishes in `history.expire.*` |
+| **Lakekeeper** | [Expires no snapshots](https://docs.lakekeeper.io/docs/latest/table-maintenance/); a warehouse can turn it on | Leave it off, or set `lakekeeper.history.expire.enabled` to `false` on the table. Its expiry does not [re-stamp the boundary](#snapshot-expiry) first |
 
 ## Snapshot expiry
 
@@ -393,32 +407,19 @@ invariant violation rather than being dropped.
 
 ## Settlement rehearsal
 
-Run `just rehearse` from the checkout with Docker available. The command uses
-synthetic data, PostgreSQL and a local warehouse. A failed assertion produces
-a nonzero exit. The test runner handles fixture teardown.
-
-The command also exercises the hot pool, SQL catalogue and HTTPS REST
-catalogue with a disposable trust root. It checks PostgreSQL sessions on
-the server and rejects expired, untrusted and wrong-name certificates.
-Run a separate live check against your deployment to verify its trust chain.
+`just rehearse`, from a checkout with Docker, runs a settlement on synthetic data:
+a replay, a correction after archival, a pinned snapshot beside a knowledge cut,
+both registry layouts, a lost lease, and TLS against a disposable certificate
+authority. A failed assertion exits nonzero, and it prints one JSON document per
+tenant.
 
 | Tenant | Earlier cut | Current | Raw versions | Missing slot |
 |---|---:|---:|---:|---|
 | north | 10 | 12 | 2 | 00:15 UTC |
 | south | 30 | 30 | 1 | 00:15 UTC |
 
-The first slot begins at 00:00 UTC on 20 July 2026. A retry contributes no
-additional version. The north correction arrives after archival. The test
-compares a pinned snapshot and a knowledge cut, checks scoped results after
-unlinking and prints JSON with a snapshot ID per tenant. A north result of
-42 signals an unscoped read. A total of 42 across both tenants still leaves
-half the period missing.
-
-For an edmd deployment, select the tenant's owned PostgreSQL schema on every
-connection and keep the registry namespace at `default`. For shared registry
-tables select a stable `privacy.registry_namespace` from trusted configuration.
-The exercise tests both registry layouts and scoped measurement reads.
-Repeat the checks with the actual service's credentials before deployment.
+A north result of 42 is an unscoped read. The rehearsal does not check your
+deployment's credentials, certificates or backups; repeat the checks against it.
 
 ## Recovering an empty publication
 
@@ -454,5 +455,3 @@ confirmed delivery against the deployment's recovery objectives.
 
 Record each finding. A known mismatch takes precedence over unavailable
 evidence. Never restamp a boundary or replay an erased mapping as a repair.
-The rehearsal injects faults in disposable copies. It cannot certify the
-deployment's backup chain or recovery time.

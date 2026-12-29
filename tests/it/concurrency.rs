@@ -610,3 +610,160 @@ async fn two_replicas_racing_to_archive_leave_the_range_exact() {
     // the race is real rather than two archivers politely taking turns.
     println!("two-replica race: {archived} archived, {contended} contended");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replicas_starting_together_create_the_tables_once() {
+    // Every replica runs `create_tables` on start and writes at once, so the
+    // first start of a deployment has all of them creating the same relations
+    // and the same extension.
+    use meterstore::tiering::HotStore;
+
+    let url = meterstore::testkit::postgres::fresh_database()
+        .await
+        .expect("postgres");
+    let start = Arc::new(tokio::sync::Barrier::new(8));
+    let replicas: Vec<_> = (0..8)
+        .map(|i| {
+            let (url, start) = (url.clone(), Arc::clone(&start));
+            tokio::spawn(async move {
+                let database = meterstore::Database::connect(&url).await.expect("connect");
+                let hot = meterstore::PostgresHot::new(database);
+                start.wait().await;
+                // Two tables, so neither the names nor the table lock serialise
+                // the extension.
+                let table = if i % 2 == 0 { "readings" } else { "registers" };
+                hot.create_table(table).await?;
+                hot.ensure_partitions(
+                    table,
+                    START,
+                    START + SignedDuration::from_hours(24),
+                    SignedDuration::from_hours(24),
+                )
+                .await
+            })
+        })
+        .collect();
+    for replica in replicas {
+        replica
+            .await
+            .expect("join")
+            .expect("a replica failed to start");
+    }
+}
+
+#[tokio::test]
+async fn a_replica_outwaits_a_slow_peer_creating_the_tables() {
+    // Waiting for another creator blocks no reader and no writer, so the DDL
+    // lock timeout does not bound it: a short one would refuse the start of
+    // every replica but the first on a slow database.
+    let url = meterstore::testkit::postgres::fresh_database()
+        .await
+        .expect("postgres");
+    let pool = crate::fixture_pool(&url);
+    // An uncommitted relation of the same name holds the first creator up.
+    let mut open = pool.acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN; CREATE TABLE meterstore_reclaimed (x INT)")
+        .execute(&mut *open)
+        .await
+        .unwrap();
+    let creator = |table: &'static str, timeout| {
+        let url = url.clone();
+        tokio::spawn(async move {
+            let database = meterstore::Database::connect(&url).await.expect("connect");
+            meterstore::PostgresHot::new(database)
+                .ddl_lock_timeout(timeout)
+                .create_table(table)
+                .await
+        })
+    };
+    let slow = creator("readings", SignedDuration::from_secs(30));
+    let advisory = |granted: bool| {
+        let pool = pool.clone();
+        async move {
+            let query = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+                         AND granted = $1 AND database = \
+                         (SELECT oid FROM pg_database WHERE datname = current_database())";
+            for _ in 0..200 {
+                let n: i64 = sqlx::query_scalar(query)
+                    .bind(granted)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                if n > 0 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("no advisory lock with granted = {granted}");
+        }
+    };
+    advisory(true).await;
+    let waiting = creator("registers", SignedDuration::from_millis(100));
+    advisory(false).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    sqlx::raw_sql("ROLLBACK").execute(&mut *open).await.unwrap();
+
+    slow.await.unwrap().expect("the first creator");
+    waiting.await.unwrap().expect("the one that waited for it");
+}
+
+#[tokio::test]
+async fn creating_existing_tables_waits_for_no_open_query() {
+    // `create_tables` runs on every start. A start must not need a lock that a
+    // running query or an open write holds when there is nothing to create.
+    let (harness, _store) = seeded().await;
+    let pool = crate::fixture_pool(harness.url());
+    let mut open = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *open).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"LOCK TABLE "{}" IN ROW EXCLUSIVE MODE"#,
+        harness.config().name()
+    )))
+    .execute(&mut *open)
+    .await
+    .unwrap();
+    let config = TableConfig::new(harness.config().name())
+        .settlement_lag(SignedDuration::from_hours(24))
+        .build()
+        .unwrap();
+    meterstore::tiering::HotStore::create_tables(harness.hot().as_ref(), &config)
+        .await
+        .expect("nothing to create");
+    open.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_the_cold_append_lease_holds_no_connection() {
+    // Whoever holds the lease needs a second connection to finish. Waiters that
+    // each kept one would drain the pool and time out together with the holder.
+    use meterstore::tiering::HotStore;
+
+    let (harness, _store) = seeded().await;
+    let table = harness.config().name().to_string();
+    let database = meterstore::Database::connect_with(
+        harness.url(),
+        &meterstore::DatabaseOptions::new()
+            .max_connections(2)
+            .acquire_timeout(SignedDuration::from_secs(10)),
+    )
+    .await
+    .expect("pool");
+    let hot = Arc::new(meterstore::PostgresHot::new(database));
+    let lease = hot.cold_append_lease(&table).await.expect("lease");
+    let waiters: Vec<_> = (0..3)
+        .map(|_| {
+            let (hot, table) = (Arc::clone(&hot), table.clone());
+            tokio::spawn(async move { hot.cold_append_lease(&table).await?.release().await })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    for _ in 0..5 {
+        hot.pending_intents(&table)
+            .await
+            .expect("the holder's own work finds a connection");
+    }
+    lease.release().await.expect("release");
+    for waiter in waiters {
+        waiter.await.expect("join").expect("a waiter gets its turn");
+    }
+}

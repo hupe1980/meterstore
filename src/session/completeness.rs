@@ -194,8 +194,18 @@ impl Completeness {
     /// False when the series declares no resolution, or declares a calendar one
     /// (`P1M`) that has no fixed interval count within a day. The row still
     /// reports `actual`; it just cannot call it complete or short.
+    ///
+    /// Read from the grid as well as the count: a channel converted mid-day has
+    /// that whole day charged to the grid it ended on, so the grid it left can
+    /// expect nothing and still have been judged.
     pub fn is_measurable(&self) -> bool {
-        self.resolution.is_some() && self.expected > 0
+        self.expected > 0
+            || self
+                .resolution
+                .as_deref()
+                .and_then(|r| r.parse::<Resolution>().ok())
+                .and_then(Resolution::fixed_seconds)
+                .is_some()
     }
 
     /// Whether the channel delivered **nothing at all** over the range.
@@ -376,9 +386,8 @@ fn is_substitute(quality: &str) -> bool {
 
 /// Whether a stored quality string bars the reading from billing.
 ///
-/// Delegated to `metering`: billability is § 60 Abs. 2 MsbG, and a local copy of
-/// the rule would be a second thing to keep in step with the statute. An
-/// unparseable flag is treated as not billable, which is the safe direction.
+/// Delegated to `metering`, which owns the rule. An unparseable flag is treated as
+/// not billable, which is the safe direction.
 fn is_billable(quality: &str) -> bool {
     quality
         .parse::<metering::QualityFlag>()
@@ -408,10 +417,8 @@ fn daily_plan(
     let ts = |t: Timestamp| lit(crate::encode::schema::timestamp_scalar(t));
 
     // `quality` is a **group key**, not an aggregate. Substitution and
-    // billability are domain rules — § 60 Abs. 2 MsbG for the latter — so the
-    // query counts flags and Rust asks `metering` which of them mean what. A
-    // `CASE` listing the billable set here would be a second copy of the statute
-    // to keep in step.
+    // billability are domain rules, so the query counts flags and Rust asks
+    // `metering` which of them mean what.
     LogicalPlanBuilder::scan(
         table.to_string(),
         datafusion::datasource::provider_as_source(resolved),
@@ -496,9 +503,8 @@ fn roster_plan(
             .and(col(column::FROM).lt(ts(until))),
         narrowing,
     ))?
-    // Group keys only, no measure: what is wanted is the *set* of channels, and
-    // counting them would make the reference window as expensive as the reported
-    // one for an answer nothing reads.
+    // The last start is what says which grid a converted channel was on when it
+    // fell silent.
     .aggregate(
         {
             let mut keys = vec![
@@ -510,7 +516,7 @@ fn roster_plan(
             keys.extend(discriminators.iter().map(col));
             keys
         },
-        Vec::<Expr>::new(),
+        vec![datafusion::functions_aggregate::expr_fn::max(col(column::FROM)).alias("last")],
     )?
     .build()
 }
@@ -671,6 +677,9 @@ struct Coverage {
     surplus: u64,
 }
 
+/// The judged mixed days, by channel.
+type Coverages = std::collections::BTreeMap<DayKey, std::collections::BTreeMap<Date, Coverage>>;
+
 /// The `(channel, day)`s more than one grid delivered on.
 fn mixed_days(daily: &[DailyRow]) -> std::collections::BTreeSet<(DayKey, Date)> {
     use std::collections::{BTreeMap, BTreeSet};
@@ -809,7 +818,7 @@ fn coverage_of(
     mixed: &std::collections::BTreeSet<(DayKey, Date)>,
     from: Timestamp,
     to: Timestamp,
-) -> std::collections::BTreeMap<(DayKey, Date), Coverage> {
+) -> Coverages {
     use std::collections::BTreeMap;
     let mut by_day: BTreeMap<(DayKey, Date), Vec<Span>> = BTreeMap::new();
     for span in spans {
@@ -819,7 +828,7 @@ fn coverage_of(
         }
     }
 
-    let mut out = BTreeMap::new();
+    let mut out = Coverages::new();
     'day: for ((key, day), mut rows) in by_day {
         let Ok(sparte) = key.3.parse::<Sparte>() else {
             continue;
@@ -879,8 +888,8 @@ fn coverage_of(
             s.div_ceil(u64::from(step))
         };
         rows.sort_by_key(|r| r.from);
-        out.insert(
-            (key, day),
+        out.entry(key).or_default().insert(
+            day,
             Coverage {
                 closing: rows.last().and_then(|r| r.resolution.clone()),
                 expected: expected_in_day(day, Some(&finest), sparte, from, to),
@@ -900,6 +909,8 @@ struct Channel {
     identity: Vec<(String, String)>,
     sparte: Sparte,
     resolution: Option<String>,
+    /// The start of its last row in the reference window.
+    last: Timestamp,
 }
 
 /// Read the roster aggregate's output back into channels.
@@ -919,6 +930,10 @@ fn decode_roster(batch: &RecordBatch, discriminators: &[String]) -> Result<Vec<C
         .iter()
         .map(|name| text(name))
         .collect::<Result<Vec<_>>>()?;
+    let last = batch
+        .column_by_name("last")
+        .and_then(|c| c.as_primitive_opt::<crate::arrow::datatypes::TimestampMicrosecondType>())
+        .ok_or_else(|| Error::decode("last", "expected a timestamp column"))?;
 
     (0..batch.num_rows())
         .map(|i| {
@@ -934,6 +949,7 @@ fn decode_roster(batch: &RecordBatch, discriminators: &[String]) -> Result<Vec<C
                     Error::decode(column::SPARTE, format!("{:?}: {e}", sparte.value(i)))
                 })?,
                 resolution: (!resolution.is_null(i)).then(|| resolution.value(i).to_string()),
+                last: crate::encode::schema::instant(last.value(i))?,
             })
         })
         .collect()
@@ -952,12 +968,12 @@ fn decode_roster(batch: &RecordBatch, discriminators: &[String]) -> Result<Vec<C
 /// the data.
 fn silent_rows(
     reported: &[Completeness],
-    roster: Vec<Channel>,
+    mut roster: Vec<Channel>,
     from: Timestamp,
     to: Timestamp,
     by_day: bool,
 ) -> Vec<Completeness> {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     /// What names a reading, minus the grid it was delivered on.
     type Key = (String, String, Vec<(String, String)>);
@@ -970,20 +986,29 @@ fn silent_rows(
         .map(|r| key(&r.malo_id, &r.obis_code, &r.identity))
         .collect();
 
+    // A channel that changed grid inside the reference window appears twice there
+    // and is one silent channel here, expected on the grid last in force — the
+    // rule [`roll_up_covered`] applies to an absent day.
+    roster.sort_by_key(|c| std::cmp::Reverse(c.last));
+
+    // A portfolio has a handful of grids, and the calendar is the expensive half.
+    type Grid = (&'static str, Option<String>);
+    let mut calendars: BTreeMap<Grid, Vec<(Date, u64)>> = BTreeMap::new();
+
     let mut seen: BTreeSet<Key> = BTreeSet::new();
     roster
         .into_iter()
         .filter(|c| !present.contains(&key(&c.malo_id, &c.obis_code, &c.identity)))
-        // A channel that changed grid inside the reference window appears twice
-        // there and is one silent channel here.
         .filter(|c| seen.insert(key(&c.malo_id, &c.obis_code, &c.identity)))
         .map(|c| {
-            let (expected, first_gap) =
-                expected_over_range(from, to, c.resolution.as_deref(), c.sparte);
+            let calendar = calendars
+                .entry((c.sparte.as_str(), c.resolution.clone()))
+                .or_insert_with(|| expectations(from, to, c.resolution.as_deref(), c.sparte));
+            let (expected, first_gap) = total_of(calendar);
             let days = if by_day {
-                expectations(from, to, c.resolution.as_deref(), c.sparte)
-                    .into_iter()
-                    .map(|(day, expected)| CompletenessDay {
+                calendar
+                    .iter()
+                    .map(|&(day, expected)| CompletenessDay {
                         expected,
                         missing: expected,
                         ..CompletenessDay::empty(day)
@@ -1017,13 +1042,7 @@ fn silent_rows(
 /// The same [`expectations`] walk [`roll_up`] uses, so a silent channel's
 /// `expected` is what a channel delivering everything would have reported —
 /// including the 92- and 100-interval DST days, and the Gastag for gas.
-fn expected_over_range(
-    from: Timestamp,
-    to: Timestamp,
-    resolution: Option<&str>,
-    sparte: Sparte,
-) -> (u64, Option<Date>) {
-    let days = expectations(from, to, resolution, sparte);
+fn total_of(days: &[(Date, u64)]) -> (u64, Option<Date>) {
     let expected = days.iter().map(|(_, n)| n).sum();
     // Every day is short, because nothing was delivered — so the first day that
     // expects anything is the first gap. A day expecting nothing is not one:
@@ -1035,7 +1054,7 @@ fn expected_over_range(
 /// Every balancing day the range touches, with what one is expected to hold.
 ///
 /// **The one enumeration of a range's days**, shared by [`roll_up`] and
-/// [`expected_over_range`]: a second walk is a second chance to disagree about
+/// [`silent_rows`]: a second walk is a second chance to disagree about
 /// what a range contains.
 ///
 /// Ascending, and inclusive of both end days — a day partly covered by the range
@@ -1153,7 +1172,7 @@ fn decode_daily(batch: &RecordBatch, discriminators: &[String]) -> Result<Vec<Da
 /// measure a channel against the days it happened to deliver. A meter that
 /// stopped on the 2nd of March would report the month complete.
 ///
-/// [`expectations`] is the one enumeration, shared with [`expected_over_range`].
+/// [`expectations`] is the one enumeration, shared with [`silent_rows`].
 ///
 /// # Which grid an absent day belongs to
 ///
@@ -1180,7 +1199,7 @@ fn roll_up_covered(
     daily: Vec<DailyRow>,
     from: Timestamp,
     to: Timestamp,
-    coverage: &std::collections::BTreeMap<(DayKey, Date), Coverage>,
+    coverage: &Coverages,
     by_day: bool,
 ) -> Vec<Completeness> {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1338,6 +1357,7 @@ fn roll_up_covered(
 
         let span = spans.get(&attribution.3).map(Vec::as_slice).unwrap_or(&[]);
         let days_reported = reported.get(&attribution);
+        let covered_days = coverage.get(&attribution);
         // The grid the channel opened on, for a gap preceding its first
         // delivery: nothing was in force before it, and naming the grid that
         // followed is the only reading that names one at all.
@@ -1368,13 +1388,7 @@ fn roll_up_covered(
             let delivered_by = days_reported.and_then(|d| d.get(day));
             // Several grids on this day: judged once, by covered time, and
             // charged to the grid in force at the day's end.
-            let day_key: DayKey = (
-                attribution.0.clone(),
-                attribution.1.clone(),
-                attribution.2.clone(),
-                attribution.3,
-            );
-            if let Some(covered) = coverage.get(&(day_key, *day)) {
+            if let Some(covered) = covered_days.and_then(|d| d.get(day)) {
                 in_force = covered.closing.clone();
                 if let Some(slot) = group
                     .iter()
@@ -1520,9 +1534,8 @@ fn expected_in_day(
     if hi <= lo {
         return 0;
     }
-    let step = length / full as i32;
-    let step_s = step.as_secs();
-    if step_s <= 0 {
+    let step = (length / full as i32).as_nanos();
+    if step <= 0 {
         return 0;
     }
 
@@ -1530,12 +1543,14 @@ fn expected_in_day(
     // range when its own `from` is, which is what the scan filters on. The two
     // part whenever `hi` is off the grid — over `[00:00, 00:07)` the division
     // expects nothing while the interval at 00:00 is counted in `actual`, and the
-    // day reports a surplus that did not happen.
-    let grid_points_before = |t: Timestamp| -> i64 {
-        let d = (t - start).as_secs();
-        d.div_euclid(step_s) + i64::from(d.rem_euclid(step_s) != 0)
+    // day reports a surplus that did not happen. In nanoseconds: a range ending
+    // at `now()` ends inside a second, and the interval starting at the top of
+    // that second is in the range.
+    let grid_points_before = |t: Timestamp| -> i128 {
+        let d = (t - start).as_nanos();
+        d.div_euclid(step) + i128::from(d.rem_euclid(step) != 0)
     };
-    (grid_points_before(hi) - grid_points_before(lo)).clamp(0, full as i64) as u64
+    (grid_points_before(hi) - grid_points_before(lo)).clamp(0, i128::from(full)) as u64
 }
 
 /// A completeness report waiting to be run.
@@ -2308,7 +2323,7 @@ mod tests {
         assert_eq!(out[0].substituted, 6);
         assert_eq!(
             out[0].not_billable, 0,
-            "SUBSTITUTED is billable under § 60 Abs. 2 MsbG"
+            "metering counts SUBSTITUTED as billable"
         );
     }
 
@@ -2548,6 +2563,8 @@ mod tests {
         assert_eq!((hourly_row.missing, hourly_row.surplus), (0, 0));
         assert_eq!(hourly_row.expected, 96, "in the finer grid's intervals");
         assert!(out.iter().all(Completeness::is_complete), "{out:?}");
+        // The quarter-hourly row is charged nothing and was judged all the same.
+        assert!(!out.iter().any(Completeness::needs_attention), "{out:?}");
 
         // An hour delivered twice and an hour delivered never: counts would
         // net them to complete; covered time reports both.
@@ -2791,7 +2808,14 @@ mod tests {
             );
         }
 
-        // A ragged *start* was always right, and stays right: the first grid
+        // A report ending at `now()` ends inside a second. The interval starting
+        // at 00:15 is in a range reaching 00:15:00.5, and out of one starting there.
+        let half_past = minutes(15) + jiff::SignedDuration::from_millis(500);
+        let expected = |from, to| expected_in_day(day, Some("PT15M"), Sparte::Strom, from, to);
+        assert_eq!(expected(start, half_past), 2);
+        assert_eq!(expected(half_past, minutes(30)), 0);
+
+        // A ragged *start* is judged the same way: the first grid
         // point at or after 00:07 is 00:15, so 95 of the day's 96 remain.
         assert_eq!(
             expected_in_day(
@@ -2945,6 +2969,7 @@ mod tests {
             identity: Vec::new(),
             sparte,
             resolution: resolution.map(str::to_string),
+            last: FROM - jiff::SignedDuration::from_hours(1),
         }
     }
 
@@ -3032,18 +3057,21 @@ mod tests {
     #[test]
     fn a_channel_that_changed_grid_and_went_silent_is_one_row() {
         // It appears twice in the roster — once per grid — and is one silent
-        // channel, not two.
-        let silent = silent_rows(
-            &[],
-            vec![
-                channel(Sparte::Strom, Some("PT1H")),
-                channel(Sparte::Strom, Some("PT15M")),
-            ],
-            FROM,
-            TO,
-            false,
-        );
-        assert_eq!(silent.len(), 1);
+        // channel, not two — expected on the grid it ended on, whatever order the
+        // aggregate yields the two in.
+        let hourly = Channel {
+            last: FROM - jiff::SignedDuration::from_hours(24 * 20),
+            ..channel(Sparte::Strom, Some("PT1H"))
+        };
+        let quarterly = channel(Sparte::Strom, Some("PT15M"));
+        for roster in [
+            vec![hourly.clone(), quarterly.clone()],
+            vec![quarterly, hourly],
+        ] {
+            let silent = silent_rows(&[], roster, FROM, TO, false);
+            assert_eq!(silent.len(), 1);
+            assert_eq!(silent[0].resolution.as_deref(), Some("PT15M"));
+        }
     }
 
     #[test]

@@ -32,7 +32,7 @@
 //! differencing the result produces advances that alternate between two meters
 //! and mean nothing at all.
 
-use crate::delivery::{MeasurementSource, ProvenanceEntry};
+use crate::delivery::MeasurementSource;
 use jiff::Timestamp;
 use metering::QualityFlag;
 use metering::Resolution;
@@ -569,7 +569,7 @@ fn merge(
     let mut readings: Vec<MeterReading> = Vec::new();
     let mut melo_id: Option<MeloId> = None;
     let mut cadence: Option<Resolution> = None;
-    let mut provenance: Vec<ProvenanceEntry> = Vec::new();
+    let mut trail = crate::session::series::Trail::default();
     let mut source: Option<MeasurementSource> = None;
     let mut recorded_at: Option<Timestamp> = None;
     let mut sparte = None;
@@ -586,7 +586,7 @@ fn merge(
         if delivery.cadence.is_some() {
             cadence = delivery.cadence;
         }
-        provenance.extend(delivery.provenance);
+        trail.add(delivery.recorded_at, delivery.provenance);
         obis = Some(delivery.obis_code);
         source = Some(delivery.source);
         recorded_at = Some(delivery.recorded_at);
@@ -628,6 +628,7 @@ fn merge(
     .in_unit(unit);
     out.melo_id = melo_id;
     out.cadence = cadence;
+    let provenance = trail.into_entries();
     if !provenance.is_empty() {
         out.provenance = provenance;
     }
@@ -660,7 +661,7 @@ fn refuse_repeated_instants(
             detail: format!(
                 "two register readings survived resolution for one meter at {at}: \
                  {a} and {b}. Resolution partitions by the merge key and version_scope, \
-                 so the cause is almost always two network operators for one reading — \
+                 so the cause is almost always two operators for one reading — \
                  which both write paths refuse, unless integrity constraints are off or \
                  something other than meterstore wrote these rows. Differencing them \
                  would produce a consumption figure that means nothing",
@@ -687,6 +688,7 @@ fn refuse_mixed_registers(stored: &[StoredReadings], discriminators: &[String]) 
 
     let first = key_of(&stored[0])?;
     for other in &stored[1..] {
+        super::series::refuse_mixed_units(&stored[0].malo_id, stored[0].unit, other.unit)?;
         let key = key_of(other)?;
         if key == first {
             continue;

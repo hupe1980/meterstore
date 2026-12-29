@@ -646,9 +646,202 @@ async fn no_partition_is_created_below_the_watermark() {
     let batch = meterstore::encode::to_record_batch(&[reading_at(window, 10, 1)]).unwrap();
     let err = h
         .hot()
-        .append_single_tier(h.config(), &batch, h.cold().as_ref(), None, &[])
+        .append_single_tier(
+            h.config(),
+            &batch,
+            h.cold().as_ref(),
+            None,
+            Default::default(),
+        )
         .await
         .expect_err("below the watermark");
     assert!(matches!(err, Error::BoundaryMoved { .. }), "{err:?}");
     assert_eq!(relations(&pool).await, before, "no partition was created");
+}
+
+#[tokio::test]
+async fn an_open_write_keeps_archival_off_its_window_and_a_taken_window_refuses_it() {
+    // The write's predecessor check and its insert must see one tier. Archival
+    // taking the window between them would have the check read an empty window.
+    use meterstore::tiering::store::{HotStore, PartitionId};
+
+    let (h, store, _pool) = store().await;
+    let window = PartitionId::new(TestHarness::TABLE, START);
+    let write = {
+        let store = store.clone();
+        let slow = ApplicationStatement::new("SELECT pg_sleep(4)").unwrap();
+        tokio::spawn(async move {
+            store
+                .append_with(&[reading_at(START, 10, 1)], &[slow])
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let err = h
+        .hot()
+        .detach_partition(&window)
+        .await
+        .expect_err("the write has not committed");
+    assert!(matches!(err, Error::LockTimeout { .. }), "{err:?}");
+    write.await.unwrap().expect("the write");
+
+    h.hot().detach_partition(&window).await.expect("detach");
+    let batch = meterstore::encode::to_record_batch(&[reading_at(START, 11, 2)]).unwrap();
+    let expected = [meterstore::ScopedVersion::new(
+        meterstore::VersionScope::for_interval("9900000000003", START, metering::Sparte::Strom)
+            .unwrap(),
+        meterstore::Version::new(1).unwrap(),
+    )];
+    let err = h
+        .hot()
+        .append_single_tier(
+            h.config(),
+            &batch,
+            h.cold().as_ref(),
+            Some(&expected),
+            Default::default(),
+        )
+        .await
+        .expect_err("archival holds the window");
+    // Not `PredecessorMismatch`: the reviewed value is still current, in a
+    // window this write can no longer see.
+    assert!(matches!(err, Error::BoundaryMoved { .. }), "{err:?}");
+    assert!(err.is_retryable());
+}
+
+#[tokio::test]
+async fn a_batch_creates_the_windows_it_reaches_and_none_between() {
+    use meterstore::tiering::store::HotStore;
+
+    let (h, store, _pool) = store().await;
+    let windows = async || {
+        let starts = h.hot().partition_starts(TestHarness::TABLE).await.unwrap();
+        starts.expect("enumerable").len()
+    };
+    let before = windows().await;
+    let far = |days: i64| START + SignedDuration::from_hours(24 * days);
+    store
+        .append(&[reading_at(far(10), 10, 1), reading_at(far(40), 11, 1)])
+        .await
+        .expect("a routed append");
+    store
+        .append_with(
+            &[reading_at(far(50), 10, 1), reading_at(far(80), 11, 1)],
+            &[receipt("MSCONS-1")],
+        )
+        .await
+        .expect("a guarded append");
+    let writer = store.hot_writer().await.unwrap();
+    writer
+        .append(&[reading_at(far(90), 10, 1), reading_at(far(120), 11, 1)])
+        .await
+        .expect("a bulk append");
+    assert_eq!(windows().await - before, 6);
+}
+
+#[tokio::test]
+async fn a_new_window_is_committed_before_the_next_one_is_created() {
+    // Attaching a partition locks the parent against every other attach. Held
+    // while the next window's creation lock is awaited, it deadlocks with a
+    // writer that has that lock and wants the parent.
+    let (_h, store, pool) = store().await;
+    let first = START + SignedDuration::from_hours(24 * 3);
+    let second = START + SignedDuration::from_hours(24 * 4);
+    let name =
+        meterstore::tiering::store::PartitionId::new(TestHarness::TABLE, second).relation_name();
+    // The second window's name is claimed by an open transaction.
+    let mut claim = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *claim).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(r#"CREATE TABLE "{name}" ()"#)))
+        .execute(&mut *claim)
+        .await
+        .unwrap();
+    let err = store
+        .append_with(
+            &[reading_at(first, 10, 1), reading_at(second, 11, 1)],
+            &[receipt("MSCONS-1")],
+        )
+        .await
+        .expect_err("the second window cannot be created");
+    assert!(err.is_retryable(), "{err:?}");
+    claim.close().await.unwrap();
+    let created: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(
+            meterstore::tiering::store::PartitionId::new(TestHarness::TABLE, first).relation_name(),
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        created,
+        "the first window's locks were held past its creation"
+    );
+}
+
+#[tokio::test]
+async fn overlapping_spans_at_one_version_are_refused_in_either_tier() {
+    // An hour beside one of its own quarter-hours double-counts in every sum.
+    // PostgreSQL refuses it by constraint; Iceberg has none to refuse it with.
+    let (h, store, _pool) = store().await;
+    let hour = |at: Timestamp, version| {
+        let mut stored = reading_at(at, 40, version);
+        let mut interval = MeterInterval::new(
+            at,
+            at + SignedDuration::from_hours(1),
+            Decimal::new(40, 0),
+            QualityFlag::Measured,
+        )
+        .unwrap();
+        interval = interval.with_obis("1-0:1.8.0".parse().unwrap());
+        stored.series.intervals = vec![interval];
+        stored.series.resolution = Some(metering::Resolution::Hour);
+        stored
+    };
+    let inside = START + SignedDuration::from_mins(30);
+
+    for tier in ["hot", "cold"] {
+        if tier == "cold" {
+            h.seed_watermark(START + SignedDuration::from_hours(24))
+                .await
+                .expect("advance");
+        }
+        // A delivery of its own channel per tier, so the cold half starts empty.
+        let shift = |mut s: StoredSeries| {
+            if tier == "cold" {
+                s.series.malo_id = "51238696781".parse().unwrap();
+            }
+            s
+        };
+        let refused = |err: Error| {
+            assert!(
+                matches!(
+                    &err,
+                    Error::IntegrityViolation { constraint: Some(c), .. }
+                        if c == "spans_do_not_overlap"
+                ),
+                "{tier}: {err:?}"
+            );
+        };
+        let both = [shift(hour(START, 1)), shift(reading_at(inside, 10, 1))];
+        refused(store.append(&both).await.expect_err("in one delivery"));
+        store.append(&both[..1]).await.expect("the hour alone");
+        refused(
+            store
+                .append(&both[1..])
+                .await
+                .expect_err("against the stored hour"),
+        );
+        store
+            .append(&[shift(reading_at(inside, 10, 2))])
+            .await
+            .expect("a correction is a higher version");
+        store
+            .append(&[shift(reading_at(
+                START + SignedDuration::from_hours(1),
+                10,
+                1,
+            ))])
+            .await
+            .expect("adjacent spans share no time");
+    }
 }

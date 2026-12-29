@@ -2,6 +2,9 @@
 title = "Getting started"
 description = "Install MeterStore as a Rust library or CLI. Configure PostgreSQL and Apache Iceberg, create tables and query your first readings."
 weight = 1
+
+[extra]
+seo_title = "Getting started: PostgreSQL and Iceberg metering storage in Rust"
 +++
 
 ## Requirements
@@ -10,7 +13,7 @@ weight = 1
 |---|---|---|
 | Rust | 1.95 | Minimum supported toolchain |
 | PostgreSQL | **15 or later** | Integration-tested on 15 and 19 |
-| `metering` | **0.40** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
+| `metering` | **0.42** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
 | Apache Iceberg | format v2 | Deliberately not v3 — see [Architecture](@/docs/architecture.md#format-version) |
 
 Provision the following PostgreSQL privileges. For managed databases, verify
@@ -24,8 +27,10 @@ that the provider allows the required extension.
   constraints with it.
 - **`SELECT` and `UPDATE` on `meterstore_creation`** for partition creators
   and archivers. A creator takes a shared row lock through partition attachment.
-- **`INSERT` and `DELETE` on `meterstore_pins`** for every role that queries:
-  each plan with a hot half registers the boundary it was cut at there. A
+- **`SELECT`, `INSERT` and `DELETE` on `meterstore_pins`, `USAGE` on
+  `meterstore_pins_pin_seq` and `SELECT` on `meterstore_reclaimed`** for every
+  role that queries: each plan with a hot half registers the boundary it was cut
+  at there. A missing grant is a configuration error, never a retryable one. A
   read-only role or a hot standby therefore cannot query the unified view.
 
 ## Install
@@ -175,7 +180,9 @@ let cold_tier = S3TablesCatalog {
 ```
 
 Credentials come from the ambient AWS chain — environment, profile, instance
-metadata, IRSA — so there is no credential field. The warehouse is the table
+metadata, IRSA — so there is no credential field. S3 Tables compacts every table
+by default; [turn that off](@/docs/operations.md#catalogues-that-maintain-tables)
+for the readings table. The warehouse is the table
 bucket, named by ARN because S3 Tables owns the object layout; everything
 downstream is unchanged.
 

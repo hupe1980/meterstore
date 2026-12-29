@@ -578,12 +578,10 @@ impl ErasureCascade {
         ];
         crate::statement::execute(conn, &self.statement, &values)
             .await
-            .map_err(|e| {
-                Error::Storage(format!(
-                    "erasure cascade {:?} failed, so nothing was erased: {e}",
-                    self.statement
-                ))
-            })
+            // The same classification an application statement gets: a cascade
+            // naming a dropped table never succeeds on a repeat, and a request
+            // retried forever is one nobody is told about.
+            .map_err(|e| crate::statement::statement_failure(&self.statement, e))
     }
 }
 
@@ -1577,32 +1575,49 @@ impl SubjectRegistry {
         };
 
         // An unmapped *reference*: expired by the sweep, erased by a request, or
-        // never registered. Expired is refused, before anything is written: the
-        // person may have later years still linked, and the identifier that
-        // would find them is what the sweep destroyed. The other two are
-        // audited against the reference given, so a repeat stays provable. An
-        // unmapped *identifier* has no reference to audit against and is handled
-        // below, because what it needs is a tombstone rather than a row.
+        // never registered. The identifier behind the first two is gone, so
+        // whether the person is linked **now** — a later year after a sweep, a
+        // re-registration after an erasure — cannot be read through it, and
+        // reporting the request honoured would be a guess.
+        //
+        // One case is provable: an erasure whose suppression is still in force
+        // under a key this registry holds, because nothing can have registered
+        // the identifier since. That repeat answers with the record it has. A
+        // reference never seen is audited as given. An unmapped *identifier* is
+        // handled below, because what it needs is a tombstone rather than a row.
         if targets.is_empty()
             && let Subject::Reference(reference) = subject
         {
-            let expired = sqlx::query_scalar::<_, PgTimestamp>(
+            let unprovable = sqlx::query_scalar::<_, PgTimestamp>(
                 "SELECT erased_at FROM meterstore_erasures \
-                  WHERE namespace = $3 AND subject_ref = $1 AND trigger = $2",
+                  WHERE namespace = $1 AND subject_ref = $2 \
+                    AND NOT (trigger = $3 AND lifted_at IS NULL \
+                             AND hmac_key_id IS NOT NULL AND hmac_key_id = ANY($4))",
             )
-            .bind(reference.as_str())
-            .bind(ErasureTrigger::Retention.as_str())
             .bind(&self.namespace)
+            .bind(reference.as_str())
+            .bind(ErasureTrigger::Request.as_str())
+            .bind(self.ring_key_ids())
             .fetch_optional(&mut *tx)
             .await
             .map_err(pg)?;
-            if let Some(expired_at) = expired {
+            if let Some(unlinked_at) = unprovable {
                 return Err(Error::SubjectUnresolvable {
                     reference: reference.as_str().to_string(),
-                    expired_at: expired_at.0,
+                    unlinked_at: unlinked_at.0,
                 });
             }
             targets.push(reference.clone());
+        }
+
+        // A correction below the watermark that has not settled holds its
+        // application rows where no cascade reaches, and writes them later. The
+        // mappings are locked above, and an intent is recorded under the same
+        // rows' share lock, so one that is not visible here cannot appear.
+        // Request-triggered only: a sweep runs no cascade, so those rows remain
+        // by design.
+        if trigger == ErasureTrigger::Request {
+            refuse_unsettled(&mut *tx, &self.namespace, &targets).await?;
         }
 
         // Delete and audit atomically: an audit row without the deletion would
@@ -1632,6 +1647,9 @@ impl SubjectRegistry {
                         .run(&mut *tx, target, natural_id.as_deref(), &self.namespace)
                         .await?;
                 }
+            }
+            if !self.cascades.is_empty() {
+                crate::statement::check_deferred(&mut *tx).await?;
             }
         }
 
@@ -2412,6 +2430,76 @@ async fn lookup_in(
     .map_err(pg)?;
 
     found.map(SubjectRef::new).transpose()
+}
+
+/// The refusal for a reference no live mapping backs.
+pub(crate) fn no_live_mapping(reference: &str) -> Error {
+    Error::config(format!(
+        "subject reference {reference} has no live mapping: it was either never registered, \
+         erased, or its retention epoch has expired — in the latter two cases this write is a \
+         replay that would re-link a subject whose linkage is gone"
+    ))
+}
+
+/// Hold `references` against erasure until `conn`'s transaction ends, refusing
+/// one that is already destroyed.
+///
+/// `FOR KEY SHARE` conflicts with the erasure's `FOR UPDATE` and with the
+/// sweep's delete, and not with another write.
+pub(crate) async fn hold_subjects(
+    conn: &mut sqlx::PgConnection,
+    namespace: &str,
+    references: &[String],
+) -> Result<()> {
+    if references.is_empty() {
+        return Ok(());
+    }
+    let held: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT subject_ref FROM meterstore_subject_map \
+          WHERE namespace = $1 AND subject_ref = ANY($2) \
+          ORDER BY subject_ref FOR KEY SHARE",
+    )
+    .bind(namespace)
+    .bind(references)
+    .fetch_all(conn)
+    .await
+    .map_err(pg)?
+    .into_iter()
+    .collect();
+    match references.iter().find(|r| !held.contains(*r)) {
+        Some(missing) => Err(no_live_mapping(missing)),
+        None => Ok(()),
+    }
+}
+
+/// Refuse an erasure of `targets` while a cold correction's intent names one.
+async fn refuse_unsettled(
+    conn: &mut sqlx::PgConnection,
+    namespace: &str,
+    targets: &[SubjectRef],
+) -> Result<()> {
+    // A registry works without a hot tier beside it, and then has no intents.
+    let recorded: bool = sqlx::query_scalar("SELECT to_regclass('meterstore_intents') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(pg)?;
+    if !recorded {
+        return Ok(());
+    }
+    let targets: Vec<&str> = targets.iter().map(SubjectRef::as_str).collect();
+    let unsettled = sqlx::query_as::<_, (String, String)>(
+        r#"SELECT "table", commit_id FROM meterstore_intents
+            WHERE namespace = $1 AND subjects && $2 ORDER BY created_at LIMIT 1"#,
+    )
+    .bind(namespace)
+    .bind(&targets)
+    .fetch_optional(conn)
+    .await
+    .map_err(pg)?;
+    match unsettled {
+        Some((table, commit_id)) => Err(Error::CorrectionUnsettled { table, commit_id }),
+        None => Ok(()),
+    }
 }
 
 /// Serialise everything that can create or destroy a mapping for one identifier.

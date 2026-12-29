@@ -321,6 +321,16 @@ async fn a_snapshot_from_before_a_column_was_added_still_reads() {
         .build()
         .await
         .unwrap();
+    // The live table's head is that same snapshot until the next commit.
+    for sql in [
+        "SELECT COUNT(*) FROM readings WHERE bilanzkreis IS NULL",
+        "SELECT COUNT(bilanzkreis) + 96 FROM readings",
+        // The new column alone: nothing it asks for is in the snapshot.
+        "SELECT COUNT(*) FROM (SELECT bilanzkreis FROM readings)",
+        "SELECT COUNT(*) + 96 FROM readings WHERE bilanzkreis = 'X'",
+    ] {
+        assert_eq!(count(&fresh, sql).await, 96, "{sql}");
+    }
     let rerun = fresh
         .as_of(meterstore::planner::SnapshotSelector::Id(pinned), None)
         .await
@@ -355,4 +365,37 @@ async fn a_store_over_a_table_missing_a_declared_column_says_how_to_create_it() 
         matches!(err, meterstore::Error::Config(_)) && err.to_string().contains("create_tables"),
         "{err:?}"
     );
+}
+
+#[tokio::test]
+async fn a_nullable_column_only_the_cold_table_has_does_not_stall_archival() {
+    // Added to the Iceberg table by another tool, or left there by a PostgreSQL
+    // that was rebuilt. No hot row carries it, so archival writes null.
+    let h = harness(config(&[("bilanzkreis", true)])).await;
+    let pool = crate::fixture_pool(h.url());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {} DROP COLUMN bilanzkreis",
+        TestHarness::TABLE
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let store = h
+        .builder_for(config(&[]))
+        .await
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    h.ingest(&store, &day(START, &[])).await.unwrap();
+    store
+        .admin()
+        .archive(START + SignedDuration::from_hours(24 * 2), 4)
+        .await
+        .expect("archive");
+    assert_eq!(
+        store.watermark().await.unwrap().get(),
+        START + SignedDuration::from_hours(24)
+    );
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM readings").await, 96);
 }

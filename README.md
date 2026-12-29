@@ -1,8 +1,9 @@
 # MeterStore
 
-MeterStore is a Rust library for German metering time series. Query recent readings in PostgreSQL and settled history in Apache Iceberg with one SQL statement.
+MeterStore is a Rust library and command-line tool for German metering time series. It keeps recent readings in PostgreSQL and settled history in Apache Iceberg, and one SQL statement reads both.
 
 [![CI](https://github.com/hupe1980/meterstore/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/meterstore/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/meterstore.svg)](https://crates.io/crates/meterstore)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](#license)
 
 📖 **[Documentation](https://hupe1980.github.io/meterstore)** · [API reference](https://docs.rs/meterstore) · [Changelog](CHANGELOG.md)
@@ -70,7 +71,8 @@ let result = store.query(r#"
     SELECT balancing_day, obis_code, unit, SUM(value) AS quantity
     FROM readings
     WHERE malo_id = '41373559241'
-      AND "from" >= '2025-01-01' AND "from" < '2026-01-01'
+      -- 2025 in Berlin: a bare date would be midnight UTC, an hour late
+      AND "from" >= '2024-12-31T23:00:00Z' AND "from" < '2025-12-31T23:00:00Z'
     GROUP BY 1, 2, 3 ORDER BY 1, 2, 3
 "#).await?;
 
@@ -90,7 +92,7 @@ either tier. [Configure settlement ingestion](https://hupe1980.github.io/meterst
 |---|---|---|
 | Rust | 1.95 | Minimum supported toolchain |
 | PostgreSQL | **15 or later** | Integration-tested on 15 and 19 |
-| `metering` | **0.40** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
+| `metering` | **0.42** | The public measurement types. Use `metering::jiff`, `metering::rust_decimal` and `metering::dec!`; MeterStore enables `serde` on neither |
 | Apache Iceberg | format v2 | [Deliberately not v3](https://hupe1980.github.io/meterstore/docs/architecture/#format-version) |
 
 The default features support SQL and REST Iceberg catalogs. Enable `s3tables`
@@ -98,7 +100,8 @@ for AWS S3 Tables or the matching `object-store-*` feature for cloud storage.
 
 PostgreSQL provisioning needs `CREATE` on the schema and permission to install
 `btree_gist` when integrity constraints are enabled. Unified reads need
-`INSERT` and `DELETE` on `meterstore_pins`. Connections default to `verify-full`.
+`SELECT`, `INSERT` and `DELETE` on `meterstore_pins`, `USAGE` on its sequence and
+`SELECT` on `meterstore_reclaimed`. Connections default to `verify-full`.
 Set `max_pin_age` above the longest query duration.
 [Deployment requirements](https://hupe1980.github.io/meterstore/docs/getting-started/#requirements).
 
@@ -107,21 +110,6 @@ Set `max_pin_age` above the longest query duration.
 [`metering`](https://crates.io/crates/metering) defines measurement types,
 calendars, units and validation. MeterStore persists those types and adds
 delivery provenance, correction versions, transaction-time reads and tiering.
-
-## Rehearse a settlement
-
-From a checkout with Docker running, run `just rehearse`. The rehearsal uses
-disposable PostgreSQL databases and local Iceberg files. It checks a replay,
-a correction after archival, both registry layouts, a lost archive lease,
-restore failures and a stalled Flight SQL consumer. It also checks both
-PostgreSQL pools and the HTTPS catalogue against a disposable certificate
-authority. Run `meterstore check` to see the configured
-[transport policy](https://hupe1980.github.io/meterstore/docs/configuration/#encrypted-connections)
-without opening a connection.
-
-The two tenant totals are **12 and 30**. Each tenant is missing one interval,
-so the period is incomplete even though the populated slot sums to 42.
-[Read the operating procedure](https://hupe1980.github.io/meterstore/docs/operations/#settlement-rehearsal).
 
 ## Documentation
 
@@ -136,29 +124,15 @@ so the period is incomplete even though the populated slot sums to 42.
 | [Completeness](https://hupe1980.github.io/meterstore/docs/completeness/) | DST- and Gastag-aware gaps per channel and per day, including silent channels |
 | [Operations](https://hupe1980.github.io/meterstore/docs/operations/) | Scheduling, locks, system tables, metrics, failure matrix |
 | [The CLI](https://hupe1980.github.io/meterstore/docs/cli/) | `meterstore` — check, create, status, archive, maintain, query, export, serve, preview retention |
-| [External engines](https://hupe1980.github.io/meterstore/docs/interop/) | Resolve versions in Spark, Trino and DuckDB |
+| [External engines](https://hupe1980.github.io/meterstore/docs/interop/) | Resolve versions in DuckDB, PyIceberg, Spark and Trino; Flight SQL |
 | [Privacy and retention](https://hupe1980.github.io/meterstore/docs/privacy/) | Registry namespaces, mapping expiry and audit history |
 | [Configuration](https://hupe1980.github.io/meterstore/docs/configuration/) | TOML over the same validated types; PostgreSQL alone with `catalog = "none"` |
 
 ## Status
 
-**1175 tests** cover version resolution, concurrency, recovery, transport and
+**1219 tests** cover version resolution, concurrency, recovery, transport and
 tenant isolation. Integration tests exercise PostgreSQL 15 and 19, Iceberg,
-DuckDB, PyIceberg and Flight SQL.
-
-## Tenant privacy
-
-When tenants share PostgreSQL registry tables, set `[privacy] registry_namespace`
-or call `SubjectRegistry::with_namespace` for each tenant. The same natural ID
-can have independent mappings, suppressions and erasure histories. A dedicated
-schema can use the default namespace. Give each registry its own catalog and
-retention schedule. Pass clones of one configured `SubjectRegistry` to the
-table builders in that catalog. Settings does this automatically.
-
-Run `meterstore retention-preview --years 3` to count eligible mappings by
-collection year in this namespace. The preview changes no mappings.
-The retention sweep removes the subject mapping. Readings retain `malo_id`
-and may still identify a person. See [privacy and retention](https://hupe1980.github.io/meterstore/docs/privacy/).
+DuckDB, PyIceberg and Flight SQL; Spark and Trino are untested.
 
 ## Security
 
@@ -175,13 +149,9 @@ just dev        # format + unit tests (no Docker)
 just test       # full suite
 just check      # everything CI runs
 just cli status # run the command-line tool from source
+just rehearse   # a settlement with faults injected, on synthetic data
 just site       # serve the documentation site
 ```
-
-The integration tests share a PostgreSQL container and use a separate database per test.
-`just deps` checks the dependency graph for incompatible copies of core storage
-types. The Iceberg SQL catalog uses SQLx 0.8 alongside the hot tier’s private
-SQLx 0.9 pool.
 
 ## License
 

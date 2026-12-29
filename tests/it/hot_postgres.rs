@@ -40,6 +40,7 @@ struct Harness {
     database: meterstore::Database,
     /// The test's own connection, for SQL the store does not issue.
     pool: PgPool,
+    url: String,
 }
 
 impl Harness {
@@ -58,6 +59,7 @@ impl Harness {
             hot,
             database,
             pool,
+            url,
         }
     }
 
@@ -330,6 +332,36 @@ async fn a_scan_reaching_below_what_was_reclaimed_says_so() {
         matches!(err, meterstore::Error::BoundaryMoved { .. }) && err.is_retryable(),
         "{err:?}"
     );
+}
+
+/// A writer looks at the reclaimed mark and then creates its partition. A window
+/// reclaimed between the two must stay closed, or rows land in it that no query
+/// reads. Removing the mark puts the writer on the far side of its look.
+#[tokio::test]
+async fn a_reclaimed_window_is_closed_to_a_writer_past_the_check() {
+    let h = Harness::start().await;
+    h.hot
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
+        .await
+        .unwrap();
+    let partition = PartitionId::new(TABLE, D20);
+    h.hot.detach_partition(&partition).await.unwrap();
+    h.hot.drop_partition(&partition, D21).await.unwrap();
+    sqlx::query("DELETE FROM meterstore_reclaimed")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    let err = h
+        .hot
+        .ensure_partitions(TABLE, D20, D22, SignedDuration::from_hours(24))
+        .await
+        .expect_err("the window was created again");
+    assert!(
+        matches!(err, meterstore::Error::BoundaryMoved { .. }),
+        "{err:?}"
+    );
+    assert!(!h.hot.partition_exists(&partition).await.unwrap());
 }
 
 #[tokio::test]
@@ -1199,6 +1231,80 @@ async fn the_same_version_may_not_carry_a_different_value() {
         "expected a typed integrity violation, got {err:?}"
     );
     assert!(!err.is_retryable());
+}
+
+#[tokio::test]
+async fn an_open_scan_refuses_a_tier_that_has_reclaimed_a_window() {
+    // A plan has no lower bound only where nothing had been archived when it was
+    // made. If a window was reclaimed before it is first polled, the rows are in
+    // the other tier and this scan would answer one window short.
+    let h = Harness::start().await;
+    h.hot
+        .ensure_partitions(TABLE, D20, D21, SignedDuration::from_hours(24))
+        .await
+        .unwrap();
+    h.insert_readings(D20, 4).await;
+    sqlx::query(
+        "INSERT INTO meterstore_reclaimed (\"table\", reclaimed_below) VALUES ($1, $2)
+         ON CONFLICT (\"table\") DO UPDATE SET reclaimed_below = EXCLUDED.reclaimed_below",
+    )
+    .bind(TABLE)
+    .bind(crate::Pg(D20))
+    .execute(&h.pool)
+    .await
+    .expect("the mark a reclamation leaves");
+
+    let refused = h
+        .hot
+        .scan_range(
+            TABLE,
+            meterstore::planner::TimeRange::unbounded(),
+            &ScanSpec::core(),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(meterstore::Error::BoundaryMoved { .. })),
+        "an open scan cannot be whole here"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_privilege_is_not_worth_retrying() {
+    // Only an operator can grant it, so an answer that reads as transient has a
+    // supervisor restarting forever.
+    let h = Harness::start().await;
+    let role = format!("reader_{}", std::process::id());
+    for sql in [
+        format!("DROP ROLE IF EXISTS {role}"),
+        format!("CREATE ROLE {role} LOGIN PASSWORD 'reader'"),
+        format!("GRANT USAGE ON SCHEMA public TO {role}"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&h.pool)
+            .await
+            .expect("role");
+    }
+    let url = h
+        .url
+        .replacen("postgres:postgres@", &format!("{role}:reader@"), 1);
+    assert_ne!(
+        url, h.url,
+        "the fixture's URL names the role it connects as"
+    );
+    let hot = PostgresHot::new(
+        meterstore::Database::connect(&url)
+            .await
+            .expect("the role may connect"),
+    );
+    let err = hot
+        .pin_reader(TABLE, D20, D21)
+        .await
+        .expect_err("the role may not pin");
+    assert!(
+        matches!(err, meterstore::Error::Config(_)) && !err.is_retryable(),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("meterstore_pins"), "{err}");
 }
 
 #[tokio::test]

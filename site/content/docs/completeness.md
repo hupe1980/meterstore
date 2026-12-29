@@ -2,6 +2,9 @@
 title = "Completeness"
 description = "Find missing metering intervals and silent channels with expected counts that account for daylight saving time and gas days."
 weight = 7
+
+[extra]
+seo_title = "Completeness: find missing intervals, DST and Gastag included"
 +++
 
 Regulators require knowing whether a series is complete, so **an aggregate over an
@@ -189,7 +192,7 @@ check assuming 96 masks a genuine four-interval gap every autumn. The count is
 per day. A resolution coarser than a day (`P1M`, `P1Y`) has no fixed count, so
 the row is not measurable (`is_measurable()`).
 
-## And why the day is not always the calendar day
+## Why the day is not always the calendar day
 
 Gas balances on the **Gastag** — 06:00 to 06:00 local — so both the bucketing and
 the expected count follow the row's `sparte` (`metering`'s `DayBoundary`, mapped
@@ -197,7 +200,7 @@ in `planner::day_boundary`). The long and short gas days are named after the
 **Saturday** ([table](@/docs/querying.md#gas-is-balanced-on-a-different-day)).
 Heat and water stay on the calendar day.
 
-## Four decisions this made concrete
+## How to read the numbers
 
 **`first_gap` names a balancing day**, usually *not* the UTC one: six intervals
 missing from the end of UTC 2026-07-19 are 00:30–02:00 Berlin on the 20th. For gas
@@ -222,6 +225,6 @@ at 00:00 is both expected and counted.
 Grouping by measuring point, channel, commodity, grid and the stored balancing
 day is one DataFusion aggregate over the resolved table, pruned and streamed like
 any query. The roll-up to one row per channel happens in Rust, where billability
-(§ 60 Abs. 2 MsbG) is asked of `metering` rather than restated in SQL. The
+is `metering`'s `QualityFlag::is_billable`. The
 expectation is computed once per `(Sparte, resolution)`, and no absent day is
 materialised.

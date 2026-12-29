@@ -1945,7 +1945,7 @@ async fn a_late_correction_cannot_smuggle_a_second_operator_past_the_hot_guard()
         if constraint.as_deref() == Some("one_operator_per_reading"))
     );
     let msg = err.to_string();
-    assert!(msg.contains("network operator"), "{msg}");
+    assert!(msg.contains("NAD+MS"), "{msg}");
     assert!(
         msg.contains("9900000000003") && msg.contains("9900000000029"),
         "the message must name both operators so the caller can tell which is wrong, \

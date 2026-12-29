@@ -504,42 +504,43 @@ impl MeterCatalog {
     }
 
     /// Every table's status, in name order.
-    pub async fn status(&self, now: Timestamp) -> Result<Vec<super::system::TableStatus>> {
+    ///
+    /// Each table answers for itself: one that cannot be read is an error beside
+    /// the others' status, never in place of it.
+    pub async fn status(
+        &self,
+        now: Timestamp,
+    ) -> Vec<(String, Result<super::system::TableStatus>)> {
         let mut out = Vec::with_capacity(self.stores.len());
-        for store in self.stores.values() {
-            out.push(store.admin().status(now).await?);
+        for (name, store) in &self.stores {
+            out.push((name.clone(), store.admin().status(now).await));
         }
-        Ok(out)
+        out
     }
 
-    /// Archive every table's closed windows.
+    /// Archive every table's closed windows, in name order.
     ///
     /// Sequential, and each table's failure is its own: a table whose archival
     /// fails leaves the others archived, because they share nothing that a
-    /// partial run could corrupt. The error names the table that failed.
+    /// partial run could corrupt. An error is the one the table raised, unwrapped,
+    /// so [`is_retryable`](Error::is_retryable) still answers for it.
     pub async fn archive_all(
         &self,
         now: Timestamp,
         max_windows: usize,
-    ) -> Result<Vec<(String, Vec<crate::tiering::archive::ArchivalOutcome>)>> {
+    ) -> Vec<(
+        String,
+        Result<Vec<crate::tiering::archive::ArchivalOutcome>>,
+    )> {
         let mut out = Vec::with_capacity(self.stores.len());
         for (name, store) in &self.stores {
-            // The error is returned as it came, with the table named in a log
-            // line rather than folded into its message. Wrapping it in a
-            // `Storage` would flatten the taxonomy a caller matches on and, worse,
-            // make it retryable: `InvariantViolated` is the one condition this
-            // crate is most emphatic must *not* be retried past, and archival is
-            // where it surfaces.
-            let outcome = store
-                .admin()
-                .archive(now, max_windows)
-                .await
-                .inspect_err(|e| {
-                    tracing::error!(table = %name, error = %e, "archiving a catalog table failed");
-                })?;
+            let outcome = store.admin().archive(now, max_windows).await;
+            if let Err(e) = &outcome {
+                tracing::error!(table = %name, error = %e, "archiving a catalog table failed");
+            }
             out.push((name.clone(), outcome));
         }
-        Ok(out)
+        out
     }
 
     /// Check the tiering invariant on every table.

@@ -1,7 +1,10 @@
 +++
 title = "Writing readings"
-description = "Append metering deliveries, publish Ersatzwerte and corrections without overwriting later measurements, commit audit rows in the same transaction and recover interrupted writes."
+description = "Append metering deliveries, publish Ersatzwerte and corrections without overwriting later measurements, and commit your own rows with them."
 weight = 4
+
+[extra]
+seo_title = "Writing readings: MSCONS deliveries, corrections and Ersatzwerte"
 +++
 
 ## Ingesting deliveries
@@ -52,7 +55,8 @@ extra_columns = [{ name = "spot", assertion = true }]
 | Producer receives | What to do |
 |---|---|
 | `MixedTierBatch` | Both tiers retain their previous readings. Split the delivery at the reported watermark (`from < watermark` goes cold), then submit each part as a separate delivery. |
-| `LockTimeout` | Retry the whole single-tier append after backoff; nothing was written. Writers share the archive guard and create a new window's partition before their write opens, so parallel writers do not wait on each other. |
+| `BoundaryMoved` | Retry after backoff; nothing was written. Archival has taken a window the batch reaches. Archiving other windows does not hold a write up. |
+| `LockTimeout` | Retry the whole single-tier append after backoff; nothing was written. Parallel writers do not wait on each other, also when they create a new window's partition. |
 | `StatementFailed` | One of your statements was refused. Nothing was written; fix the statement or its values rather than retrying. |
 | `IntegrityViolation` with `version_identifies_one_assertion` | Reconcile the source version. Send an intended correction at a higher version. |
 | `Encode` for `value` | Inspect the value against the table’s fixed precision and scale. Supply an exactly representable value. |
@@ -95,8 +99,9 @@ keeps no reclaimed mark cannot refuse it.
 
 ### Why reusing a boundary is safe in `hot_writer`
 
-On a table with `require_single_tier`, the bulk writer also checks the current
-boundary under the archival guard for every batch.
+On a table with `require_single_tier`, the bulk writer also reads the current
+boundary for every batch, and keeps archival off the windows the batch reaches
+until it commits.
 
 The writer **refuses** any interval below the boundary it was opened at, rather
 than routing it: routing on a stale boundary could place a row below the true
@@ -136,7 +141,7 @@ version.
 
 Hot rows go as arrays expanded with `unnest`, one statement per batch.
 
-### A delivery that states no version
+### A delivery that states no version {#arrival}
 
 Not every reading arrives with an MSCONS label — an SMGW push, a manual entry, a
 CSV backfill. Resolution still has to order them, so `Version::arrival` derives
@@ -319,8 +324,20 @@ before anything is published. After a crash between the two commits, the next
 cold correction, the next maintenance cycle (`TableMaintenance::intents_resolved`)
 or `MeterStore::resolve_intents` settles the intent under the table's
 cold-append lease: the statements run once if the commit is in the table's
-history and are dropped if it is not. An intent whose snapshot has expired is
-reported as `InvariantViolated`.
+history and are dropped once it can no longer get there. A commit the catalogue
+never answered may still be applied, so settling it can publish an empty snapshot
+that moves the table past it.
+
+An intent that cannot be settled — its statement now violates a `CHECK`, or its
+snapshot has expired, which is `InvariantViolated` — stays in
+`meterstore_intents` and in `TableMaintenance::failure` until an operator acts.
+It holds up no other correction and no other step of the cycle.
+
+**Constraints and erasure.** A constraint declared `INITIALLY DEFERRED` is
+checked after the last statement, not at the commit, so it too refuses the write
+before anything is published. A write holds the subject references of its
+readings until it commits: an erasure of one waits, and its cascade then removes
+the rows; a write that comes after the erasure is refused.
 
 ### Recovering an interrupted append
 

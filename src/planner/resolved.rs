@@ -175,10 +175,8 @@ impl ResolvedTableProvider {
         // widens to the extremes rather than defaulting to a narrow window that
         // would exclude files the scan will actually read.
         let bounds = (
-            cold.start().unwrap_or(jiff::Timestamp::UNIX_EPOCH),
-            cold.end().unwrap_or_else(|| {
-                jiff::Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_hours(24 * 365_000)
-            }),
+            cold.start().unwrap_or(jiff::Timestamp::MIN),
+            cold.end().unwrap_or(jiff::Timestamp::MAX),
         );
 
         match self.cold.version_stats(&self.table, bounds).await {

@@ -99,6 +99,26 @@ pub enum Error {
         detail: String,
     },
 
+    /// An erasure found a cold correction whose application rows name the
+    /// subject and are not settled yet, so no cascade can reach them. Nothing was
+    /// erased.
+    ///
+    /// The next maintenance cycle, or
+    /// [`resolve_intents`](crate::MeterStore::resolve_intents), settles the
+    /// correction, and the same request then succeeds. One whose statements can
+    /// never succeed is reported by every cycle and needs an operator.
+    #[error(
+        "table {table}: correction {commit_id} has not settled its application rows, which name \
+         this subject; nothing was erased. Settle it (a maintenance cycle does) and repeat the \
+         request"
+    )]
+    CorrectionUnsettled {
+        /// The table the correction is for.
+        table: String,
+        /// The key of its row in `meterstore_intents`.
+        commit_id: String,
+    },
+
     /// A slot's scoped version differs from the correction's expected predecessor.
     /// Nothing in the correction was written. Read the named slot's current
     /// delivery before deciding whether the correction still applies.
@@ -152,24 +172,28 @@ pub enum Error {
         to: jiff::Timestamp,
     },
 
-    /// An erasure entered through a reference the retention sweep expired.
+    /// An erasure entered through a reference that no longer names anybody.
     ///
-    /// The sweep destroyed the only link from that reference to a person, which
-    /// is what `[MsbG § 60 Abs. 6]` requires — so the store cannot tell whose
-    /// other years are still linked, and erasing the reference alone would
-    /// report a request honoured while they stay attributable. Enter the request
-    /// by the identifier it names instead.
+    /// The link from it to a person was destroyed, by the retention sweep
+    /// `[MsbG § 60 Abs. 6]` requires or by an earlier erasure, so the store
+    /// cannot tell whether that person is linked today under another reference.
+    /// Reporting the request honoured could leave them attributable. Enter the
+    /// request by the identifier it names instead.
+    ///
+    /// Not raised for a repeat of an erasure whose suppression is still in force:
+    /// nothing can have registered the identifier since, and the repeat returns
+    /// the record of the first.
     #[error(
-        "subject reference {reference} expired by the retention sweep at {expired_at}: the \
-         identifier behind it is gone by design, so its other years cannot be found \
-         through it. Erase by the identifier the request names (erase_all, \
+        "subject reference {reference} was unlinked at {unlinked_at}: the identifier behind \
+         it is gone by design, so whether that person is linked under another reference \
+         cannot be found through it. Erase by the identifier the request names (erase_all, \
          MeterCatalog::erase_subject_by_id)"
     )]
     SubjectUnresolvable {
         /// The reference the request named.
         reference: String,
-        /// When the sweep expired it.
-        expired_at: jiff::Timestamp,
+        /// When its link was destroyed.
+        unlinked_at: jiff::Timestamp,
     },
 
     /// A suppression tombstone prevents registration of the identifier.
@@ -198,7 +222,7 @@ pub enum Error {
 
     /// A version comparison was attempted across incompatible scopes.
     ///
-    /// MSCONS versions are only ordered within a (network operator, month)
+    /// MSCONS versions are only ordered within a (operator, month)
     /// scope; comparing across scopes is meaningless.
     #[error("cannot compare versions across scopes: {left} vs {right}")]
     VersionScopeMismatch {
@@ -255,7 +279,7 @@ pub enum Error {
     },
 
     /// A write was refused by a rule that exists to stop a wrong number:
-    /// overlapping spans within one version, two network operators for one
+    /// overlapping spans within one version, two operators for one
     /// reading, a non-canonical OBIS code, a value restated under an existing
     /// version.
     ///
@@ -358,6 +382,7 @@ impl Error {
             Self::LockTimeout { .. }
             | Self::Storage(_)
             | Self::BoundaryMoved { .. }
+            | Self::CorrectionUnsettled { .. }
             | Self::ConcurrentWrite => true,
             // DataFusion is both the query *planner* and the thing that reads
             // the object store, so its errors fall on both sides. A statement
@@ -573,6 +598,10 @@ impl Error {
                 actual: actual.clone(),
             },
             Self::ConcurrentWrite => Self::ConcurrentWrite,
+            Self::CorrectionUnsettled { table, commit_id } => Self::CorrectionUnsettled {
+                table: table.clone(),
+                commit_id: commit_id.clone(),
+            },
             Self::MixedTierBatch { table, watermark } => Self::MixedTierBatch {
                 table: table.clone(),
                 watermark: *watermark,
@@ -584,10 +613,10 @@ impl Error {
             },
             Self::SubjectUnresolvable {
                 reference,
-                expired_at,
+                unlinked_at,
             } => Self::SubjectUnresolvable {
                 reference: reference.clone(),
-                expired_at: *expired_at,
+                unlinked_at: *unlinked_at,
             },
             // A wrapper around a foreign error cannot be copied; its message
             // can, and so can whether a retry helps — a deterministic engine

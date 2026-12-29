@@ -2,10 +2,14 @@
 title = "Reproducibility"
 description = "Reproduce settlements with a pinned Iceberg snapshot and version ceiling, or query both tiers as known at a specific instant."
 weight = 6
+
+[extra]
+seo_title = "Reproducibility: rerun a MaBiS settlement"
 +++
 
-MaBiS settlement must be reproducible: "the settlement exactly as computed on the
-8th working day". MeterStore offers two answers to two different questions.
+MaBiS settles a Bilanzierungsmonat on fixed data cuts, the Datenstand of the 15th
+and of the 30th Werktag `[BK6-24-174 MaBiS Kap. 3.10 Tabelle 2]`, so a rerun needs
+the inputs as they stood on that day. MeterStore answers two questions about it.
 
 ## `as_of` — pin a snapshot
 
@@ -62,8 +66,8 @@ answers "what did we **believe** at instant T":
 | `as_known_at` | The row-level `recorded_at` column | **Both** | One delivery |
 
 `recorded_at` is carried by every row in both tiers, so this mode covers the
-**hot window**, where corrections arrive — "the settlement input on the 8th
-working day, with the corrections landed by then and not after". It stays
+**hot window**, where corrections arrive: the settlement input on the 15th
+Werktag, with the corrections landed by then and not after. It stays
 reproducible because archival only *moves* a row between tiers, `recorded_at`
 included.
 
@@ -108,7 +112,7 @@ stays scoped through either.
 on any session not reading current best knowledge — `as_of`, `as_known_at`,
 `Historical` and `Operational` alike. The rule is that an operation whose
 **decision is a query against this session** must not run through one: is this a
-replay, does the reading carry another network operator, what did the write
+replay, does the reading carry another operator, what did the write
 displace. Through a pinned handle, a replayed correction invisible in the snapshot
 would be stored twice.
 

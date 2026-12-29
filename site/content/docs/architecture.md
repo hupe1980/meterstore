@@ -2,6 +2,9 @@
 title = "Architecture"
 description = "MeterStore splits SQL queries at a tiering watermark. Iceberg commits the archived readings and their boundary in one snapshot."
 weight = 2
+
+[extra]
+seo_title = "Architecture: the tiering watermark and crash-safe archival"
 +++
 
 ## The boundary is a timestamp
@@ -29,8 +32,8 @@ summary**:
 let action = txn.fast_append()
     .add_data_files(data_files)
     .set_snapshot_properties(HashMap::from([
-        ("meterstore.tiering_watermark".into(), watermark.to_property()?),
-        ("meterstore.archived_range".into(),    window.to_property()?),
+        ("meterstore.tiering_watermark".into(), watermark.to_property()),
+        ("meterstore.archived_range".into(),    window.to_property()),
         ("meterstore.row_count".into(),         rows.to_string()),
     ]));
 
@@ -149,8 +152,8 @@ fires if *nobody* is winning.
 
 Query processes take no lease, but they do write: every plan with a hot half
 registers the boundary it was cut at in `meterstore_pins` and removes it when the
-scan ends, so a querying role needs `INSERT` and `DELETE` there, and a read-only
-role or a hot standby cannot query the unified view.
+scan ends, so a querying role needs
+[write grants there](@/docs/getting-started.md#requirements).
 
 ## The first run
 
@@ -170,10 +173,9 @@ moving the boundary.
 
 ## Format version {#format-version}
 
-MeterStore writes and verifies **Iceberg format v2** at table creation.
-It stores microsecond timestamps and appends corrections as versioned rows.
-External readers must resolve versions before aggregating.
-[External engine queries](@/docs/interop.md)
+MeterStore writes **Iceberg format v2** and verifies it at table creation. More
+engines read v2 than v3, and an append-only table of microsecond timestamps has
+no use for what v3 adds: deletion vectors, row lineage, nanosecond timestamps.
 
 ## Empty windows
 

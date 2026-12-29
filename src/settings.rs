@@ -54,9 +54,29 @@ pub struct Settings {
 impl Settings {
     /// Parse TOML, interpolating `${VAR}` from the environment.
     pub fn from_toml(text: &str) -> Result<Self> {
-        let interpolated = interpolate(text)?;
-        toml::from_str(&interpolated)
-            .map_err(|e| Error::config(format!("invalid meterstore configuration: {e}")))
+        // The message and the line, never the rendered error: that quotes the
+        // offending source line, which may hold a credential written in place.
+        let mut table: toml::Table = toml::from_str(text).map_err(|e| {
+            let line = e
+                .span()
+                .and_then(|span| text.get(..span.start))
+                .map(|before| format!(" at line {}", before.matches('\n').count() + 1))
+                .unwrap_or_default();
+            Error::config(format!(
+                "invalid meterstore configuration{line}: {}",
+                e.message()
+            ))
+        })?;
+        let mut resolved = Vec::new();
+        for value in table.iter_mut().map(|(_, value)| value) {
+            interpolate(value, &mut resolved)?;
+        }
+        Self::deserialize(table).map_err(|e| {
+            Error::config(format!(
+                "invalid meterstore configuration: {}",
+                without_resolved(e.to_string().trim(), &resolved)
+            ))
+        })
     }
 
     /// Read and parse a configuration file.
@@ -410,11 +430,13 @@ impl HotSettings {
                  environment",
             ));
         }
-        if self.max_connections == 0 {
-            return Err(Error::config(
-                "[hot] max_connections is 0: a pool that can hand out no connection \
-                 blocks the first query for ever rather than failing",
-            ));
+        if self.max_connections < 2 {
+            return Err(Error::config(format!(
+                "[hot] max_connections is {}: archival and a cold correction each hold one \
+                 connection for their lease and work on a second, so fewer than 2 wait \
+                 for themselves",
+                self.max_connections,
+            )));
         }
         self.tls_url().map(|_| ())
     }
@@ -532,6 +554,13 @@ pub struct ColdSettings {
     /// S3-compatible endpoint override — MinIO, Ceph, R2, LocalStack.
     #[serde(default)]
     pub endpoint: Option<String>,
+    /// Properties handed to the REST client verbatim, its credentials among
+    /// them: `token`, or `credential` with `oauth2-server-uri` and `scope`.
+    ///
+    /// Take a secret from the environment, as `"${CATALOG_CREDENTIAL}"`. The
+    /// `Debug` impl prints the names and no value.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub properties: std::collections::BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for ColdSettings {
@@ -550,6 +579,7 @@ impl std::fmt::Debug for ColdSettings {
             )
             .field("region", &self.region)
             .field("endpoint", &self.endpoint)
+            .field("properties", &self.properties.keys())
             .finish()
     }
 }
@@ -638,6 +668,19 @@ impl ColdSettings {
                 "[cold] ca_file is for REST only. For PostgreSQL use sslrootcert in the URL",
             ));
         }
+        if self.catalog != CatalogKind::Rest && !self.properties.is_empty() {
+            return Err(Error::config(
+                "[cold.properties] is for REST only: they are handed to the REST client",
+            ));
+        }
+        if let Some(key) = ["uri", "warehouse"]
+            .into_iter()
+            .find(|key| self.properties.contains_key(*key))
+        {
+            return Err(Error::config(format!(
+                "[cold.properties] {key} has a setting of its own: use [cold] {key}"
+            )));
+        }
         #[cfg(feature = "rest-catalog")]
         if self.catalog == CatalogKind::Rest {
             crate::cold::catalog::validate_rest_endpoint(&self.uri)?;
@@ -664,6 +707,17 @@ impl ColdSettings {
         Ok(())
     }
 
+    /// The non-secret half, which is all a file states — see [`region`](Self::region).
+    #[cfg(any(feature = "sql-catalog", feature = "rest-catalog"))]
+    fn warehouse_auth(&self) -> crate::cold::WarehouseAuth {
+        crate::cold::WarehouseAuth {
+            region: self.region.clone(),
+            endpoint: self.endpoint.clone(),
+            access_key_id: None,
+            secret_access_key: None,
+        }
+    }
+
     /// Build the cold tier this section describes, or `None` for
     /// `catalog = "none"`.
     pub async fn build(&self) -> Result<Option<crate::cold::ColdTier>> {
@@ -679,13 +733,7 @@ impl ColdSettings {
                     namespace: &self.namespace,
                     file_target_bytes: self.file_target_bytes,
                     metadata_pool_max_connections: self.metadata_pool_max_connections,
-                    auth: &crate::cold::WarehouseAuth {
-                        region: self.region.clone(),
-                        endpoint: self.endpoint.clone(),
-                        // Deliberately never from a file — see `region`.
-                        access_key_id: None,
-                        secret_access_key: None,
-                    },
+                    auth: &self.warehouse_auth(),
                 }
                 .build()
                 .await
@@ -698,7 +746,8 @@ impl ColdSettings {
                     warehouse_uri: &self.warehouse,
                     namespace: &self.namespace,
                     file_target_bytes: self.file_target_bytes,
-                    props: std::collections::HashMap::new(),
+                    auth: self.warehouse_auth(),
+                    props: self.properties.clone().into_iter().collect(),
                 }
                 .build()
                 .await
@@ -752,6 +801,38 @@ pub struct Deployment {
 }
 
 impl Deployment {
+    /// [`StoreAdmin::purge_table`](crate::StoreAdmin::purge_table) for a table
+    /// this file declares, whatever is left of it.
+    ///
+    /// Opens no store, because opening one needs the table in both tiers: a
+    /// purge that destroyed the cold half and then failed is finished by
+    /// running this again.
+    pub async fn purge_table(&self, table: &str, confirm: &str) -> Result<()> {
+        // By either of its names, as `MeterCatalog::table` finds one.
+        let Some(declared) = self
+            .tables
+            .iter()
+            .find(|t| t.name() == table || crate::session::store::resolved_name(t.name()) == table)
+        else {
+            return Err(Error::config(format!(
+                "no table named {table:?} is configured; this deployment has {}",
+                self.tables
+                    .iter()
+                    .map(crate::config::ValidatedTableConfig::name)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )));
+        };
+        let cold = self.cold.as_ref().map(crate::cold::ColdTier::cold);
+        crate::session::store::purge_table(
+            self.hot.as_ref(),
+            cold.as_deref().map(|cold| cold as &dyn crate::ColdStore),
+            declared.name(),
+            confirm,
+        )
+        .await
+    }
+
     /// A builder for one declared table, with both tiers already wired.
     ///
     /// The cold table is created first, because a
@@ -1541,48 +1622,37 @@ fn format_duration(d: SignedDuration) -> String {
     format!("{s}s")
 }
 
-/// Replace every `${VAR}` from the environment.
+/// Replace every `${VAR}` in the strings under `value` from the environment,
+/// recording each resolution so an error can be kept from quoting it.
+///
+/// Applied to the parsed document, so a variable's content is a value and never
+/// syntax: a quote or a backslash in a password arrives as itself, and a comment
+/// explaining `${DATABASE_URL}` is not a reference.
 ///
 /// A missing variable is an error. Substituting an empty string instead would
 /// turn a typo in a variable name into a connection URL that fails somewhere far
 /// from the mistake, with a message about the wrong thing.
-fn interpolate(text: &str) -> Result<String> {
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let (value, comment) = split_comment(line);
-        interpolate_into(&mut out, value)?;
-        out.push_str(comment);
-    }
-    Ok(out)
-}
-
-/// Split a line into its value part and its trailing `#` comment.
-///
-/// Comments are copied through untouched, which is not cosmetic: the file this
-/// crate ships as a starter *documents* the interpolation, and a comment
-/// explaining `${DATABASE_URL}` would otherwise be a reference to be resolved —
-/// so the template could only be read by a process that already had every
-/// variable it was describing.
-///
-/// A `#` inside a quoted string is not a comment. Tracked with a two-state scan
-/// rather than a TOML parser, which is exactly enough: the input has already
-/// been read as text and is about to be parsed properly, so this only has to
-/// avoid making things *worse* than passing the line through whole.
-fn split_comment(line: &str) -> (&str, &str) {
-    let mut quote: Option<char> = None;
-    for (i, c) in line.char_indices() {
-        match (quote, c) {
-            (None, '"' | '\'') => quote = Some(c),
-            (Some(open), c) if c == open => quote = None,
-            (None, '#') => return (&line[..i], &line[i..]),
-            _ => {}
+fn interpolate(value: &mut toml::Value, resolved: &mut Vec<(String, String)>) -> Result<()> {
+    match value {
+        toml::Value::String(text) => *text = interpolate_text(text, resolved)?,
+        toml::Value::Array(items) => {
+            for item in items {
+                interpolate(item, resolved)?;
+            }
         }
+        toml::Value::Table(table) => {
+            for (_, item) in table.iter_mut() {
+                interpolate(item, resolved)?;
+            }
+        }
+        _ => {}
     }
-    (line, "")
+    Ok(())
 }
 
-/// Replace every `${VAR}` in one stretch of value text.
-fn interpolate_into(out: &mut String, text: &str) -> Result<()> {
+/// Replace every `${VAR}` in one string.
+fn interpolate_text(text: &str, resolved: &mut Vec<(String, String)>) -> Result<String> {
+    let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("${") {
         out.push_str(&rest[..start]);
@@ -1598,10 +1668,25 @@ fn interpolate_into(out: &mut String, text: &str) -> Result<()> {
             ))
         })?;
         out.push_str(&value);
+        resolved.push((name.to_string(), value));
         rest = &tail[end + 1..];
     }
     out.push_str(rest);
-    Ok(())
+    Ok(out)
+}
+
+/// `message` with every value taken from the environment put back to its
+/// `${VAR}`: a type mismatch quotes the value it was given.
+fn without_resolved(message: &str, resolved: &[(String, String)]) -> String {
+    let mut out = message.to_string();
+    for (name, value) in resolved.iter().filter(|(_, value)| !value.is_empty()) {
+        let escaped = format!("{value:?}");
+        let escaped = &escaped[1..escaped.len() - 1];
+        for spelling in [value.as_str(), escaped] {
+            out = out.replace(spelling, &format!("${{{name}}}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1653,6 +1738,43 @@ scan_chunk_rows = 50000
 snapshot_retention = "10y"
 min_snapshots_to_keep = 20
 "#;
+
+    /// A configuration error reaches a terminal, a journal or a ticket, so it
+    /// names the key at fault and never a value the environment supplied.
+    #[test]
+    fn a_configuration_error_never_prints_a_resolved_variable() {
+        // `PATH` is set wherever this runs and is long enough to be unmistakable.
+        let secret = std::env::var("PATH").unwrap();
+        for (toml, names) in [
+            ("[hot]\nuri = \"${PATH}\"\n", "uri"),
+            ("[hot]\nmax_connections = \"${PATH}\"\n", "${PATH}"),
+        ] {
+            let err = Settings::from_toml(toml).unwrap_err().to_string();
+            assert!(err.contains(names), "{err}");
+            assert!(!err.contains(&secret), "{err}");
+        }
+
+        // A credential written in place, on a line that does not parse.
+        let err = Settings::from_toml("[hot]\nurl = \"postgresql://edm:hunter2@db\n")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("hunter2"), "{err}");
+        assert!(err.contains("line 2"), "{err}");
+    }
+
+    /// A variable's content is a value, never TOML syntax.
+    #[test]
+    fn a_resolved_variable_arrives_byte_for_byte() {
+        let mut resolved = vec![];
+        let mut value = toml::Value::String("${PATH}".to_string());
+        interpolate(&mut value, &mut resolved).unwrap();
+        assert_eq!(value.as_str().unwrap(), std::env::var("PATH").unwrap());
+
+        let awkward = r#"p"a\ss"#.to_string();
+        let message = format!("invalid type: string {awkward:?}, expected u32");
+        let clean = without_resolved(&message, &[("PW".to_string(), awkward)]);
+        assert_eq!(clean, r#"invalid type: string "${PW}", expected u32"#);
+    }
 
     #[test]
     fn the_documented_example_parses_and_validates() {
@@ -1785,8 +1907,22 @@ identify_by_melo = false
                 "[hot] url",
             ),
             (
-                Box::new(|s: &mut Settings| s.hot.max_connections = 0),
+                Box::new(|s: &mut Settings| s.hot.max_connections = 1),
                 "max_connections",
+            ),
+            (
+                Box::new(|s: &mut Settings| {
+                    s.cold.properties.insert("uri".into(), "https://x".into());
+                }),
+                "[cold] uri",
+            ),
+            (
+                Box::new(|s: &mut Settings| {
+                    s.cold.catalog = CatalogKind::Sql;
+                    "postgresql://edm@db.internal/prod?sslmode=require".clone_into(&mut s.cold.uri);
+                    s.cold.properties.insert("token".into(), "t".into());
+                }),
+                "[cold.properties]",
             ),
             (
                 Box::new(|s: &mut Settings| s.cold.uri.clear()),

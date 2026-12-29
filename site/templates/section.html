@@ -6,6 +6,7 @@
 
   <article class="prose">
     <h1>{{ section.title }}</h1>
+    {% if section.description %}<p class="lead">{{ section.description }}</p>{% endif %}
     {{ section.content | safe }}
 
     {% if section.pages %}

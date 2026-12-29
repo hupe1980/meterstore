@@ -434,7 +434,12 @@ async fn a_cascade_goes_with_the_mapping_or_not_at_all() {
         .erase(&subject, "rehearsal", "dpo", ts("2026-07-28T09:00Z"))
         .await
         .expect_err("a failing cascade fails the erasure");
-    assert!(err.to_string().contains("nothing was erased"), "{err}");
+    assert!(err.to_string().contains("nothing was written"), "{err}");
+    assert!(
+        !err.is_retryable(),
+        "a cascade naming a dropped table fails on every repeat, and a worker that \
+         retries it never tells anybody: {err:?}"
+    );
     assert!(
         failing.resolve(&subject).await.expect("resolve").is_some(),
         "a failed cascade must leave the mapping intact"
@@ -1385,7 +1390,7 @@ async fn a_repeated_request_returns_the_record_the_trail_holds() {
     // The erasure happened at the first request; a repeat is recorded against
     // it, and what the call returns is the trail's row, not the repeat's
     // arguments.
-    let r = registry().await;
+    let r = suppressing().await;
     let subject = r
         .register("customer-4821", IN_2026, Sparte::Strom)
         .await
@@ -1401,6 +1406,55 @@ async fn a_repeated_request_returns_the_record_the_trail_holds() {
     let trail = r.erasures(&ErasureQuery::new()).await.unwrap();
     assert_eq!(repeat, trail, "the return value and the trail disagree");
     assert_eq!(repeat[0].erased_at, ts("2026-07-28T09:00Z"));
+}
+
+#[tokio::test]
+async fn a_dead_reference_cannot_vouch_for_a_subject_registered_since() {
+    // Erased, then registered again: the old reference names nobody, and the
+    // person is linked under a new one. Answering a repeat with the old record
+    // would report an Article 17 request honoured while they stay attributable.
+    let keyless = registry().await;
+    let keyed = suppressing().await;
+    for (r, lift) in [(keyless, false), (keyed, true)] {
+        let old = r
+            .register("customer-4821", IN_2026, Sparte::Strom)
+            .await
+            .unwrap();
+        r.erase(&old, "DSAR-1", "dpo", ts("2026-07-28T09:00Z"))
+            .await
+            .unwrap();
+        if lift {
+            r.lift_suppression(
+                "customer-4821",
+                "new contract",
+                "dpo",
+                ts("2026-08-01T09:00Z"),
+            )
+            .await
+            .unwrap();
+        }
+        let new = r
+            .register("customer-4821", IN_2026, Sparte::Strom)
+            .await
+            .unwrap();
+        assert_ne!(old, new);
+
+        let err = r
+            .erase(&old, "DSAR-2", "dpo", ts("2026-09-01T09:00Z"))
+            .await
+            .expect_err("the old reference proves nothing about today");
+        assert!(
+            matches!(err, meterstore::Error::SubjectUnresolvable { .. }) && !err.is_retryable(),
+            "{err:?}"
+        );
+        assert!(r.resolve(&new).await.unwrap().is_some());
+
+        // The remedy the error names works.
+        r.erase_all("customer-4821", "DSAR-2", "dpo", ts("2026-09-01T09:00Z"))
+            .await
+            .unwrap();
+        assert!(r.resolve(&new).await.unwrap().is_none());
+    }
 }
 
 #[tokio::test]

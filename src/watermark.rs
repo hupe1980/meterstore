@@ -256,6 +256,20 @@ pub fn align_to_step(ts: Timestamp, step: jiff::SignedDuration) -> Result<Timest
     })
 }
 
+/// The windows holding these instants: their starts, ascending, each once.
+///
+/// Only those that hold one. A batch carrying a day of last year and a day of
+/// today reaches two windows, not the year between them.
+pub(crate) fn windows_of(
+    instants: impl IntoIterator<Item = Timestamp>,
+    step: jiff::SignedDuration,
+) -> Result<std::collections::BTreeSet<Timestamp>> {
+    instants
+        .into_iter()
+        .map(|at| align_to_step(at, step))
+        .collect()
+}
+
 /// Select the next archival window.
 ///
 /// Returns `None` when the horizon has not yet advanced past the watermark by a

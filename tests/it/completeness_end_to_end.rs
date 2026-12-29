@@ -439,7 +439,7 @@ async fn a_report_by_day_puts_the_short_gas_day_on_the_gastag() {
     let gas_to = berlin(2027, 3, 29, 6);
     let delivered = [
         channel(Sparte::Strom, OBIS, from, to, |_| QualityFlag::Measured),
-        channel(Sparte::Gas, "7-1:99.33.0", gas_from, gas_to, |_| {
+        channel(Sparte::Gas, "7-20:99.33.17", gas_from, gas_to, |_| {
             QualityFlag::Measured
         }),
     ];

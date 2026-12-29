@@ -2,6 +2,129 @@
 
 MeterStore is pre-1.0. Releases can change the Rust API and SQL schema.
 
+## [0.27.0] — 2026-12-29
+
+### Security
+
+- **A scoped session evaluates a caller's expression on its own rows only.** The
+  engine merged a caller's filter ahead of the scope, so an expression that fails
+  on another tenant's row named that row's value in its error.
+  `EXPLAIN ANALYZE` is refused on a scoped session: its metrics count other
+  tenants' rows.
+- **An export names its party.** `SeriesQuery::export` and `meterstore export`
+  refuse while an identity column is neither scoped nor filtered; the file held
+  every tenant's rows for the location. The command takes `--scope COLUMN=VALUE`.
+- **A configuration error never prints a resolved `${VAR}`**, or the source line.
+
+### Breaking changes
+
+- `metering` 0.42. `obis_is_lastgang`, `obis_is_zaehlerstand`, `obis_is_vorschub`
+  and `obis_is_maximum` follow its reading of gas, heat and water codes, and some
+  gas channels have no default resolution, so state it with `with_resolution`.
+  Electricity and the stored spellings are unchanged.
+- `${VAR}` is replaced inside parsed strings, so a placeholder has to be quoted.
+- `Error::SubjectUnresolvable` carries `unlinked_at`, and is also raised for a
+  repeated erasure by reference whose suppression is not in force.
+- An `archival_step` that is not a whole number of minutes is refused: a scan
+  could skip rows at the start of a window.
+- `collect` and `intervals` refuse overlapping spans, and typed reads refuse two
+  units in one series. `ResolvedSeries` carries `unit`; `column_eq` accepts it.
+- An export on an ordinary session leaves out readings recorded after `known_at`.
+- `MeterStoreBuilder::register_as` is removed; typed reads never honoured it.
+- `coded_column` panics on a code containing a comma, in every build.
+- `HotStore::append_single_tier` takes `ApplicationRows`, which carries the
+  write's subject references beside its statements. `ColdIntent` and
+  `meterstore_intents` carry them too, and `CommitLanding` gains `Pending`. On an
+  existing database, let maintenance settle pending corrections, then drop
+  `meterstore_intents`; the next start creates it.
+- A write is refused when its OBIS code belongs to another commodity or counts in
+  another unit. That includes kWh under a gas volume code such as `7-0:3.0.0`:
+  use `7-20:99.33.17` or `7-10:99.33.17` for converted gas. `StoredSeries::of`
+  and its readings counterpart default to the code's unit, so gas under a volume
+  code is m³. Rows already stored under the wider rule still read.
+- An interval whose length is not its series' declared fixed grid is refused. The
+  grid defaults from the OBIS code, so a monthly value under `1-0:1.8.0` was
+  stored as `PT15M`, reported 2 879 missing intervals and could not be read back.
+  Declare it with `MeasurementSeries::with_resolution`, or set `resolution` to
+  `None` for an irregular series.
+- `testkit::MeteringWorkload` gives each commodity and unit a code of its own.
+- `ColdStore::pin` returns a snapshot and its boundary; `as_of` uses it.
+- `MeterCatalog::status` and `archive_all` return one `Result` per table.
+- `IcebergRestCatalog` has an `auth` field for region, endpoint and keys.
+- `[hot] max_connections` below 2 is refused: archival and cold corrections need
+  a second connection and waited for themselves.
+- `Error::CorrectionUnsettled`: an erasure is refused, retryably, while a cold
+  correction has unsettled application rows for the subject.
+
+### Fixes
+
+- **A cold correction is never published without its application rows.** A commit
+  the catalogue had not answered was judged by its absence from the history, and
+  could still be applied after its audit row was dropped. A constraint declared
+  `INITIALLY DEFERRED` refused the row only after the correction was published.
+- **Application rows no longer outlive an erasure.** A write now holds its
+  subject references until it commits, so a concurrent erasure's cascade sees its
+  rows.
+- One correction whose application rows cannot be written no longer stops later
+  corrections of the table, or the rest of its maintenance cycle.
+- `as_of` refuses a snapshot whose boundary its history no longer states. It read
+  as an empty table.
+- A purge whose catalogue dropped the table and then failed to delete its files
+  deletes them itself, or names the location left to delete. A repeat found no
+  table and reported success.
+- A reclaimed window is closed to partition creation in the transaction that drops
+  it, so a slow writer cannot recreate it and store rows no query reads.
+- A coded column's vocabulary is enforced below the watermark too, and so is the
+  refusal of overlapping spans at one version (`spans_do_not_overlap`).
+- An unbounded query first polled after its reader pin expired is refused instead
+  of answering one window short.
+- A tagged snapshot no longer stops snapshot expiry, and a failed expiry no longer
+  hides `invariant_violations`. An as-of instant that falls in a gap expiry left
+  is refused instead of answering with an older state.
+- A missing privilege and a data exception are not retryable; a connection lost
+  under an application statement is. An erasure cascade is classified likewise.
+- Archived rows read right after a nullable column is declared, with null in it.
+  Every query naming the column failed until the table's next cold commit.
+- **Archival and single-tier writers no longer shut each other out.** Steady
+  writers could keep archival from ever starting, and every single-tier write was
+  refused while a run lasted. A write now holds off only the windows it reaches.
+  One that meets a window archival has taken is `BoundaryMoved`, not `LockTimeout`.
+- Writers creating several windows at once no longer deadlock, and a batch
+  creates only the windows it has rows in, not every one between.
+- `create_tables` runs in one transaction under `ddl_lock_timeout`. Replicas
+  starting together no longer collide, and a start with nothing to create waits
+  for no query. A lost race for `btree_gist` is no longer reported as a missing
+  extension. A replica waits up to a minute for a peer that is still creating them.
+- A nullable column only the Iceberg table has no longer stops archival.
+- Waiting for the cold-append lease holds no pooled connection.
+- **A REST catalogue configured from a file can authenticate.** `[cold.properties]`
+  carries `token`, or `credential`, `oauth2-server-uri` and `scope`; `region` and
+  `endpoint` reach its object store. All of them were missing or ignored.
+- `meterstore status` and `archive` go on past a table that fails and report it.
+- `meterstore purge` finishes an interrupted purge. `Deployment::purge_table` does
+  the same from code.
+- `maintain` and `serve` stop on SIGTERM.
+- Merge elision considers files from before 1970.
+- A cold commit whose last attempt landed but was answered as a conflict is
+  reported as landed. It was reported as lost, inviting a second delivery.
+- A cold write that fails part-way deletes the data files it had closed.
+- Completeness: a range ending inside a second, as one ending at `now()` does,
+  no longer reports a false surplus or gap. A channel that changed grid and then
+  fell silent is expected on its last grid rather than an arbitrary one. A clean
+  mid-day conversion no longer shows as unmeasurable.
+- A folded series carries each delivery's audit trail once, however many record
+  batches the delivery was read in.
+
+### Performance
+
+- Planning a query reads only the Iceberg manifests of the months it touches,
+  sixteen at a time. It read every manifest of the table, one per archived day.
+- A cold commit no longer reads every manifest of the table.
+
+### Platform
+
+- 1219 tests pass (630 unit, 549 integration and 40 doc).
+
 ## [0.26.0] — 2026-12-22
 
 ### Breaking changes

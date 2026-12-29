@@ -123,7 +123,7 @@ pub use session::{
     SqlSurface, StoreAdmin, TableMaintenance,
 };
 pub use settings::{Deployment, PrivacySettings, Settings};
-pub use statement::{ApplicationStatement, OUTCOME_RELATION, SqlValue};
+pub use statement::{ApplicationRows, ApplicationStatement, OUTCOME_RELATION, SqlValue};
 pub use tiering::{ArchivalOutcome, Archiver, ColdStore, HotStore, SnapshotInfo};
 pub use version::{ScopedVersion, Version, VersionScope};
 pub use watermark::{Tier, TieringWatermark};

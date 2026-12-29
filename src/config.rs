@@ -74,9 +74,13 @@ impl ReplayField {
 ///
 /// Codes are the domain's stable strings (e.g. `"MSCONS"`); a code must not
 /// contain a comma, which delimits the set in the field metadata.
+///
+/// # Panics
+///
+/// If a code contains a comma: the set would silently admit its two halves.
 #[must_use]
 pub fn coded_column(name: &str, allowed: &[&str], nullable: bool) -> Field {
-    debug_assert!(
+    assert!(
         allowed.iter().all(|c| !c.contains(',')),
         "coded_column values must not contain a comma"
     );
@@ -717,8 +721,10 @@ impl TableConfig {
     /// An interval start or reading instant exactly at the watermark belongs to
     /// PostgreSQL. A batch with rows on both sides returns
     /// [`Error::MixedTierBatch`] before writing.
-    /// Concurrent hot appends share a transaction-scoped guard against archival.
-    /// An active archiver causes a retryable lock error. Disabled by default.
+    /// A hot append keeps archival off the windows it reaches until it commits;
+    /// a window archival has already taken is a retryable
+    /// [`Error::BoundaryMoved`]. Archiving other windows does not hold it up.
+    /// Disabled by default.
     pub fn require_single_tier(mut self, yes: bool) -> Self {
         self.require_single_tier = yes;
         self
@@ -1018,11 +1024,15 @@ impl TableConfig {
         // relation that already exists, or worse, `from_relation_name` reads an
         // orphan back as the wrong window and drops a partition that is still
         // above the watermark. Neither is discoverable from the setting.
-        if self.archival_step < SignedDuration::from_mins(1) {
+        //
+        // A step that is not whole minutes has the same fault one window later: a
+        // partition starting at :30 reads back as starting at :00, so a scan from
+        // between the two takes it for its predecessor's end and skips the rows.
+        if self.archival_step.as_nanos() % SignedDuration::from_mins(1).as_nanos() != 0 {
             return Err(Error::config(format!(
                 "archival_step is {}, and a partition relation is named to the minute \
-                 (<table>_YYYY_MM_DD_HHMM) — two consecutive windows would name one \
-                 relation. One minute is the floor",
+                 (<table>_YYYY_MM_DD_HHMM), so a window has to start on one. Use a whole \
+                 number of minutes",
                 fmt_duration(self.archival_step),
             )));
         }
@@ -1698,19 +1708,23 @@ mod tests {
     }
 
     #[test]
-    fn a_sub_minute_step_is_refused_because_partitions_are_named_to_the_minute() {
+    fn a_step_that_is_not_whole_minutes_is_refused_because_partitions_are_named_to_the_minute() {
         // `<table>_YYYY_MM_DD_HHMM`: at 30 seconds, two consecutive windows name
         // one relation. The second attach fails, and an orphan read back by name
         // resolves to the wrong window — so a partition still above the
         // watermark could be dropped.
-        let err = base()
-            .archival_step(SignedDuration::from_secs(30))
-            .settlement_lag(SignedDuration::from_mins(5))
-            .partition_headroom(SignedDuration::from_mins(5))
-            .build()
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("minute"), "{err}");
+        // At 90 seconds the names differ, but the window from 00:01:30 reads back
+        // as starting at 00:01:00 and a scan from between the two skips its rows.
+        for seconds in [30, 90] {
+            let err = base()
+                .archival_step(SignedDuration::from_secs(seconds))
+                .settlement_lag(SignedDuration::from_mins(5))
+                .partition_headroom(SignedDuration::from_mins(5))
+                .build()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("minute"), "{err}");
+        }
 
         // One minute is legal, and so is everything above it.
         assert!(

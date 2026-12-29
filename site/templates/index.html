@@ -1,11 +1,31 @@
 {% extends "base.html" %}
 
+{% block structured_data %}
+{%- set parts = section.content | split(pat="<h2 ") %}
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {%- for h in section.toc %}
+    {%- set part = parts | nth(n=loop.index) %}
+    {
+      "@type": "Question",
+      "name": {{ h.title | json_encode | safe }},
+      "acceptedAnswer": { "@type": "Answer", "text": {{ part | split(pat="</h2>") | last | striptags | trim | json_encode | safe }} }
+    }{% if not loop.last %},{% endif %}
+    {%- endfor %}
+  ]
+}
+</script>
+{% endblock %}
+
 {% block content %}
 
 <section class="hero">
   <h1>Tiered storage for German metering time series</h1>
   <p class="lead">
-    MeterStore is a Rust library that queries recent readings in PostgreSQL
+    MeterStore is a Rust library and command-line tool that queries recent readings in PostgreSQL
     and settled history in Apache Iceberg with one SQL statement.
     The tiering watermark tells you which store holds each interval.
   </p>

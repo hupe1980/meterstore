@@ -349,6 +349,11 @@ pub struct ColdIntent {
     /// The snapshot the commit is conditional on: recovery looks for the commit
     /// between it and the head.
     pub base_snapshot: i64,
+    /// The registry namespace of `subjects`.
+    pub namespace: String,
+    /// The subject references the correction's readings carry. An erasure looks
+    /// here, because the statements hold rows its cascades cannot reach.
+    pub subjects: Vec<String>,
     /// The application statements, as JSON.
     pub statements: String,
     /// The rows `meterstore_written` is filled from, as JSON.
@@ -383,8 +388,12 @@ pub trait StagedStatements: Send {
 pub enum CommitLanding {
     /// A snapshot on the main branch carries the commit id.
     Landed,
-    /// The history from the base to the head is intact and does not carry it.
+    /// The head has moved past the base without it, so its condition no longer
+    /// holds and it never will land.
     Absent,
+    /// The head is still the base: the commit is not there, and a request the
+    /// catalogue has yet to apply would still be admitted.
+    Pending,
     /// The base snapshot is no longer reachable from the head — expired — so
     /// the history cannot answer.
     Unknown,
@@ -437,6 +446,10 @@ pub trait HotStore: Send + Sync {
     /// statement that fails here deletes the intent and fails the write before
     /// the Iceberg commit. The default refuses: a backend that cannot hold a
     /// transaction across the cold commit cannot run statements beside it.
+    ///
+    /// The intent is recorded while its subject references are held against
+    /// erasure, so an erasure sees it or it finds the reference destroyed and
+    /// is refused.
     async fn stage_cold_statements(
         &self,
         intent: &ColdIntent,
@@ -678,12 +691,23 @@ pub trait HotStore: Send + Sync {
         batches: &[RecordBatch],
     ) -> Result<Vec<crate::session::Displacement>>;
 
+    /// Whether the hot table holds a column of this name.
+    ///
+    /// Archival asks before it scans a column only the cold table is known to
+    /// have. The default says yes, which is right for a backend whose tiers
+    /// always share one shape.
+    async fn has_column(&self, _table: &str, _column: &str) -> Result<bool> {
+        Ok(true)
+    }
+
     /// Publish a single hot batch under a stable archive boundary.
     ///
-    /// Hold a guard against archival, then read the cold watermark. If any
-    /// row belongs to the cold tier, return [`Error::BoundaryMoved`] before
-    /// creating partitions or publishing rows. Otherwise ensure the required
-    /// partitions and publish the batch in one transaction. Custom backends
+    /// If any row lies below the cold watermark, return
+    /// [`Error::BoundaryMoved`] before creating partitions or publishing rows.
+    /// Otherwise ensure the partitions the rows need and publish the batch in one
+    /// transaction, from whose first read to its commit archival cannot take a
+    /// window it reaches; a window already taken is `BoundaryMoved` too. A write
+    /// need not wait for the archival of a window it does not reach. Custom backends
     /// must implement this contract to accept authoritative hot writes. With
     /// expected predecessors, `expected[i]` is row `i`'s, and every row must be
     /// its predecessor's successor. Compare every row's current scoped version
@@ -691,16 +715,18 @@ pub trait HotStore: Send + Sync {
     /// or different predecessor is a
     /// [`PredecessorMismatch`](Error::PredecessorMismatch) and publishes nothing.
     ///
-    /// Run each of `statements` in that transaction after the rows and before
-    /// the commit; one that fails publishes nothing. A backend that cannot run
-    /// them must refuse a non-empty list rather than commit without them.
+    /// Run the statements of `rows` in that transaction after the readings and
+    /// before the commit, holding its subject references against erasure; one
+    /// that fails, or a reference that is gone, publishes nothing. A backend that
+    /// cannot run them must refuse a non-empty list rather than commit without
+    /// them.
     async fn append_single_tier(
         &self,
         config: &crate::ValidatedTableConfig,
         _batch: &RecordBatch,
         _cold: &dyn ColdStore,
         _expected: Option<&[crate::ScopedVersion]>,
-        _statements: &[crate::ApplicationStatement],
+        _rows: crate::ApplicationRows<'_>,
     ) -> Result<Vec<crate::session::Displacement>> {
         Err(crate::Error::config(format!(
             "{} requires single-tier appends, which this hot backend does not support",
@@ -907,6 +933,20 @@ pub trait ColdStore: Send + Sync {
         ))
     }
 
+    /// The snapshot `at` selects, and the tiering boundary it was read under.
+    ///
+    /// A snapshot whose history no longer states a boundary is refused: the
+    /// boundary bounds an as-of scan, so a default one reads as an empty table.
+    async fn pin(
+        &self,
+        _table: &str,
+        _at: crate::planner::SnapshotSelector,
+    ) -> Result<(i64, TieringWatermark)> {
+        Err(Error::config(
+            "this cold store cannot pin a past snapshot, so as-of reads are unavailable",
+        ))
+    }
+
     /// Snapshots MeterStore has committed, newest first.
     ///
     /// Exposed so an operator can find the snapshot a settlement ran against
@@ -1068,16 +1108,20 @@ impl<T: HotStore + ?Sized> HotStore for std::sync::Arc<T> {
         (**self).append_reporting(table, merge_key, batches).await
     }
 
+    async fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        (**self).has_column(table, column).await
+    }
+
     async fn append_single_tier(
         &self,
         config: &crate::ValidatedTableConfig,
         batch: &RecordBatch,
         cold: &dyn ColdStore,
         expected: Option<&[crate::ScopedVersion]>,
-        statements: &[crate::ApplicationStatement],
+        rows: crate::ApplicationRows<'_>,
     ) -> Result<Vec<crate::session::Displacement>> {
         (**self)
-            .append_single_tier(config, batch, cold, expected, statements)
+            .append_single_tier(config, batch, cold, expected, rows)
             .await
     }
 
@@ -1222,6 +1266,14 @@ impl<T: ColdStore + ?Sized> ColdStore for std::sync::Arc<T> {
         at: crate::planner::SnapshotSelector,
     ) -> Result<std::sync::Arc<dyn datafusion::catalog::TableProvider>> {
         (**self).snapshot_provider(table, at).await
+    }
+
+    async fn pin(
+        &self,
+        table: &str,
+        at: crate::planner::SnapshotSelector,
+    ) -> Result<(i64, TieringWatermark)> {
+        (**self).pin(table, at).await
     }
 
     async fn snapshots(&self, table: &str) -> Result<Vec<SnapshotInfo>> {

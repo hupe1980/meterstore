@@ -2,6 +2,9 @@
 title = "The CLI"
 description = "Use the MeterStore CLI to configure storage, run SQL, schedule archival, preview mapping expiry and inspect erasure history."
 weight = 9
+
+[extra]
+seo_title = "CLI: archive, query and export metering data"
 +++
 
 ```bash
@@ -22,7 +25,8 @@ calls.
 | `create` | Both tiers, every declared table. Idempotent |
 | `status` | Boundary, lag, write runway, health. Non-zero exit when unhealthy |
 | `archive` `maintain` | One-shot for cron; foreground loop for a sidecar |
-| `reassert-watermark` | The step that follows out-of-band maintenance |
+| `reassert-watermark` | Restate the boundary before a foreign tool expires snapshots |
+| `export` | One location's history as Parquet or CSV |
 | `query` `explain` | SQL across both tiers, with the boundary it ran against |
 | `completeness` | Which channels are short, and which delivered nothing |
 | `audit` | Whether an attribute column behaves like identity in the data |
@@ -36,9 +40,10 @@ Every command takes `-c/--config` (or `METERSTORE_CONFIG`) and defaults to
 `meterstore.toml` in the working directory. **Only the verbs that write create
 tables**: `create`, `archive`, `maintain` and `reassert-watermark` create any
 declared table that does not exist yet. The verbs that read — `status`, `query`,
-`explain`, `completeness`, `audit`, `snapshots`, `erasures`, `serve`, `purge` —
-open what exists and run no DDL, so they work on a role that may only read; a
-table nobody has created is an error naming `meterstore create`.
+`explain`, `completeness`, `audit`, `export`, `snapshots`, `retention-preview`,
+`erasures`, `serve` — open what exists and create nothing; a table nobody has created is an error
+naming `meterstore create`. A verb that reads recent rows still registers a reader
+pin, so its role needs the [grants a query needs](@/docs/getting-started.md#requirements).
 
 ## Getting to a working store
 
@@ -68,7 +73,7 @@ can establish whether the server presents the expected certificate.
 ## Keeping archival running
 
 ```bash
-# The sidecar shape: a foreground loop, ctrl-c to stop.
+# The sidecar shape: a foreground loop, stopped by ctrl-c or SIGTERM.
 meterstore maintain --interval 15m
 
 # The cron shape: archive what is due, then exit.
@@ -77,7 +82,8 @@ meterstore archive --max-windows 8
 
 Both are safe on **every** replica. One wins each table's archive lease and the
 others report contention and stop, which is not a failure — see
-[Operations](@/docs/operations.md#scheduling).
+[Operations](@/docs/operations.md#scheduling). A table that fails is reported and
+the others still run.
 
 `maintain` stops after the cycle in flight rather than at the signal.
 
@@ -107,7 +113,7 @@ Expiry deletes live mappings. Readings keep their location identifiers.
 The command needs a configured subject registry. See
 [Privacy and retention](@/docs/privacy.md#the-duty-on-a-clock).
 
-## After out-of-band maintenance
+## Before out-of-band maintenance
 
 Orphan cleanup, manifest rewrites and a foreign tool's snapshot expiry run out of
 band; compaction is refused ([Operations](@/docs/operations.md#compaction)). After
@@ -147,8 +153,8 @@ warning   this answer includes the hot window, so it is only valid for now —
           those intervals are still being corrected
 ```
 
-**The footer is the point**: the boundary the result was computed against, and
-whether it reproduces. `--historical` reads the settled history alone, with no
+The footer names the boundary the result was computed against and whether it
+reproduces. `--historical` reads the settled history alone, with no
 load on PostgreSQL; `--operational` reads the recent window alone. `explain` shows
 the schema and the same provenance without running the statement. A statement of
 `-` reads from standard input:
@@ -163,7 +169,11 @@ meterstore query - < settlement.sql
 meterstore export 41373559241 --output 41373559241.parquet \
     --from 2025-01-01T00:00:00Z --to 2027-01-01T00:00:00Z
 meterstore export 41373559241 --output before.csv --known-at 2026-11-30T00:00:00Z
+meterstore export 41373559241 --output history.csv --scope tenant=north
 ```
+
+`--scope` is required once per identity column the table declares: the file leaves
+the store, so it may hold only one party's readings.
 
 One row per interval in force, with the unit, resolution, quality code, version,
 source and `known_at`, the knowledge cut the rows answer to. The extension picks
@@ -302,8 +312,8 @@ settled history belong on the catalogue, not on Flight.
 
 The example shows the default Flight limits. Each value must be positive.
 The memory budget is shared across executions. See [Flight resource limits](@/docs/interop.md#flight-resource-limits)
-for error codes and what counts against the budget. Ctrl-C cancels Flight work
-and stops both listeners.
+for error codes and what counts against the budget. Ctrl-C or SIGTERM cancels Flight
+work and stops both listeners.
 
 > **Unauthenticated, both of them.** The library hands back a tonic service and
 > an axum router to wrap in your own authentication and TLS; the CLI binds them
@@ -319,7 +329,8 @@ meterstore purge --table readings_versions --confirm readings_versions
 
 The only operation in the crate that deletes stored readings — every partition,
 the catalogue entry and the data files in object storage. There is no recovery
-path, which is why the name has to be given twice.
+path, which is why the name has to be given twice. Repeating an interrupted purge
+finishes it.
 
 ## The erasure trail
 
@@ -331,8 +342,8 @@ meterstore erasures --since 2026-07-01T00:00:00Z --until 2026-10-01T00:00:00Z \
                     --trigger retention
 ```
 
-Each audit row identifies **time, reason, actor and trigger** — and not *whose*, since the natural identifier is what is being
-destroyed.
+Each audit row identifies **time, reason, actor and trigger** — and not *whose*,
+since the natural identifier is what is being destroyed.
 
 The TRIGGER column distinguishes `request` from `retention`.
 [How to interpret the trail](@/docs/privacy.md#the-trail-as-evidence).
@@ -359,5 +370,5 @@ all. [Privacy and retention →](@/docs/privacy.md) Scheduled expiry runs throug
 ## No `meterstore append`
 
 Mapping an MSCONS message, an SMGW push or a utility's CSV to readings — which
-OBIS code, which network operator, which Messlokation — is an application's job.
+OBIS code, which operator, which Messlokation — is an application's job.
 See [Writing readings](@/docs/writing.md).

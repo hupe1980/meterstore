@@ -193,6 +193,8 @@ mod rest {
         url
     }
 
+    use axum::response::IntoResponse;
+
     async fn load(url: &str, ca: Option<&Path>) -> meterstore::Result<iceberg::table::Table> {
         let rest = IcebergRestCatalog {
             uri: url,
@@ -200,6 +202,7 @@ mod rest {
             namespace: "metering",
             warehouse_uri: "file:///tmp",
             file_target_bytes: 1024,
+            auth: Default::default(),
             props: Default::default(),
         };
         rest.build().await?.cold().load(TestHarness::TABLE).await
@@ -229,6 +232,44 @@ mod rest {
         }
         assert!(load(&url.replace("https:", "http:"), None).await.is_err());
         load(&url, Some(valid.ca.path())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_configured_token_authenticates_the_rest_client() {
+        use meterstore::settings::ColdSettings;
+        let h = TestHarness::start().await.unwrap();
+        let app = CatalogFacade::new(h.cold().catalog())
+            .router()
+            .layer(axum::middleware::from_fn(
+                |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                    match request.headers().get("authorization") {
+                        Some(v) if v == "Bearer hidden" => next.run(request).await,
+                        _ => axum::http::StatusCode::UNAUTHORIZED.into_response(),
+                    }
+                },
+            ));
+        let chain = Chain::new("127.0.0.1", false);
+        let mut settings = ColdSettings {
+            uri: serve(&chain, app).await,
+            warehouse: "file:///tmp".into(),
+            ca_file: Some(chain.ca.path().to_owned()),
+            file_target_bytes: 1024,
+            namespace: "metering".into(),
+            ..Default::default()
+        };
+        assert!(
+            open(&settings).await.is_err(),
+            "the catalogue wants a token"
+        );
+        settings.properties.insert("token".into(), "hidden".into());
+        open(&settings).await.expect("authenticated");
+        let text = format!("{settings:?}");
+        assert!(text.contains("token") && !text.contains("hidden"), "{text}");
+    }
+
+    async fn open(settings: &meterstore::settings::ColdSettings) -> meterstore::Result<()> {
+        let tier = settings.build().await?.expect("a warehouse");
+        tier.cold().load(TestHarness::TABLE).await.map(drop)
     }
 
     #[tokio::test]
@@ -302,6 +343,7 @@ mod rest {
     fn rest_debug_excludes_credentials() {
         let catalog = IcebergRestCatalog {
             uri: "https://user:secret@catalog",
+            auth: Default::default(),
             props: [("token".into(), "hidden".into())].into(),
             ..Default::default()
         };

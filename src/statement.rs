@@ -444,6 +444,24 @@ pub(crate) async fn run_with_outcome(
     run_all(conn, statements).await
 }
 
+/// The rows an application commits in the store's write transaction, and the
+/// people they are about.
+///
+/// The readings of the write name their subjects by reference, and the rows
+/// beside them are about the same people. A backend holds those references
+/// against erasure until the transaction ends: an erasure then either waits and
+/// its cascade removes the rows, or has already destroyed the mapping and the
+/// write is refused.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApplicationRows<'a> {
+    /// The statements that write them, in order.
+    pub statements: &'a [ApplicationStatement],
+    /// The registry namespace the references belong to.
+    pub namespace: &'a str,
+    /// The subject references the write's readings carry.
+    pub subjects: &'a [String],
+}
+
 /// Check every statement before a transaction opens.
 pub(crate) fn check_all(statements: &[ApplicationStatement]) -> Result<()> {
     statements.iter().try_for_each(ApplicationStatement::check)
@@ -497,11 +515,28 @@ pub(crate) async fn run_all(
             return Err(statement_failure(statement.statement(), e));
         }
     }
-    Ok(())
+    if statements.is_empty() {
+        return Ok(());
+    }
+    check_deferred(conn).await
+}
+
+/// Check the constraints PostgreSQL would otherwise check at `COMMIT`.
+///
+/// A correction below the watermark is published before its statements commit,
+/// so a constraint that waits for the commit refuses the application's rows
+/// when the correction can no longer be withheld.
+pub(crate) async fn check_deferred(conn: &mut sqlx::PgConnection) -> crate::Result<()> {
+    const CHECK: &str = "SET CONSTRAINTS ALL IMMEDIATE";
+    sqlx::query(CHECK)
+        .execute(conn)
+        .await
+        .map(drop)
+        .map_err(|e| statement_failure(CHECK, e))
 }
 
 /// Classify one application statement's failure; see [`run_all`].
-fn statement_failure(statement: &str, e: sqlx::Error) -> crate::Error {
+pub(crate) fn statement_failure(statement: &str, e: sqlx::Error) -> crate::Error {
     let Some(db) = e.as_database_error() else {
         return crate::Error::Storage(format!(
             "application statement {statement:?} failed, so nothing was written: {e}"
@@ -514,6 +549,19 @@ fn statement_failure(statement: &str, e: sqlx::Error) -> crate::Error {
             operation: format!("application statement {statement:?}"),
             waited_ms: None,
         },
+        // The server went away or ran out of something: connection exceptions,
+        // insufficient resources, an administrator's shutdown, system errors.
+        // The statement is not at fault and may well pass on a repeat.
+        Some(code)
+            if ["08", "53", "57P", "58"]
+                .iter()
+                .any(|class| code.starts_with(class)) =>
+        {
+            crate::Error::Storage(format!(
+                "application statement {statement:?} failed ({code}), so nothing was written: {}",
+                db.message()
+            ))
+        }
         // The primary message only: PostgreSQL's `DETAIL` for a constraint
         // violation prints the failing row, which is the application's data.
         code => crate::Error::StatementFailed {

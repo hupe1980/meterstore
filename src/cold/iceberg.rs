@@ -20,7 +20,7 @@ use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
 use iceberg::writer::file_writer::ParquetWriterBuilder;
 use iceberg::writer::file_writer::location_generator::{
-    DefaultFileNameGenerator, DefaultLocationGenerator,
+    DefaultFileNameGenerator, DefaultLocationGenerator, LocationGenerator,
 };
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
@@ -351,6 +351,11 @@ impl IcebergCold {
                 .map(|s| s.snapshot_id()),
         );
 
+        // A tag or a branch names a snapshot somebody means to keep, and the
+        // catalogue refuses to expire one: a single tagged settlement would fail
+        // every expiry after it.
+        protected.extend(referenced_snapshots(metadata)?);
+
         let doomed: Vec<i64> = ordered
             .iter()
             .filter(|s| s.timestamp_ms() < cutoff_ms)
@@ -479,6 +484,7 @@ impl IcebergCold {
     ) -> Result<Vec<crate::planner::FileStats>> {
         use crate::encode::schema::col;
         use crate::planner::{FileStats, VersionStats};
+        use futures::StreamExt;
 
         let loaded = self.load(table).await?;
         let metadata = loaded.metadata();
@@ -503,12 +509,23 @@ impl IcebergCold {
             .map_err(ice)?;
 
         let mut stats = Vec::new();
-        for manifest_file in manifest_list.entries() {
-            let manifest = loaded
-                .manifest_reader()
-                .read(manifest_file)
-                .await
-                .map_err(ice)?;
+        // One commit adds one manifest and nothing merges them, so a table holds
+        // one per archived day: those of other months are skipped unread, and the
+        // rest are read side by side.
+        let relevant: Vec<_> = manifest_list
+            .entries()
+            .iter()
+            .filter(|m| !outside_range(m, metadata, from_id, range))
+            .cloned()
+            .collect();
+        let mut manifests = futures::stream::iter(relevant)
+            .map(|file| {
+                let loaded = loaded.clone();
+                async move { loaded.manifest_reader().read(&file).await.map_err(ice) }
+            })
+            .buffered(MANIFEST_READS);
+        while let Some(manifest) = manifests.next().await {
+            let manifest = manifest?;
             for entry in manifest.entries() {
                 // Deleted entries still appear in a manifest; only live data
                 // files can contribute a version to a scan.
@@ -560,7 +577,7 @@ impl IcebergCold {
 
     /// Every snapshot of the table, newest first.
     ///
-    /// The list an operator needs to answer "which snapshot did the 8th-working-day
+    /// The list an operator needs to answer "which snapshot did that
     /// settlement run against". Snapshots MeterStore wrote carry a watermark;
     /// ones an out-of-band compaction wrote do not, and both are listed because
     /// both are readable.
@@ -621,21 +638,54 @@ impl IcebergCold {
                 Ok(id)
             }
             SnapshotSelector::Timestamp(instant) => {
+                // The table's log of what was *current* when, not its list of
+                // snapshots: that also holds other branches' and staged ones, and
+                // where expiry kept a tagged January and dropped February it would
+                // answer a February question with January's state. The library cuts
+                // the log at such a gap, so an instant before it finds nothing.
                 let cutoff_ms = instant.as_millisecond();
                 metadata
-                    .snapshots()
-                    .filter(|s| s.timestamp_ms() <= cutoff_ms)
-                    .max_by_key(|s| (s.timestamp_ms(), s.snapshot_id()))
-                    .map(|s| s.snapshot_id())
+                    .history()
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.timestamp_ms <= cutoff_ms)
+                    .map(|entry| entry.snapshot_id)
                     .ok_or_else(|| {
                         Error::config(format!(
                             "{table} has no snapshot at or before {instant}: the requested \
-                             instant predates the table's history, so there is nothing to \
-                             reproduce"
+                             instant predates the table's unbroken history, so there is \
+                             nothing to reproduce. A snapshot kept by a tag is still \
+                             readable by its id"
                         ))
                     })
             }
         }
+    }
+
+    /// The snapshot `at` selects and the boundary it was read under: its own, or
+    /// its nearest ancestor's when an out-of-band commit wrote it.
+    async fn pin(&self, table: &str, at: SnapshotSelector) -> Result<(i64, TieringWatermark)> {
+        let snapshot_id = self.resolve_snapshot(table, at).await?;
+        let loaded = self.load(table).await?;
+        let metadata = loaded.metadata();
+        let mut next = metadata.snapshot_by_id(snapshot_id);
+        for _ in 0..=metadata.snapshots().count() {
+            let Some(snapshot) = next else { break };
+            let properties = &snapshot.summary().additional_properties;
+            if let Some(value) = properties.get(WATERMARK_PROPERTY) {
+                return Ok((snapshot_id, TieringWatermark::from_property(value)?));
+            }
+            next = snapshot
+                .parent_snapshot_id()
+                .and_then(|id| metadata.snapshot_by_id(id));
+        }
+        // The boundary bounds the scan, so a guessed one is a wrong answer: the
+        // epoch would read this snapshot as empty.
+        Err(Error::config(format!(
+            "snapshot {snapshot_id} of {table} states no tiering boundary, and no snapshot it \
+             descends from is left that does, so what it held below the boundary cannot be \
+             told. Pin a snapshot MeterStore committed"
+        )))
     }
 
     /// Load a table, or report it missing.
@@ -651,6 +701,32 @@ impl IcebergCold {
             .map_err(ice)
     }
 
+    /// Write `batches` as data files of `table`, leaving none behind on failure.
+    ///
+    /// A source can fail after hours of files are already closed, and no snapshot
+    /// will ever name them.
+    async fn write_data_files(
+        &self,
+        table: &Table,
+        batches: BatchStream,
+        hints: WriteHints,
+    ) -> Result<(Vec<iceberg::spec::DataFile>, u64)> {
+        let locations = RecordedLocations::new(table)?;
+        let written = self
+            .write_files_at(table, batches, hints, locations.clone())
+            .await;
+        if written.is_err() {
+            // No commit was attempted and every name carries a fresh id, so
+            // nothing can reference these.
+            for path in locations.take() {
+                if let Err(e) = table.file_io().delete(&path).await {
+                    warn!(path, error = %e, "file of a failed write not removed");
+                }
+            }
+        }
+        written
+    }
+
     /// Write a stream of batches as Parquet data files and return them.
     ///
     /// Streaming rather than taking a slice, because the caller's input is a
@@ -660,11 +736,12 @@ impl IcebergCold {
     ///
     /// Returns the row count alongside the files, since a streaming caller has
     /// no other way to learn it.
-    async fn write_data_files(
+    async fn write_files_at(
         &self,
         table: &Table,
         mut batches: BatchStream,
         hints: WriteHints,
+        location: RecordedLocations,
     ) -> Result<(Vec<iceberg::spec::DataFile>, u64)> {
         use futures::StreamExt;
 
@@ -681,7 +758,6 @@ impl IcebergCold {
         let write_schema = std::sync::Arc::new(
             iceberg::arrow::schema_to_arrow_schema(&iceberg_schema).map_err(ice)?,
         );
-        let location = DefaultLocationGenerator::new(table.metadata()).map_err(ice)?;
         let names = DefaultFileNameGenerator::new(
             "data".to_string(),
             Some(file_suffix()),
@@ -905,6 +981,10 @@ impl IcebergCold {
             let txn = Transaction::new(&base);
             let action = txn
                 .fast_append()
+                // The library's duplicate check reads every manifest of the table
+                // on every commit. It looks for a path added twice, and each path
+                // here carries a fresh random id.
+                .with_check_duplicate(false)
                 .add_data_files(data_files.clone())
                 .set_snapshot_properties(properties);
 
@@ -950,43 +1030,39 @@ impl IcebergCold {
                     // summary against what is now current — which is the whole
                     // reason this loop is not the library's.
                     //
-                    // No guard on `attempt` here: the loop bound is the guard.
-                    // Carrying a second one meant the final conflict fell through
-                    // to the arm below and returned a raw Iceberg error, so the
-                    // exhaustion message naming the real cause was unreachable —
-                    // and an operator saw a catalogue conflict rather than "a
-                    // writer is committing continuously".
+                    // The last attempt re-reads too: a conflict does not say that
+                    // nothing landed, and the exhaustion below discards files.
                     debug!(
                         table,
                         attempt, "commit conflict; re-deriving against a fresh base"
                     );
                     if attempt + 1 < COMMIT_ATTEMPTS {
                         tokio::time::sleep(backoff(attempt)).await;
-                        let previous = current_snapshot_id(&base);
-                        base = self.load(table).await?;
-                        let landed_since = snapshots_since(&base, previous);
-                        // A commit can land and still be answered as a conflict —
-                        // a proxy that retried the request. Ours is then already
-                        // in the history, and a retry would offer the same files
-                        // a second time.
-                        if let Some(id) = find_commit(&landed_since, &commit_id) {
-                            return Ok(info(id));
-                        }
-                        // A correction decided which of its rows are replays
-                        // against the base it read. A row-carrying commit landing
-                        // since may hold the same readings, so the decision is
-                        // stale and only the caller can make it again.
-                        if matches!(summary, Summary::Preserve)
-                            && rows > 0
-                            && landed_since.iter().any(carries_rows_without_advancing)
-                        {
-                            self.discard(table, &base, &data_files, true).await;
-                            return Err(Error::Storage(format!(
-                                "{table}: another writer added rows while this correction \
-                                 was being committed, so which of its rows are replays must \
-                                 be decided again; redeliver"
-                            )));
-                        }
+                    }
+                    let previous = current_snapshot_id(&base);
+                    base = self.load(table).await?;
+                    let landed_since = snapshots_since(&base, previous);
+                    // A commit can land and still be answered as a conflict — a
+                    // proxy that retried the request. Ours is then already in the
+                    // history, and a retry would offer the same files a second
+                    // time.
+                    if let Some(id) = find_commit(&landed_since, &commit_id) {
+                        return Ok(info(id));
+                    }
+                    // A correction decided which of its rows are replays against
+                    // the base it read. A row-carrying commit landing since may
+                    // hold the same readings, so the decision is stale and only
+                    // the caller can make it again.
+                    if matches!(summary, Summary::Preserve)
+                        && rows > 0
+                        && landed_since.iter().any(carries_rows_without_advancing)
+                    {
+                        self.discard(table, &base, &data_files, true).await;
+                        return Err(Error::Storage(format!(
+                            "{table}: another writer added rows while this correction \
+                             was being committed, so which of its rows are replays must \
+                             be decided again; redeliver"
+                        )));
                     }
                 }
                 Err(e) => {
@@ -1012,9 +1088,8 @@ impl IcebergCold {
             }
         }
 
-        // Every attempt lost the compare-and-swap, which is the one failure that
-        // says positively that nothing landed: a conflict *is* the catalogue
-        // reporting that somebody else's commit is the one in place.
+        // Every attempt was answered with a conflict, and the history read after
+        // the last one does not hold this commit.
         self.discard(table, &base, &data_files, true).await;
         Err(Error::Storage(format!(
             "{table}: {COMMIT_ATTEMPTS} commit attempts all lost the compare-and-swap; \
@@ -1370,6 +1445,89 @@ fn policy_properties(policy: &MaintenancePolicy) -> HashMap<String, String> {
 /// exhaustion diagnostic below can state the figure a reader will count.
 const COMMIT_ATTEMPTS: u32 = 4;
 
+/// Iceberg's own data-file locations, remembering each one handed out.
+///
+/// A writer that fails returns its error and not its files, so this is the only
+/// record of what a failed write left in the object store.
+#[derive(Clone)]
+struct RecordedLocations {
+    inner: DefaultLocationGenerator,
+    paths: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl RecordedLocations {
+    fn new(table: &Table) -> Result<Self> {
+        Ok(Self {
+            inner: DefaultLocationGenerator::new(table.metadata()).map_err(ice)?,
+            paths: std::sync::Arc::default(),
+        })
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.paths.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl LocationGenerator for RecordedLocations {
+    fn generate_location(
+        &self,
+        partition_key: Option<&iceberg::spec::PartitionKey>,
+        file_name: &str,
+    ) -> String {
+        let path = self.inner.generate_location(partition_key, file_name);
+        self.paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.clone());
+        path
+    }
+}
+
+/// How many manifests are read at once.
+const MANIFEST_READS: usize = 16;
+
+/// Whether a manifest's partition summary proves that none of its files hold a
+/// `from` in `range`.
+///
+/// Only the month partition of `from` is read. A summary that is absent, or a
+/// bound of another width, proves nothing.
+fn outside_range(
+    manifest: &iceberg::spec::ManifestFile,
+    metadata: &iceberg::spec::TableMetadata,
+    from_id: i32,
+    range: (Timestamp, Timestamp),
+) -> bool {
+    let Some(at) = metadata
+        .partition_spec_by_id(manifest.partition_spec_id)
+        .and_then(|spec| {
+            spec.fields().iter().position(|f| {
+                f.source_id == from_id && f.transform == iceberg::spec::Transform::Month
+            })
+        })
+    else {
+        return false;
+    };
+    let Some(field) = manifest.partitions.as_ref().and_then(|p| p.get(at)) else {
+        return false;
+    };
+    let month =
+        |bound: Option<&Vec<u8>>| Some(i32::from_le_bytes(bound?.as_slice().try_into().ok()?));
+    let (Some(first), Some(last)) = (
+        month(field.lower_bound.as_deref()),
+        month(field.upper_bound.as_deref()),
+    ) else {
+        return false;
+    };
+    !field.contains_null
+        && (last < months_since_epoch(range.0) || first > months_since_epoch(range.1))
+}
+
+/// Iceberg's `month` transform of an instant: whole UTC months since 1970-01.
+fn months_since_epoch(at: Timestamp) -> i32 {
+    let date = jiff::tz::TimeZone::UTC.to_datetime(at).date();
+    (i32::from(date.year()) - 1970) * 12 + i32::from(date.month()) - 1
+}
+
 /// Base backoff between commit attempts.
 const COMMIT_BACKOFF_MS: u64 = 50;
 
@@ -1431,11 +1589,43 @@ impl datafusion::catalog::TableProvider for RefreshingProvider {
         let external = |e: Error| datafusion::common::DataFusionError::External(Box::new(e));
 
         let loaded = self.cold.load(&self.table).await.map_err(external)?;
-        let provider = iceberg_datafusion::IcebergStaticTableProvider::try_new_from_table(loaded)
-            .await
-            .map_err(|e| external(ice(e)))?;
-        let pushable = cold_pushable(filters, &self.schema);
-        provider.scan(state, projection, &pushable, limit).await
+        // A scan resolves names against the schema its *snapshot* was written
+        // with, and declaring a column commits no snapshot: until the next cold
+        // commit the head predates the column. Bound to the head's own schema,
+        // the scan asks only for what that snapshot has, and `conform` answers
+        // the rest with null.
+        let head = loaded.metadata().current_snapshot_id();
+        let provider = match head {
+            Some(head) => {
+                iceberg_datafusion::IcebergStaticTableProvider::try_new_from_table_snapshot(
+                    loaded, head,
+                )
+                .await
+            }
+            None => {
+                iceberg_datafusion::IcebergStaticTableProvider::try_new_from_table(loaded).await
+            }
+        }
+        .map_err(|e| external(ice(e)))?;
+
+        let stored = provider.schema();
+        let pushable = cold_pushable(filters, &stored);
+        if stored == self.schema {
+            return provider.scan(state, projection, &pushable, limit).await;
+        }
+        let wanted = match projection {
+            Some(indices) => std::sync::Arc::new(self.schema.project(indices)?),
+            None => self.schema.clone(),
+        };
+        let present: Vec<usize> = wanted
+            .fields()
+            .iter()
+            .filter_map(|f| stored.index_of(f.name()).ok())
+            .collect();
+        let scanned = provider
+            .scan(state, Some(&present), &pushable, limit)
+            .await?;
+        crate::planner::conform(scanned, &wanted)
     }
 
     fn supports_filters_pushdown(
@@ -1817,7 +2007,25 @@ impl ColdStore for IcebergCold {
         // would make "the data is gone" false in the one operation that claims
         // it. This loads the metadata, drops the entry, then deletes the data
         // files, manifests and metadata.
-        self.catalog.purge_table(&ident).await.map_err(ice)?;
+        let loaded = self.catalog.load_table(&ident).await.map_err(ice)?;
+        if let Err(error) = self.catalog.purge_table(&ident).await {
+            // Still listed: nothing is lost, and a repeat starts over.
+            if self.catalog.table_exists(&ident).await.map_err(ice)? {
+                return Err(ice(error));
+            }
+            // The entry is gone and files may not be. Nothing names them any
+            // more but the metadata held here, so a repeat would find no table
+            // and report a purge that never finished.
+            warn!(table, %error, "the purge dropped the table and not its files; deleting them");
+            iceberg::drop_table_data(&loaded).await.map_err(|again| {
+                Error::Storage(format!(
+                    "{table}: the catalogue no longer lists the table and its files could not \
+                     all be deleted ({again}). Repeating the purge cannot find them: delete \
+                     everything under {}",
+                    loaded.metadata().location()
+                ))
+            })?;
+        }
         info!(table, "cold table purged");
         Ok(())
     }
@@ -1895,6 +2103,10 @@ impl ColdStore for IcebergCold {
         }))
     }
 
+    async fn pin(&self, table: &str, at: SnapshotSelector) -> Result<(i64, TieringWatermark)> {
+        IcebergCold::pin(self, table, at).await
+    }
+
     async fn snapshots(&self, table: &str) -> Result<Vec<SnapshotInfo>> {
         IcebergCold::snapshots(self, table).await
     }
@@ -1956,13 +2168,15 @@ impl ColdStore for IcebergCold {
         if find_commit(&since, commit_id).is_some() {
             return Ok(CommitLanding::Landed);
         }
+        if current_snapshot_id(&loaded) == Some(base) {
+            return Ok(CommitLanding::Pending);
+        }
         // The walk stops at `base` or where the chain ends; only the first
         // proves the commit is not in between.
-        let reached_base = current_snapshot_id(&loaded) == Some(base)
-            || since
-                .last()
-                .and_then(|s| s.parent_snapshot_id())
-                .is_some_and(|parent| parent == base);
+        let reached_base = since
+            .last()
+            .and_then(|s| s.parent_snapshot_id())
+            .is_some_and(|parent| parent == base);
         Ok(if reached_base {
             CommitLanding::Absent
         } else {
@@ -1987,6 +2201,21 @@ impl ColdStore for IcebergCold {
         self.append_with_summary(table, batches, hints, Summary::Preserve, None)
             .await
     }
+}
+
+/// The snapshots a branch or a tag names.
+///
+/// Read through the metadata's own serialised form, the only public one that
+/// carries every ref.
+fn referenced_snapshots(metadata: &iceberg::spec::TableMetadata) -> Result<Vec<i64>> {
+    let json = serde_json::to_value(metadata)?;
+    Ok(json
+        .get("refs")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flat_map(|refs| refs.values())
+        .filter_map(|r| r.get("snapshot-id").and_then(serde_json::Value::as_i64))
+        .collect())
 }
 
 /// The nearest value of `key` in a snapshot summary, walking back the parent

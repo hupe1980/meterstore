@@ -354,10 +354,12 @@ async fn system_tables_show_every_table() {
     // Archive both first: `system.snapshots` is a list of committed cold states,
     // and a table that has never archived legitimately has none — asserting
     // against an empty relation would prove nothing about attribution.
-    catalog
+    for (_, outcome) in catalog
         .archive_all(START + SignedDuration::from_hours(24 * 2), 4)
         .await
-        .expect("archive");
+    {
+        outcome.expect("archive");
+    }
     catalog
         .refresh_system_tables(START + SignedDuration::from_hours(24 * 3))
         .await
@@ -434,8 +436,7 @@ async fn archiving_the_whole_catalog_reports_per_table() {
 
     let outcomes = catalog
         .archive_all(START + SignedDuration::from_hours(24 * 2), 4)
-        .await
-        .expect("archive all");
+        .await;
 
     let names: Vec<&str> = outcomes.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(
@@ -993,10 +994,20 @@ async fn a_failing_table_reaches_the_caller_as_the_error_it_raised() {
         .archive(START + SignedDuration::from_hours(24 * 30), 4)
         .await
         .expect_err("the hot table is gone");
-    let through_catalog = catalog
+    let mut outcomes = catalog
         .archive_all(START + SignedDuration::from_hours(24 * 30), 4)
         .await
-        .expect_err("so the catalog cannot archive it either");
+        .into_iter();
+    let (name, outcome) = outcomes.next().expect("the failing table");
+    assert_eq!(name, SECOND);
+    let through_catalog = outcome.expect_err("so the catalog cannot archive it either");
+    let (name, outcome) = outcomes.next().expect("the table after it");
+    assert_eq!(name, TestHarness::TABLE);
+    assert!(!outcome.expect("its own run").is_empty());
+    let status = catalog
+        .status(START + SignedDuration::from_hours(24 * 30))
+        .await;
+    assert!(status[0].1.is_err() && status[1].1.is_ok());
 
     assert_eq!(
         through_catalog.to_string(),

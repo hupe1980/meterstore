@@ -644,7 +644,8 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
     /// cold table still holds that is no longer declared**. Both tiers keep such
     /// a column, and rows written before the declaration was withdrawn carry
     /// values in it; a scan of the declared columns alone would archive them as
-    /// null, and dropping the partition would then destroy the values.
+    /// null, and dropping the partition would then destroy the values. One that
+    /// PostgreSQL does not hold carries nothing and is left out of the scan.
     ///
     /// A store whose cold store cannot report its schema is not quarantined; it
     /// simply cannot be checked, and quarantining it would claim a mismatch
@@ -659,7 +660,12 @@ impl<H: HotStore, C: ColdStore> Archiver<H, C> {
         compatibility.require_safe(table)?;
         compatibility.require_applied(table)?;
         for change in &compatibility.changes {
-            if let crate::evolution::SchemaChange::Dropped { name, safe: true } = change {
+            // A column added to the Iceberg table by another tool, or left there
+            // by a PostgreSQL that was rebuilt: no hot row carries it, and the
+            // writer stores null for a nullable column the batch lacks.
+            if let crate::evolution::SchemaChange::Dropped { name, safe: true } = change
+                && self.hot.has_column(table, name).await?
+            {
                 spec = spec.with_extra_column(name.clone());
             }
         }

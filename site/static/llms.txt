@@ -5,6 +5,7 @@
 ## Operator guides
 
 - [Getting started](https://hupe1980.github.io/meterstore/docs/getting-started/): Install the library or CLI and configure a store.
+- [Architecture](https://hupe1980.github.io/meterstore/docs/architecture/): How the watermark splits a query and how archival survives a crash.
 - [Storage model](https://hupe1980.github.io/meterstore/docs/storage-model/): Interpret interval identity, correction versions and energy-sharing provenance.
 - [Writing readings](https://hupe1980.github.io/meterstore/docs/writing/): Append deliveries, publish Ersatzwerte and corrections conditionally, and commit the application's own rows in the same transaction.
 - [Querying](https://hupe1980.github.io/meterstore/docs/querying/): Read resolved measurements, see which tiers contributed and export a location's history as Parquet or CSV.
@@ -12,10 +13,11 @@
 - [Configuration](https://hupe1980.github.io/meterstore/docs/configuration/): Declare tables, TLS, catalogues, and run on PostgreSQL alone with `catalog = "none"`.
 - [Reproducibility](https://hupe1980.github.io/meterstore/docs/reproducibility/): Reproduce a settlement using a snapshot, version ceiling or transaction-time cutoff.
 - [Tenant privacy](https://hupe1980.github.io/meterstore/docs/privacy/): Separate registry namespaces, preview mapping expiry and audit erasure history.
+- [External engines](https://hupe1980.github.io/meterstore/docs/interop/): Resolve corrections in DuckDB, PyIceberg, Spark or Trino, and query both tiers over Flight SQL.
 - [CLI](https://hupe1980.github.io/meterstore/docs/cli/): Run SQL, schedule archival and interpret JSON reports.
 - [Operations](https://hupe1980.github.io/meterstore/docs/operations/): Monitor watermarks, rehearse recovery and decide which errors to retry.
-- [All guides](https://hupe1980.github.io/meterstore/docs/): Configuration, operations, external engines and retention.
 
 ## API
 
 - [Rust API reference](https://docs.rs/meterstore/): Public types, methods and examples.
+- [Changelog](https://github.com/hupe1980/meterstore/blob/main/CHANGELOG.md): What each release changes.

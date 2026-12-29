@@ -1,10 +1,9 @@
 //! MSCONS correction versions and the scopes they are comparable within.
 //!
-//! The MSCONS application handbook specifies a numeric version
-//! label of at least 14 digits, monotonically ascending, **assigned by the
-//! network operator on a monthly basis**. The last clause is the one that bites:
-//! a version is only meaningful relative to the (operator, month) that issued
-//! it, so comparing versions across scopes silently picks wrong values.
+//! The **sender** of a message assigns its version `[MSCONS AHB 3.2 Kap. 5.1]`,
+//! a timestamp in digits. This crate compares versions only within one
+//! (operator, month) scope, the operator being that sender's Marktpartner-ID:
+//! comparing across scopes silently picks wrong values.
 //!
 //! [`ScopedVersion`] makes that rule unrepresentable-if-violated: there is no
 //! `Ord` impl, only [`ScopedVersion::try_cmp`], which errors on mismatch.
@@ -178,7 +177,7 @@ impl fmt::Display for Version {
     }
 }
 
-/// The (network operator, month) pair a [`Version`] is comparable within.
+/// The (operator, month) pair a [`Version`] is comparable within.
 ///
 /// Stored as a canonical `"<operator>:<YYYY-MM>"` string so it dictionary-encodes
 /// well and remains greppable in the lake — twenty-one characters, the same
@@ -187,7 +186,7 @@ impl fmt::Display for Version {
 ///
 /// # The operator is parsed, not carried
 ///
-/// It is the **Marktpartner-ID** of the network operator that issued the
+/// It is the **Marktpartner-ID** of the party that assigned the
 /// version — what MSCONS puts in `NAD+MS`, and the identifier
 /// [`MeasurementSource::Mscons`] carries. Past the constructor a
 /// wrong-but-plausible operator is simply a *different scope*, so a correction
@@ -222,7 +221,7 @@ impl fmt::Display for Version {
 pub struct VersionScope(String);
 
 impl VersionScope {
-    /// Build a scope from a network operator's Marktpartner-ID and an explicit
+    /// Build a scope from the assigning party's Marktpartner-ID and an explicit
     /// year/month.
     ///
     /// **Prefer [`VersionScope::for_interval`].** This constructor cannot tell
@@ -276,7 +275,7 @@ impl VersionScope {
     /// use metering::series::interval::Sparte;
     /// # fn ts(s: &str) -> jiff::Timestamp { s.parse().unwrap() }
     ///
-    /// // The network operator's Marktpartner-ID, as MSCONS carries it in NAD+MS.
+    /// // The sender's Marktpartner-ID, as MSCONS carries it in NAD+MS.
     /// let nb = "9900000000003";
     ///
     /// // 02:00 local on 1 March: already March, still the February gas month.
@@ -309,7 +308,7 @@ impl VersionScope {
         &self.0[at + 1..]
     }
 
-    /// The network operator that assigned versions in this scope.
+    /// The market partner that assigned versions in this scope.
     ///
     /// The half before the separator, which is the half PostgreSQL's
     /// `split_part(version_scope, ':', 1)` takes in the one-operator exclusion.
@@ -433,7 +432,7 @@ where
 {
     operator.try_into().map_err(|e| {
         Error::config(format!(
-            "a version scope's operator is the network operator's Marktpartner-ID, \
+            "a version scope's operator is the Marktpartner-ID of the version's sender, \
              as MSCONS carries it in NAD+MS: {e}. A version is only comparable within \
              the (operator, month) that issued it, so a wrong one is a scope of its \
              own — the correction never supersedes, and both rows survive into the \
@@ -528,7 +527,7 @@ impl ScopedVersion {
     ///
     /// **The scope is carried over, never re-derived.** A version is comparable
     /// only within its `(operator, month)` scope, and the hot tier's exclusion
-    /// constraint refuses a second network operator for one reading — so minting
+    /// constraint refuses a second operator for one reading — so minting
     /// a successor under the *caller's* scope would either be incomparable with
     /// what it means to supersede or be rejected outright. It continues the
     /// sequence that is already there.
@@ -737,7 +736,7 @@ mod tests {
 
     #[test]
     fn the_permissive_constructor_still_accepts_what_arrived() {
-        // Refusing to *store* a short version that a network operator actually
+        // Refusing to *store* a short version that a sender actually
         // sent would lose regulated data we already hold.
         assert!(Version::new(42).is_ok());
         assert!(!Version::new(42).unwrap().is_well_formed());

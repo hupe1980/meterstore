@@ -1093,7 +1093,9 @@ async fn point_replays_compare_selected_quality_and_unit_in_both_tiers() {
             .assert_on(meterstore::ReplayField::Unit),
     )
     .await;
-    let mut original = zsg(START, 1, 10, 1);
+    // A code `metering` reads no unit from, so the unit is the delivery's to
+    // state and two deliveries can differ in it alone.
+    let mut original = zsg_register(MELO, "7-0:41.0.0", START, 1, 10, 1);
     original.sparte = Sparte::Gas;
     store
         .append_readings(std::slice::from_ref(&original))

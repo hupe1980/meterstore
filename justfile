@@ -268,8 +268,8 @@ deny:
     #!/usr/bin/env bash
     set -uo pipefail
     if ! command -v cargo-deny >/dev/null 2>&1; then
-      echo "cargo-deny is not installed; CI still runs it. \`cargo install cargo-deny\`" >&2
-      exit 0
+      echo "cargo-deny is not installed, so nothing was checked: \`cargo install cargo-deny\`" >&2
+      exit 1
     fi
     cargo deny --all-features check
 
@@ -334,7 +334,7 @@ coverage:
 #
 # 🗄️  Write tests/stored-form/<version>.json from the current encoder
 stored-form:
-    cargo test --test it stored_form::write_this_release -- --ignored --exact
+    cargo test --all-features --test it stored_form::write_this_release -- --ignored --exact
 
 # --- sources ----------------------------------------------------------------
 

@@ -390,6 +390,7 @@ async fn duplicate_receipts_identify_the_exact_stored_version_on_either_tier() {
         let original = reading_at(at, 30, 1, QualityFlag::Estimated);
         let mut retried = reading_at(at, 30, 1, QualityFlag::Measured);
         retried.recorded_at += SignedDuration::from_hours(1);
+        retried.series.resolution = None;
         retried.series.intervals[0] = MeterInterval::new(
             at,
             at + SignedDuration::from_mins(5),
@@ -437,7 +438,7 @@ async fn current_value(store: &meterstore::MeterStore) -> String {
 }
 
 #[tokio::test]
-async fn single_tier_hot_writes_share_the_archival_guard_with_the_insert_transaction() {
+async fn a_single_tier_write_waits_for_no_archival_of_another_window() {
     use meterstore::tiering::store::HotStore;
     use meterstore::{Database, DatabaseOptions, PostgresHot, TableConfig};
 
@@ -453,7 +454,15 @@ async fn single_tier_hot_writes_share_the_archival_guard_with_the_insert_transac
     let hot = PostgresHot::new(database);
     let batch =
         meterstore::encode::to_record_batch(&[reading(10, 1, QualityFlag::Measured)]).unwrap();
-    let write = || hot.append_single_tier(h.config(), &batch, h.cold().as_ref(), None, &[]);
+    let write = || {
+        hot.append_single_tier(
+            h.config(),
+            &batch,
+            h.cold().as_ref(),
+            None,
+            Default::default(),
+        )
+    };
 
     let lease = h
         .hot()
@@ -461,13 +470,10 @@ async fn single_tier_hot_writes_share_the_archival_guard_with_the_insert_transac
         .await
         .unwrap()
         .unwrap();
-    let err = write().await.unwrap_err();
-    assert!(matches!(err, meterstore::Error::LockTimeout { .. }));
-    assert!(err.is_retryable());
-    lease.release().await.unwrap();
-
-    // The pool has one connection, including partition creation and validation.
+    // An archival run in progress, whichever window it is on, and a pool of one
+    // connection for partition creation and validation too.
     assert_eq!(write().await.unwrap()[0].effect, Effect::Inserted);
+    lease.release().await.unwrap();
     h.store()
         .await
         .unwrap()
@@ -475,7 +481,7 @@ async fn single_tier_hot_writes_share_the_archival_guard_with_the_insert_transac
         .archive(START + SignedDuration::from_hours(24 * 7 * 2), 1)
         .await
         .unwrap();
-    // A caller routed against START. Revalidation under the insert lock sees the new owner.
+    // A caller routed against START; the boundary has moved since.
     assert!(matches!(
         write().await.unwrap_err(),
         meterstore::Error::BoundaryMoved { .. }

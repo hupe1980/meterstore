@@ -183,13 +183,13 @@ fn as_obis(args: &ScalarFunctionArgs) -> DfResult<(StringArray, Vec<Option<ObisC
 ///
 /// Exactly as the calendar functions are. "Which registers may be summed into
 /// one kWh figure" is a rule about OBIS, and OBIS belongs to `metering` — the
-/// direction lives in value group C *and only for electricity*, `E = 63` is a
-/// fault counter rather than tariff 63, `D = 6` is a kW maximum and `D = 29` the
+/// direction lives in value group C *and only for electricity*, `E = 63` is
+/// the Fehlerregister rather than tariff 63, `D = 6` is a kW maximum and `D = 29` the
 /// kWh load profile it is derived from. Each of those is one line here and a
 /// paragraph of Codeliste citation upstream.
 ///
 /// So there is deliberately no `obis_is_energy`: it would be a *composition* —
-/// "not reactive, not a maximum, not a fault counter" — and composing a new
+/// "not reactive, not a maximum, not a Fehlerregister" — and composing a new
 /// domain rule in the storage layer is how a second implementation starts. The
 /// composition is spelled out in the documentation as SQL, where a reader can
 /// see which three rules it rests on.
@@ -283,13 +283,10 @@ fn as_quality(args: &ScalarFunctionArgs) -> DfResult<(StringArray, Vec<Option<Qu
 ///
 /// # Why the `quality` column needs these at all
 ///
-/// It is a code list, and the questions asked of it are statutory. *"May this be
-/// billed"* is § 60 Abs. 2 MsbG, and a caller spelling it
-/// `quality IN ('MEASURED', 'SUBSTITUTED')` has written a second copy of a
-/// statute into a dashboard — one that no longer agrees with the crate the day
-/// the list moves. [`completeness`](crate::session::CompletenessQuery) already
-/// delegates the same question upstream rather than keeping a local copy; this
-/// is that delegation reaching SQL.
+/// *"May this be billed"* is `metering`'s rule. A caller spelling it
+/// `quality IN ('MEASURED', 'SUBSTITUTED')` keeps a second copy in a dashboard,
+/// which disagrees with [`completeness`](crate::session::CompletenessQuery) the
+/// day the list moves.
 struct QualityPredicate {
     name: &'static str,
     test: fn(QualityFlag) -> bool,
@@ -399,8 +396,9 @@ impl ScalarUDFImpl for QualityMarketCode {
 /// `obis_tariff_register(code)` — the tariff number, or null.
 ///
 /// Null for the **total** register (`E = 0`) and null for the
-/// **Fehlerregister** (`E = 63`), which is `metering`'s own rule: reporting the
-/// fault counter as `63` invites a caller to bill it as tariff 63's consumption.
+/// **Fehlerregister** (`E = 63`), which is `metering`'s own rule: reporting
+/// it as `63` invites a caller to bill it as tariff 63's consumption, on top of a
+/// total that already includes it.
 /// `obis_is_total_register` and `obis_is_fehlerregister` tell the two apart.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ObisTariffRegister {
@@ -1210,7 +1208,7 @@ pub fn all() -> Vec<ScalarUDF> {
         ScalarUDF::from(EicNormalise::default()),
         ScalarUDF::from(QualityMarketCode::default()),
     ];
-    // The two statutory questions asked of a stored quality flag, delegated
+    // The two questions asked of a stored quality flag, delegated
     // upstream for the reason completeness delegates the first of them.
     for (name, test) in [
         (
@@ -1324,8 +1322,6 @@ mod tests {
 
     #[tokio::test]
     async fn billability_is_metering_s_rule_reaching_sql() {
-        // § 60 Abs. 2 MsbG, asked of the column rather than spelled out as an
-        // `IN` list that stops agreeing with the statute the day the list moves.
         assert_eq!(
             one_bool_q("SELECT quality_is_billable('MEASURED')").await,
             Some(true)
@@ -1472,7 +1468,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fault_counter_is_not_tariff_sixty_three() {
+    async fn the_fehlerregister_is_not_tariff_sixty_three() {
         use crate::arrow::array::AsArray;
         let batches = ctx()
             .sql(
@@ -1498,8 +1494,8 @@ mod tests {
         assert_eq!(
             value("fault"),
             None,
-            "E = 63 is a fault counter, and reporting it as tariff 63 invites \
-             billing it as consumption"
+            "E = 63 is the Fehlerregister, and reporting it as tariff 63 invites \
+             billing energy the total already holds"
         );
     }
 

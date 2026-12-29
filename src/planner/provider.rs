@@ -32,7 +32,7 @@ use crate::watermark::TieringWatermark;
 /// Which past state of the cold tier a reproducible read pins to.
 ///
 /// Iceberg keeps every commit as a snapshot, so "the table as it stood on the
-/// 8th working day" is a lookup rather than a reconstruction. That is the whole
+/// 15th Werktag" is a lookup rather than a reconstruction. That is the whole
 /// mechanism behind MaBiS settlement reruns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotSelector {
@@ -75,8 +75,8 @@ pub enum ReadMode {
     /// A pinned historical state: one Iceberg snapshot, optionally with a
     /// ceiling on the domain version axis.
     ///
-    /// "The settlement exactly as computed on the 8th working day." This is the
-    /// regulatory read, and it is **cold only** by construction — the hot tier
+    /// The settlement exactly as computed on its Datenstand
+    /// `[BK6-24-174 MaBiS Kap. 3.10 Tabelle 2]`. It is **cold only** by construction — the hot tier
     /// keeps no history of itself, so including it would make the result depend
     /// on when the query ran, which is the opposite of reproducible.
     ///
@@ -652,6 +652,9 @@ impl TieredTableProvider {
     ///
     /// Several are conjoined into one `FilterExec` rather than stacked, so a
     /// transaction-time ceiling and a tenant scope cost one pass between them.
+    ///
+    /// An [`EnforcedExec`] closes it from above, so a caller's expression is
+    /// evaluated only on the rows this filter let through.
     fn enforce(
         &self,
         state: &dyn Session,
@@ -671,7 +674,7 @@ impl TieredTableProvider {
         let filtered: Arc<dyn ExecutionPlan> = Arc::new(
             datafusion::physical_plan::filter::FilterExec::try_new(physical, input)?,
         );
-        self.restore(filtered, projection, limit)
+        self.restore(Arc::new(EnforcedExec::new(filtered)), projection, limit)
     }
 
     /// Apply `projection` and `limit` above a plan producing the full schema.
@@ -708,6 +711,80 @@ impl TieredTableProvider {
                 Some(fetch),
             )),
         })
+    }
+}
+
+/// The boundary above an enforced filter that no expression crosses downwards.
+///
+/// DataFusion's physical filter pushdown merges a parent `FilterExec` into the
+/// one below it and puts the **parent's** predicate first, and a conjunction
+/// evaluates its left side over the whole batch. Without this node a caller's
+/// expression would therefore run on rows the scope is about to remove: the
+/// answer stays right, and an expression that fails — a cast, say — names the
+/// other tenant's value in its error.
+///
+/// It works by adding nothing: every pushdown hook is left at the trait's
+/// default, which refuses. A hook implemented here is a hole in the boundary.
+#[derive(Debug)]
+struct EnforcedExec {
+    input: Arc<dyn ExecutionPlan>,
+}
+
+impl EnforcedExec {
+    fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+        Self { input }
+    }
+}
+
+impl datafusion::physical_plan::DisplayAs for EnforcedExec {
+    fn fmt_as(
+        &self,
+        _t: datafusion::physical_plan::DisplayFormatType,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        write!(f, "EnforcedExec")
+    }
+}
+
+impl ExecutionPlan for EnforcedExec {
+    fn name(&self) -> &str {
+        "EnforcedExec"
+    }
+
+    fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
+        self.input.properties()
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        match (children.pop(), children.is_empty()) {
+            (Some(input), true) => Ok(Arc::new(Self::new(input))),
+            _ => Err(DataFusionError::Internal(
+                "EnforcedExec has exactly one child".to_string(),
+            )),
+        }
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+    ) -> DfResult<datafusion::physical_plan::SendableRecordBatchStream> {
+        self.input.execute(partition, context)
     }
 }
 
@@ -968,7 +1045,10 @@ fn cast_to(batch: &RecordBatch, schema: &SchemaRef) -> DfResult<RecordBatch> {
 ///
 /// For a snapshot older than a column: the column it predates is a typed null,
 /// a required one it lacks is an error naming it.
-fn conform(input: Arc<dyn ExecutionPlan>, schema: &SchemaRef) -> DfResult<Arc<dyn ExecutionPlan>> {
+pub(crate) fn conform(
+    input: Arc<dyn ExecutionPlan>,
+    schema: &SchemaRef,
+) -> DfResult<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_expr::PhysicalExpr;
     use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 

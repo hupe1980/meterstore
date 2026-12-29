@@ -29,4 +29,4 @@ crate = "https://crates.io/crates/meterstore"
 api_docs = "https://docs.rs/meterstore"
 # Shown in the footer and in structured data.
 author = "Frank Hübner"
-tagline = "Rust storage for German metering time series"
+tagline = "Metering time series on PostgreSQL and Apache Iceberg"

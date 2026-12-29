@@ -114,7 +114,7 @@ fn warehouse_scheme(warehouse_uri: &str) -> &str {
 }
 
 /// Whether a scheme is S3 or S3-compatible.
-#[cfg(feature = "sql-catalog")]
+#[cfg(any(feature = "sql-catalog", feature = "rest-catalog"))]
 fn is_s3_scheme(scheme: &str) -> bool {
     matches!(scheme, "s3" | "s3a" | "s3n" | "minio" | "r2")
 }
@@ -184,7 +184,7 @@ pub(crate) fn warehouse_factory(
 
 /// Inject S3-family credential/endpoint props (the `SqlCatalog` forwards catalog
 /// props to the FileIO, so these reach the S3 operator). No-op for non-S3 schemes.
-#[cfg(feature = "sql-catalog")]
+#[cfg(any(feature = "sql-catalog", feature = "rest-catalog"))]
 fn apply_warehouse_auth(
     props: &mut HashMap<String, String>,
     warehouse_uri: &str,
@@ -332,10 +332,10 @@ impl IcebergSqlCatalog<'_> {
 /// # Credentials are the deployment's
 ///
 /// The REST spec's own authentication — a bearer token, an OAuth2 client — goes
-/// through `props` rather than fields here, for the same reason [`WarehouseAuth`]
-/// has no place for a secret it does not need: a token in a configuration file is
-/// a token in a log, and every server worth pointing at takes one from the
-/// environment.
+/// through `props`, under the client's own names: `token`, or `credential` (as
+/// `client_id:client_secret`) with `oauth2-server-uri` and `scope`. A
+/// configuration file states them as `[cold.properties]`, each value taken from
+/// the environment.
 ///
 /// Object-store credentials stay the *engine's* either way: the catalogue hands
 /// out locations, not keys.
@@ -349,7 +349,8 @@ impl IcebergSqlCatalog<'_> {
 ///     warehouse_uri: "s3://edm/meterstore",
 ///     namespace: "metering",
 ///     file_target_bytes: 512 * 1024 * 1024,
-///     props: Default::default(),
+///     auth: Default::default(),
+///     props: [("credential".into(), std::env::var("CATALOG_CREDENTIAL").unwrap())].into(),
 /// }
 /// .build()
 /// .await?;
@@ -375,6 +376,8 @@ pub struct IcebergRestCatalog<'a> {
     pub namespace: &'a str,
     /// Target Parquet file size in the cold tier, in bytes.
     pub file_target_bytes: usize,
+    /// Object-store region, endpoint and keys, for an S3-family warehouse.
+    pub auth: WarehouseAuth,
     /// Extra catalogue properties, passed through verbatim.
     pub props: HashMap<String, String>,
 }
@@ -391,11 +394,25 @@ impl std::fmt::Debug for IcebergRestCatalog<'_> {
 
 #[cfg(feature = "rest-catalog")]
 impl IcebergRestCatalog<'_> {
+    /// Everything the client is configured with. The fields win over `props`.
+    fn client_props(&self) -> HashMap<String, String> {
+        use iceberg_catalog_rest::{REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE};
+
+        let mut props = self.props.clone();
+        apply_warehouse_auth(&mut props, self.warehouse_uri, &self.auth);
+        props.insert(REST_CATALOG_PROP_URI.to_string(), self.uri.to_string());
+        if !self.warehouse_uri.is_empty() {
+            props.insert(
+                REST_CATALOG_PROP_WAREHOUSE.to_string(),
+                self.warehouse_uri.to_string(),
+            );
+        }
+        props
+    }
+
     /// Build the cold tier over a REST catalogue.
     pub async fn build(&self) -> Result<ColdTier> {
-        use iceberg_catalog_rest::{
-            REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
-        };
+        use iceberg_catalog_rest::RestCatalogBuilder;
 
         if self.uri.trim().is_empty() {
             return Err(Error::config(
@@ -405,15 +422,6 @@ impl IcebergRestCatalog<'_> {
         }
 
         validate_rest_endpoint(self.uri)?;
-        let mut props = self.props.clone();
-        props.insert(REST_CATALOG_PROP_URI.to_string(), self.uri.to_string());
-        if !self.warehouse_uri.is_empty() {
-            props.insert(
-                REST_CATALOG_PROP_WAREHOUSE.to_string(),
-                self.warehouse_uri.to_string(),
-            );
-        }
-
         let catalog: Arc<dyn Catalog> = Arc::new(
             RestCatalogBuilder::default()
                 .with_client(https_client(self.ca_file)?)
@@ -421,7 +429,7 @@ impl IcebergRestCatalog<'_> {
                 // catalogue: a scheme whose feature was not compiled in is an
                 // error here rather than a "cloud" warehouse on local disk.
                 .with_storage_factory(warehouse_factory(self.warehouse_uri)?)
-                .load("meterstore", props)
+                .load("meterstore", self.client_props())
                 .await
                 .map_err(|e| Error::Storage(e.to_string()))?,
         );
@@ -768,6 +776,33 @@ mod tests {
     }
 
     #[cfg(feature = "rest-catalog")]
+    #[test]
+    fn a_rest_catalog_reaches_the_configured_object_store() {
+        // The client opens the data files itself, so a region or an endpoint it
+        // is not given is one it cannot reach.
+        let props = IcebergRestCatalog {
+            uri: "https://catalog.internal",
+            warehouse_uri: "s3://edm/meterstore",
+            auth: WarehouseAuth {
+                region: Some("eu-central-1".into()),
+                endpoint: Some("https://minio.internal".into()),
+                ..Default::default()
+            },
+            props: [("token".into(), "t".into()), ("uri".into(), "x".into())].into(),
+            ..Default::default()
+        }
+        .client_props();
+        let get = |key: &str| props.get(key).map(String::as_str);
+        assert_eq!(get(iceberg::io::S3_REGION), Some("eu-central-1"));
+        assert_eq!(
+            get(iceberg::io::S3_ENDPOINT),
+            Some("https://minio.internal")
+        );
+        assert_eq!(get("token"), Some("t"));
+        assert_eq!(get("uri"), Some("https://catalog.internal"));
+    }
+
+    #[cfg(feature = "rest-catalog")]
     #[tokio::test]
     async fn a_rest_catalog_without_an_endpoint_says_which_setting_is_missing() {
         // The client's own refusal is "Catalog uri is required", which names
@@ -780,6 +815,7 @@ mod tests {
             warehouse_uri: "s3://edm/meterstore",
             namespace: "metering",
             file_target_bytes: 1,
+            auth: Default::default(),
             props: Default::default(),
         }
         .build()
@@ -803,6 +839,7 @@ mod tests {
             warehouse_uri: "ftp://host/warehouse",
             namespace: "metering",
             file_target_bytes: 1,
+            auth: Default::default(),
             props: Default::default(),
         }
         .build()

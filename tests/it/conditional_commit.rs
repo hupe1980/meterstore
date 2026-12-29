@@ -32,22 +32,40 @@ const START: Timestamp = Timestamp::constant(1782864000, 0); // 2026-07-01T00:00
 type Hook = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
 
 /// Forwards every call; runs a one-shot hook before the `fire_on`-th
-/// `load_table` returns.
-struct Interleave {
+/// `load_table` returns, and holds back commits while told to.
+pub(crate) struct Interleave {
     inner: Arc<dyn Catalog>,
     loads: AtomicUsize,
     fire_on: AtomicUsize,
     hook: Mutex<Option<Hook>>,
+    withhold: AtomicUsize,
+    withheld: Mutex<Vec<TableCommit>>,
+    strand_purge: std::sync::atomic::AtomicBool,
 }
 
 impl Interleave {
-    fn new(inner: Arc<dyn Catalog>) -> Arc<Self> {
+    pub(crate) fn new(inner: Arc<dyn Catalog>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             loads: AtomicUsize::new(0),
             fire_on: AtomicUsize::new(0),
             hook: Mutex::new(None),
+            withhold: AtomicUsize::new(0),
+            withheld: Mutex::new(Vec::new()),
+            strand_purge: Default::default(),
         })
+    }
+
+    /// Leave the next `n` commits unanswered and unapplied: a request queued
+    /// in a proxy that the client stopped waiting for.
+    pub(crate) fn withhold_next(&self, n: usize) {
+        self.withhold.store(n, Ordering::SeqCst);
+    }
+
+    /// Apply the oldest withheld commit, as the catalogue would on its arrival.
+    pub(crate) async fn deliver_withheld(&self) -> IcebergResult<Table> {
+        let commit = self.withheld.lock().unwrap().remove(0);
+        self.inner.update_table(commit).await
     }
 
     /// Run `hook` before the `n`-th `load_table` from now returns.
@@ -125,9 +143,25 @@ impl Catalog for Interleave {
         self.inner.rename_table(src, dest).await
     }
     async fn update_table(&self, commit: TableCommit) -> IcebergResult<Table> {
+        let left = self.withhold.load(Ordering::SeqCst);
+        if left > 0 {
+            self.withhold.store(left - 1, Ordering::SeqCst);
+            self.withheld.lock().unwrap().push(commit);
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::Unexpected,
+                "gateway timeout",
+            ));
+        }
         self.inner.update_table(commit).await
     }
     async fn purge_table(&self, table: &TableIdent) -> IcebergResult<()> {
+        if self.strand_purge.load(Ordering::SeqCst) {
+            self.inner.drop_table(table).await?;
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::Unexpected,
+                "object store unavailable",
+            ));
+        }
         self.inner.purge_table(table).await
     }
     async fn register_table(
@@ -379,15 +413,17 @@ async fn expiry_racing_archival_cannot_restate_an_older_boundary() {
     );
 }
 
-/// Commits through the inner catalogue, then answers as a timeout would: the
-/// update landed and the caller was told nothing about it.
+/// Commits through the inner catalogue and answers with an error all the same,
+/// after refusing the first `refusals` commits without applying them.
 #[derive(Debug)]
-struct LandsThenTimesOut {
+struct LandsUnacknowledged {
     inner: Arc<dyn Catalog>,
+    refusals: AtomicUsize,
+    answer: iceberg::ErrorKind,
 }
 
 #[async_trait::async_trait]
-impl Catalog for LandsThenTimesOut {
+impl Catalog for LandsUnacknowledged {
     async fn list_namespaces(
         &self,
         parent: Option<&NamespaceIdent>,
@@ -440,11 +476,13 @@ impl Catalog for LandsThenTimesOut {
         self.inner.rename_table(src, dest).await
     }
     async fn update_table(&self, commit: TableCommit) -> IcebergResult<Table> {
-        self.inner.update_table(commit).await?;
-        Err(iceberg::Error::new(
-            iceberg::ErrorKind::Unexpected,
-            "gateway timeout",
-        ))
+        let left = self.refusals.load(Ordering::SeqCst);
+        if left > 0 {
+            self.refusals.store(left - 1, Ordering::SeqCst);
+        } else {
+            self.inner.update_table(commit).await?;
+        }
+        Err(iceberg::Error::new(self.answer, "gateway"))
     }
     async fn purge_table(&self, table: &TableIdent) -> IcebergResult<()> {
         self.inner.purge_table(table).await
@@ -467,8 +505,10 @@ async fn a_commit_that_landed_unanswered_is_reported_as_landed() {
     let table = "conditional_ambiguous";
     let (harness, plain, _guarded, _interleave) = setup(table).await;
     let timing_out = IcebergCold::new(
-        Arc::new(LandsThenTimesOut {
+        Arc::new(LandsUnacknowledged {
             inner: harness.cold().catalog(),
+            refusals: AtomicUsize::new(0),
+            answer: iceberg::ErrorKind::Unexpected,
         }) as Arc<dyn Catalog>,
         NamespaceIdent::new("metering".to_string()),
         8 * 1024 * 1024,
@@ -525,4 +565,178 @@ async fn a_conditional_correction_cannot_rebase_onto_an_independent_commit() {
         );
     }
     assert_eq!(plain.snapshots(table).await.unwrap().len(), 2);
+}
+
+/// A catalogue drops its entry and then deletes the files. Between the two
+/// nothing names them any more, so a repeated purge would find no table and
+/// report success over every reading still in object storage.
+#[tokio::test]
+async fn a_purge_that_lost_its_entry_still_deletes_the_files() {
+    let table = "conditional_purge";
+    let (harness, plain, guarded, interleave) = setup(table).await;
+    plain
+        .append_only(table, stream_of(some_rows(3)), WriteHints::default())
+        .await
+        .expect("rows");
+    assert!(!harness.parquet_files().is_empty());
+
+    interleave.strand_purge.store(true, Ordering::SeqCst);
+    guarded.purge_table(table).await.expect("finished here");
+    assert!(
+        harness.parquet_files().is_empty(),
+        "files outlived the purge"
+    );
+}
+
+/// The boundary bounds an as-of scan. One nobody stated is not the epoch: read
+/// under that, a snapshot full of readings answers as an empty table.
+#[tokio::test]
+async fn a_snapshot_without_a_boundary_is_refused_not_read_as_empty() {
+    let harness = TestHarness::start().await.expect("harness");
+    let store = harness.store().await.expect("store");
+    foreign_commit(harness.cold(), TestHarness::TABLE).await;
+    let head = harness
+        .cold()
+        .current_snapshot_id(TestHarness::TABLE)
+        .await
+        .unwrap()
+        .unwrap();
+    let Err(error) = store
+        .as_of(meterstore::SnapshotSelector::Id(head), None)
+        .await
+    else {
+        panic!("a snapshot with no boundary was pinned");
+    };
+    assert!(error.to_string().contains("no tiering boundary"), "{error}");
+}
+
+/// A proxy that repeats a request reports the second one's conflict for a commit
+/// the first one landed. On the last attempt too: reported as lost, the caller
+/// redelivers rows that are already in the table.
+#[tokio::test]
+async fn a_last_attempt_that_landed_as_a_conflict_is_reported_as_landed() {
+    let table = "conditional_last_attempt";
+    let (harness, plain, _guarded, _interleave) = setup(table).await;
+    let cold = IcebergCold::new(
+        Arc::new(LandsUnacknowledged {
+            inner: harness.cold().catalog(),
+            refusals: AtomicUsize::new(3),
+            answer: iceberg::ErrorKind::CatalogCommitConflicts,
+        }) as Arc<dyn Catalog>,
+        NamespaceIdent::new("metering".to_string()),
+        8 * 1024 * 1024,
+    );
+
+    let landed = cold
+        .append_only(table, stream_of(some_rows(3)), WriteHints::default())
+        .await
+        .expect("the fourth attempt landed, and its id says so");
+    assert_eq!(
+        plain.current_snapshot_id(table).await.unwrap(),
+        Some(landed.snapshot_id)
+    );
+}
+
+/// A source that fails part-way has already closed files no snapshot will name.
+#[tokio::test]
+async fn a_write_whose_source_fails_leaves_no_files() {
+    let table = "conditional_failed_source";
+    let (harness, _plain, _guarded, _interleave) = setup(table).await;
+    // A target of one byte closes a file per batch.
+    let cold = IcebergCold::new(
+        harness.cold().catalog(),
+        NamespaceIdent::new("metering".to_string()),
+        1,
+    );
+    let before = harness.parquet_files();
+
+    let written_midway = Arc::new(AtomicUsize::new(0));
+    let (seen, count) = (Arc::clone(&written_midway), {
+        let warehouse = harness.warehouse().to_path_buf();
+        move || parquet_under(&warehouse)
+    });
+    let source = futures::stream::unfold(1u64, move |n| {
+        let (seen, files) = (Arc::clone(&seen), count());
+        async move {
+            seen.store(files, Ordering::SeqCst);
+            match n {
+                1..=3 => Some((Ok(some_rows(n).remove(0)), n + 1)),
+                4 => Some((Err(meterstore::Error::Storage("source lost".into())), 5)),
+                _ => None,
+            }
+        }
+    });
+    let failed = cold
+        .append_only(table, Box::pin(source), WriteHints::default())
+        .await
+        .expect_err("the source failed");
+    assert!(failed.to_string().contains("source lost"), "{failed}");
+    assert!(
+        written_midway.load(Ordering::SeqCst) > before.len(),
+        "nothing had been written when the source failed, so this proves nothing"
+    );
+    assert_eq!(harness.parquet_files(), before);
+}
+
+fn parquet_under(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| match path.is_dir() {
+            true => parquet_under(&path),
+            false => usize::from(path.extension().is_some_and(|e| e == "parquet")),
+        })
+        .sum()
+}
+
+/// Planning reads the manifests of the months a query touches. One manifest per
+/// archived day accumulates for as long as the table lives, and reading all of
+/// them would make every query slower with the age of the table.
+#[tokio::test]
+async fn planning_does_not_read_the_manifests_of_other_months() {
+    let table = "conditional_manifests";
+    let (_harness, plain, _guarded, _interleave) = setup(table).await;
+    let day = SignedDuration::from_hours(24);
+    let may = meterstore::testkit::MeteringWorkload::new(START - day * 60)
+        .malo_ids(1)
+        .days(1)
+        .generate()
+        .expect("workload");
+    let may = meterstore::encode::to_record_batch(&may).expect("encode");
+    plain
+        .append_only(table, stream_of(vec![may]), WriteHints::default())
+        .await
+        .expect("May");
+
+    let loaded = plain.load(table).await.expect("load");
+    let snapshot = loaded.metadata().current_snapshot().expect("snapshot");
+    let manifests = loaded
+        .manifest_list_reader(snapshot)
+        .load()
+        .await
+        .expect("manifests");
+    let paths: Vec<_> = manifests
+        .entries()
+        .iter()
+        .map(|m| m.manifest_path.trim_start_matches("file://").to_string())
+        .collect();
+
+    plain
+        .append_only(table, stream_of(some_rows(1)), WriteHints::default())
+        .await
+        .expect("June");
+    for path in &paths {
+        std::fs::remove_file(path).expect("a manifest on disk");
+    }
+
+    let june = (START - day, START);
+    let stats = plain.version_stats(table, june).await.expect("June alone");
+    assert_eq!(stats.len(), 1);
+    assert!(
+        plain
+            .version_stats(table, (START - day * 60, START))
+            .await
+            .is_err(),
+        "the May manifest is gone, so a range over May has to notice"
+    );
 }

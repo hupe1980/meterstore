@@ -143,6 +143,18 @@ async fn archive_settled(store: &MeterStore, now: Timestamp) {
 }
 
 /// A reading for one tenant at a given version and value.
+/// Gas under a code `metering` reads no unit from, a temperature's, so the unit
+/// is the delivery's to state and two deliveries can differ in it alone.
+fn gas_without_a_named_unit(stored: &mut StoredSeries) {
+    let code: metering::ObisCode = "7-0:41.0.0".parse().unwrap();
+    assert_eq!(code.unit(), None);
+    stored.sparte = Sparte::Gas;
+    stored.series.obis_code = Some(code);
+    for interval in &mut stored.series.intervals {
+        *interval = interval.clone().with_obis(code);
+    }
+}
+
 fn reading(tenant: &str, kwh: i64, version: u128) -> StoredSeries {
     reading_at(D20, tenant, kwh, version)
 }
@@ -626,6 +638,50 @@ async fn an_export_under_another_tenants_scope_is_empty() {
 }
 
 #[tokio::test]
+async fn an_export_holds_one_partys_rows_as_known_at_the_instant_it_states() {
+    // The file leaves the store: it names no tenant, so two tenants' readings of
+    // one Marktlokation would read as duplicated intervals in one customer's hands.
+    let (store, _w) = store_with_tenant_identity().await;
+    let mut later = reading("a", 11, 20_260_720_000_002);
+    later.recorded_at = Timestamp::now() + SignedDuration::from_hours(1);
+    store
+        .append(&[
+            reading("a", 10, 20_260_720_000_001),
+            reading("b", 99, 20_260_720_000_001),
+            later,
+        ])
+        .await
+        .expect("append");
+
+    let err = store
+        .series("11111111115")
+        .expect("malo")
+        .export()
+        .await
+        .expect_err("an unscoped export would merge two tenants");
+    assert!(
+        matches!(err, meterstore::Error::Config(_)) && err.to_string().contains("tenant"),
+        "{err}"
+    );
+
+    let own = store
+        .series("11111111115")
+        .expect("malo")
+        .column_eq("tenant", ScalarValue::Utf8(Some("a".to_string())))
+        .expect("tenant is declared")
+        .export()
+        .await
+        .expect("one party's history");
+    let mut csv = Vec::new();
+    own.write_csv(&mut csv).expect("csv");
+    let csv = String::from_utf8(csv).expect("utf-8");
+    assert_eq!(csv.lines().count(), 2, "a header and one interval: {csv}");
+    // The correction is recorded after the `known_at` the file states, so
+    // `as_known_at(known_at)` answers with the value before it.
+    assert!(csv.contains("20260720000001"), "{csv}");
+}
+
+#[tokio::test]
 async fn an_export_refuses_a_session_that_reads_one_tier() {
     // `known_at` says what the rows answer to. A cold-only session would hand
     // over a history missing the recent window under today's date, and a
@@ -701,6 +757,48 @@ async fn a_scoped_session_confines_caller_supplied_sql_to_one_tenant() {
     // The value the scoped session returns is the scoped tenant's.
     let total = count(&scoped, "SELECT CAST(SUM(value) AS BIGINT) FROM readings").await;
     assert_eq!(total, 10, "tenant b's 99 is not in this session at all");
+}
+
+/// A scope decides which rows a caller's expressions are evaluated on, not only
+/// which rows come back: an expression that fails on another tenant's row names
+/// that row's value in its error, and a filter's metrics count rows the caller
+/// may not know exist.
+#[tokio::test]
+async fn a_scoped_sessions_expressions_never_see_another_tenants_rows() {
+    let (store, _w) = store_with_tenant_identity().await;
+    store
+        .append(&[
+            reading("a", 10, 20_260_720_000_001),
+            reading("b", 99, 20_260_720_000_001),
+        ])
+        .await
+        .expect("both tenants");
+    let scoped = store.scoped("tenant", "a").await.expect("scope");
+
+    for relation in ["readings_versions", "readings"] {
+        for probe in [
+            // Fails on every row that is not tenant a's, naming a value of it.
+            "CASE WHEN tenant <> 'a' THEN CAST(malo_id AS INT) ELSE 0 END > 0",
+            "CASE WHEN tenant <> 'a' THEN CAST(tenant AS INT) ELSE 0 END > 0",
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM {relation} WHERE {probe}");
+            match scoped.query(&sql).await {
+                Ok(_) => assert_eq!(count(&scoped, &sql).await, 0, "{sql}"),
+                Err(error) => panic!("{sql} was evaluated on another tenant's row: {error}"),
+            }
+        }
+        let error = scoped
+            .query(&format!("EXPLAIN ANALYZE SELECT * FROM {relation}"))
+            .await
+            .expect_err("its row counts cover every tenant in range");
+        assert!(error.to_string().contains("EXPLAIN ANALYZE"), "{error}");
+    }
+
+    // Nothing to protect in an unscoped session, where it is the tuning tool.
+    store
+        .query("EXPLAIN ANALYZE SELECT * FROM readings")
+        .await
+        .expect("an unscoped session may measure its own query");
 }
 
 #[tokio::test]
@@ -1162,10 +1260,11 @@ async fn selected_native_terms_identify_a_replay_on_both_tiers() {
     })
     .await;
     let mut original = reading("gas", 10, 1);
-    original.sparte = Sparte::Gas;
+    gas_without_a_named_unit(&mut original);
     let interval = &original.series.intervals[0];
     let with_interval = |end, quality| {
         let mut delivery = original.clone();
+        delivery.series.resolution = None;
         delivery.series.intervals =
             vec![MeterInterval::new(interval.from(), end, interval.value(), quality).unwrap()];
         delivery
@@ -1242,9 +1341,10 @@ async fn selecting_quality_leaves_unit_and_span_descriptive() {
     let (store, _warehouse) =
         store_with_columns(|c| c.assert_on(meterstore::ReplayField::Quality)).await;
     let mut original = reading("gas", 10, 1);
-    original.sparte = Sparte::Gas;
+    gas_without_a_named_unit(&mut original);
     store.append(std::slice::from_ref(&original)).await.unwrap();
     let mut changed = original.in_unit(Unit::CubicMetre);
+    changed.series.resolution = None;
     let interval = &changed.series.intervals[0];
     changed.series.intervals = vec![
         MeterInterval::new(
@@ -1936,8 +2036,8 @@ async fn a_cold_correction_commits_its_statements_exactly_once() {
     // An intent whose base snapshot history cannot reach is reported, never
     // guessed.
     sqlx::query(
-        r#"INSERT INTO meterstore_intents (commit_id, "table", base_snapshot, statements, outcome)
-           VALUES ('lost', $1, 1, '[]', '[]')"#,
+        r#"INSERT INTO meterstore_intents (commit_id, "table", base_snapshot, statements, outcome, namespace, subjects)
+           VALUES ('lost', $1, 1, '[]', '[]', '', '{}')"#,
     )
     .bind(TABLE)
     .execute(&pool)

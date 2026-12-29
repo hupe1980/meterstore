@@ -146,6 +146,23 @@ pub struct MeteringWorkload {
     version: u128,
 }
 
+/// An OBIS code whose values are in this commodity and unit.
+///
+/// The store refuses a delivery whose code says otherwise. A unit the commodity
+/// cannot have gets the commodity's own code, so the refusal stays reachable.
+pub fn channel_code(sparte: Sparte, unit: Unit) -> metering::ObisCode {
+    match (sparte, unit) {
+        (Sparte::Gas, Unit::CubicMetre) => "7-0:3.0.0",
+        // Hourly energy, converted with the Abrechnungsbrennwert.
+        (Sparte::Gas, _) => "7-20:99.33.17",
+        (Sparte::Waerme, _) => "6-0:1.0.0",
+        (Sparte::Wasser, _) => "8-0:1.0.0",
+        _ => "1-0:1.8.0",
+    }
+    .parse()
+    .expect("a canonical OBIS code")
+}
+
 impl MeteringWorkload {
     /// A workload starting at `start`, with the oracle's own defaults.
     pub fn new(start: Timestamp) -> Self {
@@ -430,7 +447,7 @@ impl MeteringWorkload {
                             at,
                             value: *register,
                             quality: QualityFlag::Measured,
-                            obis_code: "1-0:1.8.0".parse().ok(),
+                            obis_code: Some(channel_code(self.sparte, self.unit)),
                         });
                     }
                     for (_, group) in group_readings_by_scope(readings, self.sparte) {
@@ -450,7 +467,7 @@ impl MeteringWorkload {
                     at,
                     value,
                     quality: QualityFlag::Corrected,
-                    obis_code: "1-0:1.8.0".parse().ok(),
+                    obis_code: Some(channel_code(self.sparte, self.unit)),
                 });
         }
         for ((malo, meter), mut readings) in by_meter {
@@ -477,10 +494,7 @@ impl MeteringWorkload {
         // upstream does not silently acquire a default here.
         let interval = MeterInterval::new(from, from + self.resolution, kwh, QualityFlag::Measured)
             .expect("a generated interval spans one positive resolution");
-        match "1-0:1.8.0".parse() {
-            Ok(code) => interval.with_obis(code),
-            Err(_) => interval,
-        }
+        interval.with_obis(channel_code(self.sparte, self.unit))
     }
 
     fn stored(
@@ -496,7 +510,7 @@ impl MeteringWorkload {
 
         let mut series = MeasurementSeries::new(
             malo_id,
-            "1-0:1.8.0".parse().ok(),
+            Some(channel_code(self.sparte, self.unit)),
             intervals,
             MeasurementSource::Mscons {
                 pid: 13_005,
@@ -541,7 +555,7 @@ impl MeteringWorkload {
 
         Ok(StoredReadings::new(
             malo_id,
-            "1-0:1.8.0".parse().expect("a canonical OBIS code"),
+            channel_code(self.sparte, self.unit),
             self.sparte,
             readings,
             MeasurementSource::Mscons {

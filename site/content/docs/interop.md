@@ -2,6 +2,9 @@
 title = "External engines"
 description = "Read archived Iceberg data with DuckDB, PyIceberg, Spark or Trino. Resolve corrections before summing measurements."
 weight = 10
+
+[extra]
+seo_title = "External engines: DuckDB, PyIceberg, Spark, Trino and Flight SQL"
 +++
 
 **The default answer for external engines is the Iceberg catalogue, not a
@@ -14,8 +17,11 @@ Three engines read the output in the test suite — two from the lake, one over
 | Engine | What it reads |
 |---|---|
 | **DuckDB** | The Parquet files and the Iceberg metadata. Agrees with MeterStore on which files belong to the table, on the values, and on the snapshot count. Groups a gas Lastgang across a DST transition by `balancing_day` and matches MeterStore's own histogram. |
-| **PyIceberg** | The schema with its field ids, the partition spec, the sort order, the format version, and the tiering watermark from the snapshot summary. |
+| **PyIceberg** | The schema with its field ids, the partition spec, the format version, and the tiering watermark from the snapshot summary. |
 | **ADBC** (Python, Flight SQL driver) | The unified view: opens a connection, lists what it may query, reads the server's `GetSqlInfo`, and runs a query spanning the watermark. |
+
+Spark, Trino and Snowflake read the same standard tables; the test suite does not
+run them.
 
 Field ids are checked because Iceberg resolves columns by id: wrong ids give a
 table that opens and returns the wrong column.
@@ -39,8 +45,8 @@ Do not retype it. `system.resolution` and `store.resolution_sql()` carry this
 exact text for *your* table, merge key and all, from the definition the store
 plans against. Three parts of it are not guessable:
 
-- **`version_scope` is in the `PARTITION BY`.** MSCONS assigns versions per
-  network operator per month, so versions from different scopes are not
+- **`version_scope` is in the `PARTITION BY`.** A version ascends within one
+  assigning market partner and month, so versions from different scopes are not
   comparable and must not be ranked against each other.
 - **The merge key may be wider than those three.** Declared identity columns
   join it, and so does `melo_id` on a table that
@@ -82,7 +88,7 @@ GROUP BY 1;
 ```
 
 `date_trunc('month', "from")` is wrong for the same two reasons as the daily one.
-The test suite pins this to agree with `meter_balancing_month("from", sparte)`.
+`meter_balancing_month("from", sparte)` gives the same month inside MeterStore.
 
 At a DST transition the long and short gas days are named after the
 **Saturday** ([table](@/docs/querying.md#gas-is-balanced-on-a-different-day)).
@@ -104,6 +110,9 @@ Arrow IPC and Flight SQL are unaffected — they carry `Decimal128` as itself.
 | **REST** (Polaris, Lakekeeper, Nessie, Gravitino) | Point engines at the same endpoint | **Nothing to build** |
 | **AWS S3 Tables** | Point engines at the table bucket; Athena, EMR and Glue already know it | **Nothing to build** |
 | **SQL** (Postgres-backed) | Needs the JDBC catalogue implementation; Trino and Spark can, DuckDB and PyIceberg support is uneven | **Serve the façade** |
+
+Some catalogues also maintain tables on their own:
+[S3 Tables and Lakekeeper](@/docs/operations.md#catalogues-that-maintain-tables).
 
 The SQL catalogue keeps the current metadata pointer in PostgreSQL and writes no
 `version-hint.text`, so an engine pointed at the bare directory must guess the
@@ -162,8 +171,6 @@ with flight_sql.connect("grpc://meterstore:50051") as conn, conn.cursor() as cur
     cur.execute("SELECT count(*) FROM readings")   # both tiers, one answer
     print(cur.fetchone()[0])
 ```
-
-The interop suite drives exactly that.
 
 - **A store or a whole catalogue.** The server takes any `SqlSurface`: plan a
   statement without running it, and run it as a stream. A statement spanning

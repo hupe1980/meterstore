@@ -2,6 +2,9 @@
 title = "Querying"
 description = "Query PostgreSQL and Iceberg in one SQL statement. Read resolved versions, inspect the watermark or stream rows from Rust."
 weight = 5
+
+[extra]
+seo_title = "Querying: one SQL statement over PostgreSQL and Iceberg"
 +++
 
 ## SQL over the unified view
@@ -11,7 +14,8 @@ let df = store.sql(r#"
     SELECT meter_local_day("from") AS day, SUM(value) AS kwh
     FROM readings
     WHERE malo_id = '41373559241'
-      AND "from" >= '2025-01-01' AND "from" < '2026-01-01'
+      -- 2025 in Berlin: a bare date would be midnight UTC, an hour late
+      AND "from" >= '2024-12-31T23:00:00Z' AND "from" < '2025-12-31T23:00:00Z'
     GROUP BY 1 ORDER BY 1
 "#).await?;
 ```
@@ -195,7 +199,7 @@ one series with a changed attribute.
 #### And one no narrowing can fix
 
 Two values at one instant that are *not* two readings: resolution partitions by
-the merge key **and `version_scope`**, so two network operators for one reading
+the merge key **and `version_scope`**, so two operators for one reading
 leave two winners agreeing on channel and discriminators alike. The fold refuses
 those with `InvariantViolated`: the stored rows are already wrong. Both write paths
 refuse a second operator, so reaching it means
@@ -289,15 +293,18 @@ published code lists.
 
 - **The cut is the session's.** Under `as_known_at` the rows are what was known
   then and `known_at` is that instant. On an ordinary session it is the instant
-  the export ran. A session that reads one tier (`Historical`, `Operational`) or
+  the export ran, and a reading whose `recorded_at` lies after it is left out, so
+  `as_known_at(known_at)` reproduces the file. A session that reads one tier (`Historical`, `Operational`) or
   a pinned snapshot (`as_of`) is refused, because its file would misstate what
   it holds.
-- **The scope is the session's.** Under `scoped`, another party's location
+- **The file holds one party's rows.** Every identity column the table declares
+  has to be settled, by `scoped` or `column_eq`; an export that leaves one open
+  is refused. Under `scoped`, another party's location
   exports no rows. It does not return an error, which would confirm that the
   location exists.
-- **The values are exact.** Parquet keeps `DECIMAL(18,6)` and UTC microseconds.
-  CSV writes the decimal at its scale and the instant in RFC 3339. DuckDB reads
-  both files to the same sum, to the last of six places.
+- **The values are exact.** Parquet keeps the table's `DECIMAL(18, value_scale)`
+  and UTC microseconds. CSV writes the decimal at that scale and the instant in
+  RFC 3339.
 
 `write_parquet` and `write_csv` belong to every `QueryResult`, so any SQL answer
 can be written to a file the same way.
@@ -448,7 +455,8 @@ touches one:
 without running, refuse anything that is not a query, and only then execute.
 
 `EXPLAIN SELECT` stays available; `EXPLAIN COPY … TO` does not, because planning
-a `COPY` performs it. `store.context()` is the unrestricted door, for an
+a `COPY` performs it. `EXPLAIN ANALYZE` is refused on a scoped session, because
+its operator metrics count the rows the scope removes. `store.context()` is the unrestricted door, for an
 in-process caller that wants DataFusion itself.
 
 Writes are confined too: `append`, `append_readings` and `hot_writer` on a scoped
@@ -464,9 +472,9 @@ OBIS is the other axis a metering aggregate cannot get right on its own:
 SELECT malo_id, SUM(value)
   FROM readings
  WHERE obis_is_import(obis_code)          -- feed-in is a different register
-   AND NOT obis_is_reactive(obis_code)    -- kvarh is not kWh
+   AND NOT obis_is_reactive(obis_code)    -- stored as KVARH, not KWH
    AND NOT obis_is_maximum(obis_code)     -- D = 6 is a kW peak
-   AND NOT obis_is_fehlerregister(obis_code)  -- E = 63 counts faults
+   AND NOT obis_is_fehlerregister(obis_code)  -- E = 63 is in the total already
  GROUP BY 1
 ```
 
@@ -476,9 +484,9 @@ SELECT malo_id, SUM(value)
 | `obis_is_import` / `obis_is_export` | The same rule as two booleans, for a `WHERE` clause |
 | `obis_lastgang_direction` | `'IMPORT'` for `1-0:1.29.x`, `'EXPORT'` for `1-0:2.29.x`, **null** for everything else: the Wirkarbeit Lastgang and its direction in one call |
 | `obis_is_reactive` | Blindarbeit — C = 3…8, the four quadrants included |
-| `obis_is_lastgang` / `obis_is_zaehlerstand` / `obis_is_vorschub` / `obis_is_maximum` | Messart. D = 29 / 8 / 9 / 6 |
-| `obis_is_fehlerregister` / `obis_is_total_register` | E = 63 is a fault counter; E = 0 is the total |
-| `obis_tariff_register` | The tariff number, null for the total **and** for the fault counter |
+| `obis_is_lastgang` / `obis_is_zaehlerstand` / `obis_is_vorschub` / `obis_is_maximum` | Messart, as `ObisCode::kind` reads it: D = 29 / 8 / 9 / 6 for electricity, the medium's own Codeliste for gas, heat and water |
+| `obis_is_fehlerregister` / `obis_is_total_register` | E = 63 holds the energy no tariff register could take; E = 0 is the total, which includes it |
+| `obis_tariff_register` | The tariff number, null for the total **and** for the Fehlerregister |
 | `obis_normalise` | The canonical spelling storage holds |
 
 **They take no `sparte`:** `obis_is_import` tests value group A as well as C, so
@@ -499,7 +507,8 @@ GROUP BY 1;
 
 The strings are `metering::Direction`'s `serde` tags, so they compare literally
 with a JSON payload. `metering::billing::aggregation::sum_by_direction` is the
-Rust counterpart.
+Rust counterpart for energy: it refuses a channel that does not count kWh, where
+this SQL would add kvarh and m³ into `UNDIRECTED`. Group by `unit` as well.
 
 ### Interval energy by direction: `obis_lastgang_direction`
 
@@ -517,28 +526,29 @@ It is `metering`'s `ObisCode::lastgang_direction`, narrower than
 `obis_direction`: a register total (`1-0:1.8.0`) and a Blindarbeit Lastgang
 (`1-0:3.29.0`) are null.
 
-**There is no `obis_is_energy`**: composing a domain rule in the storage layer
-starts a second implementation. Spell out the three predicates as above. The
-total-vs-tariff rule stays in application code for the same reason.
+**There is no `obis_is_energy`.** Combine the predicates above, and filter on
+`unit`.
 
-## Quality is a code list, and the questions asked of it are statutory
+## Quality flags and billability
 
 `quality` holds `metering`'s own spelling — `MEASURED`, `SUBSTITUTED`,
 `ESTIMATED`, `PRELIMINARY`, `FAULTY`, `CALCULATED`, `CORRECTED`, `UNKNOWN`.
 
 | Function | |
 |---|---|
-| `quality_is_billable` | § 60 Abs. 2 MsbG, asked of the column |
+| `quality_is_billable` | Whether the value may be billed: `metering`'s `QualityFlag::is_billable` |
 | `quality_is_provisional` | Whether the value is still expected to change |
 | `quality_market_code` | The MSCONS `QTY` Mengen-Qualifier, or **null** |
 
 ```sql
--- Not `quality IN ('MEASURED', 'SUBSTITUTED')`, which is a copy of a statute
--- that stops agreeing with it the day the list moves.
 SELECT malo_id, SUM(value) FROM readings
  WHERE quality_is_billable(quality)
  GROUP BY 1;
 ```
+
+Balancing asks a narrower question: only a *wahrer Wert* or an *Ersatzwert*
+enters a Summenzeitreihe `[BK6-24-174 MaBiS Kap. 3.8.1]`, which is
+`quality_market_code(quality) IN ('220', '67')`.
 
 `quality_market_code` is what a consumer building an MSCONS out of the warehouse
 needs: `220` Wahrer Wert, `67` Ersatzwert, `187` Prognosewert, `Z18` Vorläufiger

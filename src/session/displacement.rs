@@ -51,8 +51,8 @@ pub struct StoredValue {
     ///
     /// Carried because a change *of quality* is a change even when the number is
     /// identical — a substitute value replaced by a measured one is exactly the
-    /// event a caller tracking § 60 Abs. 2 obligations is waiting for, and it can
-    /// leave the quantity untouched.
+    /// event a caller tracking open Ersatzwerte is waiting for, and it can leave
+    /// the quantity untouched.
     pub quality: QualityFlag,
     /// The MSCONS correction version, with the scope it is comparable within.
     ///
@@ -242,9 +242,8 @@ impl Displacement {
 
     /// Whether the **quality** changed, ignoring the quantity.
     ///
-    /// The § 60 Abs. 2 shape: a substitute value replaced by a measured one,
-    /// where the number may be identical and the obligation still discharges —
-    /// so this does not require the quantity to have stayed the same. Pair it
+    /// A substitute value replaced by a measured one may carry the identical
+    /// number, so this does not require the quantity to have stayed the same. Pair it
     /// with [`value_changed`](Self::value_changed) to tell the two apart.
     pub fn quality_changed(&self) -> bool {
         match &self.superseded {
@@ -335,8 +334,6 @@ mod tests {
 
     #[test]
     fn a_substitute_replaced_by_a_measurement_is_visible_even_at_an_equal_value() {
-        // The § 60 Abs. 2 shape: the obligation discharges on the quality
-        // change, which can leave the quantity untouched.
         let d = displacement(
             Effect::Superseded,
             Some(value(10, 20_260_720_000_001, QualityFlag::Substituted)),

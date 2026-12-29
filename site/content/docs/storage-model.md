@@ -2,6 +2,9 @@
 title = "Storage model"
 description = "Understand interval and register readings, measurement identity, correction versions and the columns stored in both tiers."
 weight = 3
+
+[extra]
+seo_title = "Storage model: columns, merge key and MSCONS versions"
 +++
 
 ## Physical columns
@@ -18,7 +21,7 @@ plus the three things storage adds. Column names match `metering`'s field names.
 | `from` | `Timestamp(µs, UTC)` | `timestamptz` | Interval start, inclusive |
 | `to` | `Timestamp(µs, UTC)` | `timestamptz` | Interval end — **stored, never derived** |
 | `value` | `Decimal128(18,s)` | `decimal(18,s)` | The quantity at the table’s fixed scale (default 6) |
-| `unit` | `Utf8` | `string` | `KWH` or `M3` |
+| `unit` | `Utf8` | `string` | `KWH`, `KVARH`, `KW`, `KVAR`, `M3`, `KWH_PER_M3` or `ONE` |
 | `quality` | `Utf8` | `string` | `MEASURED`, `SUBSTITUTED`, … |
 | `resolution` | `Utf8`, nullable | `string` | ISO 8601, e.g. `PT15M` |
 | `source_kind` | `Utf8` | `string` | Filterable discriminant — the payload's own tag (`MSCONS`, …) |
@@ -88,10 +91,7 @@ Restoration checks quarter balances and rejects archived totals that disagree
 with the quarters. To reproduce the allocation itself, rerun `allocate` with
 the agreement and original input series: `collect_series()` reads each one as
 the `metering::Series` it takes, and `as_known_at` reads them as they were known
-when the allocation ran. The test suite does exactly that with `metering`'s
-published energy-sharing months — two plants, three members, both DST days and a
-corrected first delivery — and every total matches the file to the last decimal
-whether the month is read from PostgreSQL, from Iceberg or across the watermark.
+when the allocation ran.
 
 When a revised agreement changes a share, append a correction
 with the new revision. A read with `as_known_at` returns the agreement revision
@@ -134,10 +134,8 @@ other registers carries the method `CALCULATED`.
 {"AUTO_SUBSTITUTE":{"method":"INTERPOLATION","procedure":"MVE008","reason":"COMMUNICATION_FAILURE"}}
 ```
 
-The key is absent where `metering` gives no procedure — a gas substitute, which
-follows the MeteringCode chain, and an outage — so such a row is spelled exactly
-as every substitute row written before the field existed. A JSON path reads the
-absent key as `NULL`. To select every interpolated value in an external engine, filter
+The key is absent, and a JSON path reads `NULL`, where `metering` gives no
+procedure: a gas substitute, which follows the MeteringCode chain, and an outage. To select every interpolated value in an external engine, filter
 `source_kind = 'AUTO_SUBSTITUTE'` and the payload's `procedure`, for example
 `json_extract_string(source_detail, '$.AUTO_SUBSTITUTE.procedure') = 'MVE008'` in
 DuckDB.
@@ -182,6 +180,16 @@ Deriving `end = start + 15 min` is wrong across a DST transition, and
 `MeterInterval` makes it impossible by carrying both bounds. A 100-interval
 autumn day survives archival with its irregular boundaries intact.
 
+### An interval is as long as its declared grid
+
+`resolution` defaults to the OBIS code's own grid, and completeness counts against
+it. A write whose interval has another length than a declared `PT…` grid is
+**refused**: a month stored as `PT15M` would report 2 879 missing quarter-hours.
+Declare the delivery's grid with `MeasurementSeries::with_resolution`, or set
+`resolution` to `None` for an irregular series, which completeness then reports
+as not measurable. `P1D`, `P1M` and `P1Y` have no fixed length and are not
+checked.
+
 ### The quantity column carries no unit in its name
 
 Water is metered and settled in m³, and gas appears on both sides of the
@@ -192,9 +200,17 @@ non-nullable columns and a mixed portfolio groups by the dimension it sums:
 SELECT sparte, unit, SUM(value) FROM readings GROUP BY 1, 2;
 ```
 
-A unit the commodity cannot be expressed in — water in kWh — is **refused at the
-write**, naming the right one. The rule is `metering`'s (`Sparte::measured_unit`,
-`Sparte::billing_unit`), enforced on write and read.
+The OBIS code decides both. A write whose code belongs to another commodity, or
+counts in another unit, is **refused**, naming the right one: electricity under
+`6-0:1.0.0`, or a gas volume `7-0:3.0.0` in kWh. Gas converted to energy has
+its own codes, `7-20:99.33.17` with the Abrechnungsbrennwert and `7-10:99.33.17`
+with the Bilanzierungsbrennwert [Codeliste der OBIS-Kennzahlen 2.5c § 2.3]. Where
+a code names no unit, the commodity's measured or billing unit is accepted. The
+rules are `metering`'s (`ObisCode::sparte`, `ObisCode::unit`,
+`Sparte::measured_unit`, `Sparte::billing_unit`).
+
+A read is wider: a stored row whose unit fits its commodity or its code comes back
+with the labels it carries.
 
 Neither joins the merge key: a Marktlokation belongs to one commodity, and in the
 key a correction spelling it differently would silently fail to supersede.
@@ -220,15 +236,14 @@ dictionary encoding makes the size cost nil.
 ## Correction versioning
 
 In MSCONS a correction **versions the value** rather than replacing it
-`[MSCONS AHB 3.2 Kap. 5.1]`. The label
-is numeric, at least 14 digits, ascending, assigned by the network operator per
-month.
+`[MSCONS AHB 3.2 Kap. 5.1]`. The label is a timestamp in digits, so it ascends,
+and the **sender** of the message assigns it — usually the Messstellenbetreiber.
 
 - **Nothing is deleted or updated in place.** No tombstones, no equality deletes,
   no deletion vectors; MeterStore needs only Iceberg's `append`.
 - **The domain supplies the sequence number.** `version` is meaningful to auditors
   and stable across re-ingestion.
-- **Version scope is `(network operator, month)`, and the month is the
+- **Version scope is `(assigning market partner, month)`, and the month is the
   *interval's*.** Resolution partitions by scope. A scope keyed to the
   **delivery** month would give a July reading corrected in August two scopes,
   both rows would survive resolution, and every sum would be silently inflated.
@@ -256,8 +271,8 @@ month boundary, and `covers` refuses whichever the store was not told to expect.
 
 ### The operator is parsed, not carried
 
-It is the network operator's **Marktpartner-ID** — thirteen digits, what MSCONS
-puts in `NAD+MS`, and the same identifier `MeasurementSource::Mscons` carries. The
+The operator half of a scope is the **Marktpartner-ID** of the party that
+assigned the version — thirteen digits, what MSCONS puts in `NAD+MS`, and the same identifier `MeasurementSource::Mscons` carries. The
 constructors take `metering`'s `BdewCode`: a wrong-but-plausible operator is a
 **different scope**, so its correction would never supersede and every sum would
 be silently inflated. The stored column is a fixed twenty-one characters, with an
@@ -319,6 +334,8 @@ delivery status — can declare it:
 ```toml
 extra_columns = [{ name = "ingest_source", values = ["MSCONS", "SMGW"] }]
 ```
+
+Every write path checks the value before it is encoded, on both tiers.
 
 That renders a `CHECK … IN (…)` on the hot table, like the built-in code columns,
 so a value outside the set fails the write. The set rides in the field's Arrow
@@ -419,8 +436,7 @@ A load profile belongs to the market location, one channel however many meters
 produce it; keyed on the Messlokation, a correction against a re-registered meter
 would fail to supersede. A register belongs to the *meter*: keyed on the market
 location, two meters' readings collide — a differing pair is refused as a restated
-version, an agreeing pair (two new meters at zero) loses one row to
-`ON CONFLICT DO NOTHING`.
+version, an agreeing pair (two new meters at zero) as a second Messlokation.
 
 ```rust
 TableConfig::new("meter_reads_versions").time_model(TimeModel::Point)
@@ -440,7 +456,7 @@ Easy to conflate, with a financial consequence:
 | | Answers | Where it lives |
 |---|---|---|
 | **Tenant** | *Whose installation this is.* An account, a customer of a service bureau, an isolation boundary. Opaque to MeterStore. | A deployment-declared identity column |
-| **Network operator** | *Who assigned this version.* A 13-digit BDEW/DVGW Marktpartner-ID (`metering::ids::BdewCode`), and half of the scope a version is comparable within. | `version_scope` |
+| **Operator** | *Who assigned this version.* A 13-digit BDEW/DVGW Marktpartner-ID (`metering::ids::BdewCode`), and half of the scope a version is comparable within. | `version_scope` |
 
 Neither determines the other: a supplier takes deliveries from every grid
 operator it has customers behind. The tenant joins the merge key and the operator
@@ -466,22 +482,25 @@ Each hot partition therefore carries two `EXCLUDE USING gist` constraints:
 
    Rows at *different* versions may overlap. A **partial** re-grid leaves two
    winners covering one span, which nothing at the write can see; it surfaces as
-   `surplus` in [completeness](@/docs/completeness.md).
-2. **One network operator per reading.** Two operators for one reading give two
+   `surplus` in [completeness](@/docs/completeness.md). So does a span that
+   reaches past its archival window and overlaps a row of the next: the rule
+   holds within a window, in either tier.
+2. **One operator per reading.** Two operators for one reading give two
    incomparable scopes, resolution picks a winner in each, and **both** survive
    into the resolved view. The realistic cause is a caller passing a forwarding
-   party's MP-ID where the network operator belongs.
+   party's MP-ID where the version's sender belongs.
 
 Iceberg cannot carry a constraint, and `append` routes a below-watermark interval
-straight there, so the second rule is *also* checked by `append` before the cold
-write — scoped to the intervals being written, so the cost is proportional to the
+straight there, so `append` checks both rules itself before the cold write. It
+reads only the windows being written, so the cost is proportional to the
 correction rather than to the history.
 
 Both need `btree_gist`, which ships in contrib and is created on demand.
 `PostgresHot::integrity_constraints(false)` turns them off; do that with a
 measurement in hand, because what is left is *detection* rather than refusal:
 
-- An **overlap** shows up as `surplus` in [completeness](@/docs/completeness.md).
+- An **overlap** shows up as `surplus` in [completeness](@/docs/completeness.md),
+  and typed reads that fold intervals refuse it.
 - A **duplicated scope** reaches the typed reads, which refuse to fold two values
   at one instant and raise `InvariantViolated`.
 - Neither covers a `SUM` written in SQL. That will simply be twice the truth.
@@ -499,10 +518,10 @@ warehouse/<namespace>/readings_versions/
 | Partition spec | `identity(<identity columns>)`, then `month(from)` | An identity column is by definition something every query filters on, so leading with it eliminates other tenants' files at the *manifest*, before a footer is opened |
 | Sort order | `(malo_id, from)` | "One meter, one year" becomes a contiguous scan of a few row groups. Declared in the Parquet footer, so a reader may rely on it |
 | Row group | 256k rows | Bounds the per-writer buffer, which the fanout writer multiplies by open partitions — and sharpens row-group `malo_id` statistics |
-| Bloom filters | `malo_id`, `obis_code` | Sized per column: the meter population for one, a code list for the other |
+| Bloom filters | `malo_id`, `obis_code` | For other engines; MeterStore's own reader prunes on statistics |
 | Compression | ZSTD(3), page-level statistics | Best ratio/CPU balance for already well-encoded columns |
 
 `month`, not `day`: archival runs one window per day, and a day transform would
 give ~3 650 partitions per decade per tenant. No `bucket(malo_id)`: the sort order
-and the `malo_id` bloom filter already answer the single-meter read. Iceberg's
+already answers the single-meter read. Iceberg's
 **hidden partitioning** means queries never mention `tenant=` or `from_month=`.

@@ -4310,9 +4310,9 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "metering"
-version = "0.40.0"
+version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efb2e953b7bcd8f68802b6efd3fded8d973130501d49ed5d9a9e558ee7060c82"
+checksum = "3ead381d7bd06cc92944aa2a97db65b4ac8e9ff6b7bfc04fe2b7cc478d793ed8"
 dependencies = [
  "bnum 0.14.4",
  "jiff 1.1.1",
@@ -4323,7 +4323,7 @@ dependencies = [
 
 [[package]]
 name = "meterstore"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "arrow",
  "arrow-flight",

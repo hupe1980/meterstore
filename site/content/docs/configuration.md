@@ -2,6 +2,9 @@
 title = "Configuration"
 description = "Configure PostgreSQL, HTTPS Iceberg catalogs, storage credentials, registry namespaces and table settings in meterstore.toml."
 weight = 12
+
+[extra]
+seo_title = "Configuration: PostgreSQL, Iceberg catalogues and TLS"
 +++
 
 The builder is the API. TOML is a **serde front end over the same validated
@@ -103,10 +106,8 @@ was not compiled in is an error that says so.
 With `catalog = "none"`, PostgreSQL holds everything and nothing archives:
 reads, writes, corrections, erasure and SQL all work, maintenance keeps
 partitions ahead and skips archival and expiry, `system.tables` reports
-`warehouse = false` with no lag, and an explicit archival run is refused as a
-configuration error before it touches a partition. Naming a warehouse later is
-the whole migration — the next maintenance run starts archiving the settled
-windows.
+`warehouse = false` with no lag, and an explicit archival run is refused. Name a
+warehouse later and the next maintenance run starts archiving.
 
 Turn `sql-catalog` off in a workspace that also links an embedded SQLite
 ([why](@/docs/getting-started.md#install)).
@@ -137,14 +138,13 @@ still recognise the ones they wrote — a tombstone cannot be re-keyed. Same
 32-byte floor; retired keys without an `erasure_secret` are refused.
 [Rotating the key →](@/docs/privacy.md#rotating-the-key)
 
-`meterstore check` validates the same file connecting to nothing, so it runs in
-CI. See [the CLI](@/docs/cli.md).
-
 ## Environment interpolation
 
 A `${DATABASE_URL}`-style placeholder in any **value** is replaced from the
-environment; a missing variable is an error, not an empty string. Comments are
-left alone, and a `#` inside a quoted value is not a comment.
+environment; a missing variable is an error, not an empty string. Replacement
+happens inside the parsed string, so a password containing a quote or a backslash
+arrives as it is, and a placeholder has to be quoted: `url = "${DATABASE_URL}"`.
+A configuration error names the variable, never its value.
 
 ## Encrypted connections
 
@@ -169,6 +169,9 @@ trust: name it with `sslrootcert=/path/to/ca.pem`. A Unix-socket URL
 holds for every connection the store makes, from a file or from code: the store
 opens its own pool (`Database`), so there is no pool built elsewhere to escape it.
 
+`max_connections` is at least 2: archival and a cold correction each hold one
+connection for their lease and work on another.
+
 ### HTTPS REST catalogue
 
 Use an HTTPS endpoint without embedded credentials, query or fragment.
@@ -191,6 +194,20 @@ storage trust unchanged. Use an absolute path so a service and a shell read
 the same file. Run `meterstore check` as the service user to check readability
 and PEM parsing. If a live request fails, check the endpoint name against the
 certificate, expiry, server chain and selected roots.
+
+Credentials go into `[cold.properties]`, which is handed to the REST client
+verbatim. Take every secret from the environment:
+
+```toml
+[cold.properties]
+credential = "${CATALOG_CREDENTIAL}"   # client_id:client_secret, for OAuth2
+"oauth2-server-uri" = "https://idp.internal/token"
+scope = "catalog"
+# token = "${CATALOG_TOKEN}"           # or a bearer token
+```
+
+`region` and `endpoint` apply to a REST deployment's object store as they do to
+a `sql` one.
 
 ## `ddl_lock_timeout`
 
@@ -234,7 +251,7 @@ step. Below one minute it is refused at construction: partitions are named
 `declared_file_size` has no default: it is the size this table's cold files
 actually come out at, which an archival run reports on every commit until you set
 it. Unset, a maintenance tool measures against Iceberg's 512 MiB default and
-rewrites files that are the size they should be.
+rewrites files that are already the right size.
 
 `max_pin_age` must exceed the longest query the deployment runs, which nothing can
 validate. A query that outlives it fails naming the window it lost; the cost of a
@@ -244,7 +261,7 @@ generous value is disk, only while a query runs.
 construction because the failure is **silent**: corrections for an archived window
 land below the watermark. `system.config` shows the two side by side.
 
-## Six decisions the file format makes
+## How the file is read
 
 **It can open the tiers, and does not have to.** `connect()` builds both, over a
 `Database` it opens from `[hot]`:
@@ -274,11 +291,9 @@ runs the second.
 
 **Durations carry units.** `settlement_lag = 7` is refused.
 
-**`${VAR}` must resolve.**
-
 **A connection URL is never printed in full.** `Debug` redacts it to its scheme.
 
-## What is deliberately absent
+## What the file does not set
 
 **No `market_timezone`.** `metering` resolves `Europe/Berlin` internally.
 
@@ -295,8 +310,8 @@ this table's files come out at, published for maintenance tools.
 
 **No object-store keys.** `[cold]` takes only `region` and `endpoint`; use the
 platform credential chain (environment, instance role, IRSA). A deployment that
-needs explicit keys builds the tier from `IcebergSqlCatalog` directly, where
-`WarehouseAuth` has fields for them.
+needs explicit keys builds the tier in code, where `WarehouseAuth` has fields for
+them.
 
 **No compaction or orphan-cleanup settings**: compaction is refused, and orphan
 cleanup runs out of band ([Operations](@/docs/operations.md#compaction)). The
@@ -310,7 +325,7 @@ from the retention settings, and `write.metadata.delete-after-commit.enabled` wi
 
 | Setting | Default | Rationale |
 |---|---|---|
-| `archival_step` | 1 day | One window per commit, and one partition per window |
+| `archival_step` | 1 day | A whole number of minutes. One window per commit, and one partition per window |
 | `settlement_lag` | 7 days | Must exceed the market's correction window |
 | `partition_headroom` | 14 days | Pre-created ahead of the write frontier |
 | `reader_grace` | 1 hour | How long an archived partition stays readable after its cold commit, whatever anybody is reading. Hysteresis, not the safety argument |

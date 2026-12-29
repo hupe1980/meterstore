@@ -526,6 +526,9 @@ async fn duckdb_reads_a_location_history_export_exactly_on_both_knowledge_cuts()
     // to the last of six places — a CSV that wrote floats, or a Parquet decimal
     // only `parquet-rs` reads, fails here. Two cuts, because a correction inside
     // the window is the case where "the history" has two right answers.
+    // Ends before today: an export answers as of now, and a reading recorded in
+    // the future is not known yet.
+    const START: Timestamp = Timestamp::constant(1721433600, 0); // 2024-07-20T00:00Z
     const DAYS: i64 = 730;
     const CORRECTED: u128 = 20_280_101_000_001;
     let harness = TestHarness::start().await.expect("harness");
@@ -556,13 +559,16 @@ async fn duckdb_reads_a_location_history_export_exactly_on_both_knowledge_cuts()
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let before = Timestamp::now();
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    let correction = MeteringWorkload::new(START + SignedDuration::from_hours(24 * 400))
+    let mut correction = MeteringWorkload::new(START + SignedDuration::from_hours(24 * 400))
         .seed(0xC0FFEE)
         .malo_ids(1)
         .days(1)
         .version(CORRECTED)
         .generate()
         .expect("correction");
+    for delivery in &mut correction {
+        delivery.recorded_at = Timestamp::now();
+    }
     harness.ingest(&store, &correction).await.expect("correct");
 
     let now = store

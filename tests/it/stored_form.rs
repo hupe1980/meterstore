@@ -21,6 +21,7 @@ use meterstore::encode::{
     StoredReadings, StoredSeries, from_record_batch, readings_from_record_batch,
     readings_to_record_batch, to_record_batch,
 };
+use meterstore::testkit::channel_code;
 use rust_decimal::Decimal;
 
 /// The columns whose spelling is a vocabulary, in the order a file lists them.
@@ -164,6 +165,12 @@ fn every_provenance() -> Vec<ProvenanceEntry> {
         .collect()
 }
 
+/// An interval of the grid, or a quarter-hour where it has no fixed length.
+fn span_of(resolution: Option<Resolution>) -> jiff::SignedDuration {
+    let seconds = resolution.and_then(Resolution::fixed_seconds);
+    jiff::SignedDuration::from_secs(seconds.unwrap_or(900).into())
+}
+
 /// Every grid the build can store, including the sub-quarter-hour ones.
 fn every_resolution() -> Vec<Option<Resolution>> {
     let mut all: Vec<Option<Resolution>> = [
@@ -260,16 +267,16 @@ fn version(shape: &Shape) -> meterstore::ScopedVersion {
 fn series_of(shape: &Shape) -> StoredSeries {
     let mut series = MeasurementSeries::new(
         "12345678905".parse().unwrap(),
-        "1-0:1.8.0".parse().ok(),
+        Some(channel_code(shape.sparte, shape.unit)),
         vec![
             MeterInterval::new(
                 AT,
-                AT + jiff::SignedDuration::from_mins(15),
+                AT + span_of(shape.resolution),
                 Decimal::new(1234, 3),
                 shape.quality,
             )
             .expect("a non-empty interval")
-            .with_obis("1-0:1.8.0".parse().unwrap()),
+            .with_obis(channel_code(shape.sparte, shape.unit)),
         ],
         shape.source.clone(),
         AT,
@@ -282,7 +289,7 @@ fn series_of(shape: &Shape) -> StoredSeries {
 fn readings_of(shape: &Shape) -> StoredReadings {
     let mut readings = StoredReadings::new(
         "12345678905".parse().unwrap(),
-        "1-0:1.8.0".parse().unwrap(),
+        channel_code(shape.sparte, shape.unit),
         shape.sparte,
         vec![MeterReading {
             at: AT,
@@ -341,9 +348,22 @@ fn with_row(batch: &RecordBatch, row: &Row) -> RecordBatch {
 /// what a `GROUP BY` over the column returns. The row must come back exactly as
 /// stored.
 fn check(kind: &str, row: &Row) -> Result<(), String> {
+    // The file records no code and no end, so the base row has a code of the
+    // row's commodity and unit and spans one interval of its grid.
+    let recorded = |name: &str| row.get(name).cloned().flatten();
+    let mut shape = Shape::default();
+    if let Some(sparte) = recorded(col::SPARTE).and_then(|s| s.parse().ok()) {
+        shape.sparte = sparte;
+    }
+    if let Some(unit) = recorded(col::UNIT).and_then(|u| u.parse().ok()) {
+        shape.unit = unit;
+    }
+    if row.contains_key(col::RESOLUTION) {
+        shape.resolution = recorded(col::RESOLUTION).and_then(|r| r.parse().ok());
+    }
     let base = match kind {
-        "series" => to_record_batch(&[series_of(&Shape::default())]),
-        "readings" => readings_to_record_batch(&[readings_of(&Shape::default())]),
+        "series" => to_record_batch(&[series_of(&shape)]),
+        "readings" => readings_to_record_batch(&[readings_of(&shape)]),
         other => return Err(format!("unknown row kind {other:?}")),
     }
     .map_err(|e| format!("building the base row: {e}"))?;

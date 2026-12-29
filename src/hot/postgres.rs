@@ -108,12 +108,12 @@ impl PostgresHot {
     ///    inflated. Scoped to a single version, because a correction *is* a
     ///    higher version covering the same span and has to stay legal.
     ///
-    /// 2. **A second network operator for one interval.** A version is
+    /// 2. **A second operator for one interval.** A version is
     ///    comparable only within its `(operator, month)` scope, so two operators
     ///    for one `(malo_id, obis_code, from)` give two incomparable scopes and
     ///    **both** winners survive into the resolved view. The realistic cause
     ///    is a caller passing a forwarding party's MP-ID, or a tenant id, where
-    ///    the network operator belongs.
+    ///    the version's sender belongs.
     ///
     /// A store deliberately keeping **two parties' assertions about one
     /// reading** is refused by constraint 2; declare an `identity_column` for
@@ -266,27 +266,58 @@ impl PostgresHot {
         let identifiers = std::iter::once(table)
             .chain(merge_key.iter().map(String::as_str))
             .chain(extra.iter().map(|f| f.name().as_str()));
-        sqlx::query(checked(ddl, identifiers)?)
-            .execute(&self.pool)
+        // One transaction, one creator at a time across the database. Replicas
+        // start together, and `IF NOT EXISTS` does not serialise them: two
+        // creators of one relation collide on PostgreSQL's own catalogue.
+        //
+        // Waiting for a peer queues no reader and no writer, so it has its own
+        // limit: under the store's timeout, the last of several replicas would
+        // refuse to start on a slow database. Every table lock below is taken
+        // under the store's, so a start behind a long query is a retryable
+        // refusal rather than a queue every writer joins.
+        let mut tx = self.pool.begin().await.map_err(pg)?;
+        let wait = format!(
+            "SET LOCAL lock_timeout = {}",
+            PEER_CREATION_WAIT.as_millis()
+        );
+        sqlx::query(checked(wait, [""; 0])?)
+            .execute(&mut *tx)
             .await
             .map_err(pg)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(lock_key("create", "tables"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| pg_ddl(table, "wait for another creator", PEER_CREATION_WAIT, e))?;
+        sqlx::query("SET LOCAL lock_timeout TO DEFAULT")
+            .execute(&mut *tx)
+            .await
+            .map_err(pg)?;
+        self.set_lock_timeout(&mut tx).await?;
+        let refused = |e| pg_ddl(table, "create tables", self.ddl_lock_timeout, e);
+        sqlx::query(checked(ddl, identifiers)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(refused)?;
 
         // `CREATE TABLE IF NOT EXISTS` is a no-op on an existing table, which is
         // what makes `create_tables` safe to call on every start — and what
         // makes a *changed* declaration silent. Both of the things this DDL
         // encodes are therefore read back and compared.
-        self.verify_declaration(table, merge_key, time_model, value_scale)
-            .await?;
-        self.add_declared_columns(table, extra).await?;
+        Self::verify_declaration(&mut tx, table, merge_key, time_model, value_scale).await?;
+        self.add_declared_columns(&mut tx, table, extra).await?;
 
-        // The dominant read is one meter over a time range.
-        let idx = format!(
-            r#"CREATE INDEX IF NOT EXISTS "{table}_malo_from_idx" ON "{table}" (malo_id, "from")"#
-        );
-        sqlx::query(checked(idx, [table])?)
-            .execute(&self.pool)
-            .await
-            .map_err(pg)?;
+        // The dominant read is one meter over a time range. Looked up first:
+        // `CREATE INDEX IF NOT EXISTS` locks the table against writes before it
+        // finds the index there, and this runs on every start.
+        let index = format!("{table}_malo_from_idx");
+        if !relation_exists_in(&mut tx, &index).await? {
+            let idx = format!(r#"CREATE INDEX "{index}" ON "{table}" (malo_id, "from")"#);
+            sqlx::query(checked(idx, [table])?)
+                .execute(&mut *tx)
+                .await
+                .map_err(refused)?;
+        }
 
         // One row per table, written by `drop_partition` and read by every hot
         // scan. `IF NOT EXISTS` so the second table created in a deployment
@@ -302,9 +333,9 @@ impl PostgresHot {
                    reclaimed_below TIMESTAMPTZ NOT NULL
                )"#,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(pg)?;
+        .map_err(refused)?;
 
         // Writer admission only. A reservation can precede the cold commit,
         // so neither readers nor reclamation may use it as their boundary.
@@ -313,17 +344,17 @@ impl PostgresHot {
             "table" TEXT PRIMARY KEY, closed_below TIMESTAMPTZ
         )"#,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(pg)?;
+        .map_err(refused)?;
         sqlx::query(
             r#"INSERT INTO meterstore_creation ("table") VALUES ($1)
             ON CONFLICT DO NOTHING"#,
         )
         .bind(table)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(pg)?;
+        .map_err(refused)?;
 
         // The reclamation floor live queries hold, one row per plan that spans
         // both tiers. `pin` is a sequence rather than a uuid because nothing
@@ -343,9 +374,9 @@ impl PostgresHot {
                    expires_at TIMESTAMPTZ NOT NULL
                )"#,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(pg)?;
+        .map_err(refused)?;
 
         // The reclaimer's question is `min(watermark) for one table`, asked once
         // per candidate partition inside a DDL transaction. Answer it from an
@@ -355,9 +386,9 @@ impl PostgresHot {
             r#"CREATE INDEX IF NOT EXISTS meterstore_pins_table_watermark
                    ON meterstore_pins ("table", watermark)"#,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(pg)?;
+        .map_err(refused)?;
 
         // A cold correction's application statements, recorded before its
         // Iceberg commit and deleted in the transaction that runs them. A row
@@ -367,15 +398,19 @@ impl PostgresHot {
                    commit_id     TEXT        PRIMARY KEY,
                    "table"       TEXT        NOT NULL,
                    base_snapshot BIGINT      NOT NULL,
+                   -- Whose rows the statements write: an erasure looks here.
+                   namespace     TEXT        NOT NULL,
+                   subjects      TEXT[]      NOT NULL,
                    statements    JSONB       NOT NULL,
                    outcome       JSONB       NOT NULL,
                    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
                )"#,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(pg)?;
+        .map_err(refused)?;
 
+        tx.commit().await.map_err(refused)?;
         info!(table, "hot table ready");
         Ok(())
     }
@@ -399,20 +434,18 @@ impl PostgresHot {
     /// hot half of the same rule, and it fires at `create_tables` — on start,
     /// before a row is written.
     async fn verify_declaration(
-        &self,
+        conn: &mut sqlx::PgConnection,
         table: &str,
         merge_key: &[String],
         time_model: crate::config::TimeModel,
         value_scale: i8,
     ) -> Result<()> {
-        let mut conn = self.pool.acquire().await.map_err(pg)?;
-
         let expected: Vec<String> = merge_key
             .iter()
             .cloned()
             .chain(std::iter::once(col::VERSION.to_string()))
             .collect();
-        let stored = primary_key_columns(&mut conn, table).await?;
+        let stored = primary_key_columns(&mut *conn, table).await?;
         if stored != expected {
             return Err(Error::config(format!(
                 "{table} already exists with the primary key ({}), but this configuration \
@@ -440,7 +473,7 @@ impl PostgresHot {
             )));
         }
 
-        let stored_model = has_interval_end(&mut conn, table).await?;
+        let stored_model = has_interval_end(&mut *conn, table).await?;
         if stored_model != time_model.has_interval_end() {
             return Err(Error::config(format!(
                 "{table} already exists as a {} table, but this configuration declares {}. \
@@ -459,14 +492,14 @@ impl PostgresHot {
 }
 
 /// Refuse intervals that overlap another at the same version, and a reading that
-/// carries two network operators.
+/// carries two operators.
 ///
 /// Attached per partition, not to the parent: PostgreSQL rejects `EXCLUDE` on a
 /// partitioned table unless the constraint compares the partition key with `=`,
 /// and the partition key is `from` — which appears here inside a range, not as an
-/// equality. An interval crossing a partition boundary is already impossible,
-/// because a row lives in the partition of its `from` and every archival window
-/// is one partition.
+/// equality. So it sees one window: a span reaching past the end of its own
+/// window can overlap a row of the next, and that is found on read rather than
+/// refused, by completeness and the typed reads.
 ///
 /// The equality columns are read from the parent's **primary key**, minus `from`,
 /// so a deployment that extends the merge key with identity columns gets an
@@ -484,20 +517,7 @@ async fn add_integrity_constraints(
     partition: &str,
     lock_timeout: SignedDuration,
 ) -> Result<()> {
-    // Ships in contrib; supplies the GiST equality operators for text and
-    // numeric, without which the constraint cannot combine `=` with `&&`.
-    sqlx::query("CREATE EXTENSION IF NOT EXISTS btree_gist")
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| {
-            Error::config(format!(
-                "overlap exclusion needs the btree_gist extension, and creating it \
-                     failed ({e}). Install it as a superuser, or disable the check with \
-                     PostgresHot::integrity_constraints(false) and accept that an \
-                     overlapping delivery is then detected by completeness rather than \
-                     refused"
-            ))
-        })?;
+    install_btree_gist(conn, table, lock_timeout).await?;
 
     let key = primary_key_columns(&mut *conn, table).await?;
     let equality: Vec<String> = key
@@ -533,7 +553,7 @@ async fn add_integrity_constraints(
             .map_err(|e| pg_ddl(partition, "add overlap exclusion", lock_timeout, e))?;
     }
 
-    // One network operator per reading.
+    // One operator per reading.
     //
     // A version is comparable only within its `(operator, month)` scope, and
     // resolution partitions by that scope — so two operators for one reading
@@ -569,6 +589,49 @@ async fn add_integrity_constraints(
         .await
         .map_err(|e| pg_ddl(partition, "add operator exclusion", lock_timeout, e))?;
 
+    Ok(())
+}
+
+/// Install `btree_gist`, which supplies the GiST equality operators for text
+/// and numeric that the exclusions combine with `&&`. It ships in contrib.
+///
+/// `IF NOT EXISTS` does not serialise two creators: the loser fails on
+/// PostgreSQL's extension catalogue. So the first partitions of a database, which
+/// every writer creates at once, take a lock here and look again under it.
+/// Contention stays retryable; only a refusal is the operator's to resolve.
+async fn install_btree_gist(
+    conn: &mut sqlx::PgConnection,
+    table: &str,
+    lock_timeout: SignedDuration,
+) -> Result<()> {
+    const INSTALLED: &str =
+        "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'btree_gist')";
+    let installed: bool = sqlx::query_scalar(INSTALLED)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(pg)?;
+    if installed {
+        return Ok(());
+    }
+    let failed = |e| match pg_ddl(table, "install btree_gist", lock_timeout, e) {
+        e if e.is_retryable() => e,
+        e => Error::config(format!(
+            "overlap exclusion needs the btree_gist extension, and creating it \
+             failed ({e}). Install it as a superuser, or disable the check with \
+             PostgresHot::integrity_constraints(false) and accept that an \
+             overlapping delivery is then detected by completeness rather than \
+             refused"
+        )),
+    };
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(lock_key("extension", "btree_gist"))
+        .execute(&mut *conn)
+        .await
+        .map_err(failed)?;
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS btree_gist")
+        .execute(&mut *conn)
+        .await
+        .map_err(failed)?;
     Ok(())
 }
 
@@ -647,7 +710,7 @@ impl PostgresHot {
         batch: &RecordBatch,
         guard: Option<(SignedDuration, &dyn ColdStore)>,
         expected: Option<&[crate::ScopedVersion]>,
-        statements: &[crate::ApplicationStatement],
+        beside: crate::ApplicationRows<'_>,
     ) -> Result<Vec<crate::session::Displacement>> {
         // The reporting snapshot is valid only for a committed transaction.
         // Both a serialization failure and a deadlock confirm a complete abort,
@@ -656,7 +719,7 @@ impl PostgresHot {
         let mut attempt = 0;
         loop {
             match self
-                .insert_reporting_once(table, merge_key, batch, guard, expected, statements)
+                .insert_reporting_once(table, merge_key, batch, guard, expected, beside)
                 .await
             {
                 Err(Error::ConcurrentWrite) if attempt + 1 < WRITE_ATTEMPTS => {
@@ -698,7 +761,7 @@ impl PostgresHot {
         batch: &RecordBatch,
         guard: Option<(SignedDuration, &dyn ColdStore)>,
         expected: Option<&[crate::ScopedVersion]>,
-        statements: &[crate::ApplicationStatement],
+        beside: crate::ApplicationRows<'_>,
     ) -> Result<Vec<crate::session::Displacement>> {
         use crate::session::{Displacement, Effect, StoredValue};
 
@@ -960,9 +1023,10 @@ impl PostgresHot {
         // a replay or a retry whose first attempt committed, and that attempt
         // committed its statements with it: running them again would record
         // one write twice. They see what the write did as `meterstore_written`.
-        if inserted > 0 {
+        if inserted > 0 && !beside.statements.is_empty() {
+            crate::erasure::hold_subjects(&mut tx, beside.namespace, beside.subjects).await?;
             let outcome = crate::statement::outcome_json(&displacements);
-            crate::statement::run_with_outcome(&mut tx, statements, &outcome).await?;
+            crate::statement::run_with_outcome(&mut tx, beside.statements, &outcome).await?;
         }
 
         tx.commit().await.map_err(pg)?;
@@ -1567,7 +1631,7 @@ impl PostgresHot {
             return Err(Error::boundary_moved(
                 table,
                 "write",
-                format!("partition creation is closed below {bound} for empty archival"),
+                format!("partition creation is closed below {bound}: archival has passed it"),
             ));
         }
 
@@ -1649,6 +1713,7 @@ impl PostgresHot {
     /// alone — no existing row could satisfy it, and the gate quarantines it.
     async fn add_declared_columns(
         &self,
+        conn: &mut sqlx::PgConnection,
         table: &str,
         extra: &[crate::arrow::datatypes::Field],
     ) -> Result<()> {
@@ -1657,25 +1722,25 @@ impl PostgresHot {
             return Ok(());
         }
         let mut relations = vec![table.to_string()];
-        for partition in partitions_of(&self.pool, table, Attachment::Detached).await? {
+        for partition in partitions_of(&mut *conn, table, Attachment::Detached).await? {
             relations.push(partition.relation_name());
         }
-        let mut tx = self.begin_ddl().await?;
         for relation in &relations {
             for f in &nullable {
+                // Looked up first: `ADD COLUMN IF NOT EXISTS` locks out every
+                // reader before it finds the column there, on every start.
+                if has_column(&mut *conn, relation, f.name()).await? {
+                    continue;
+                }
                 sqlx::query(checked(
-                    format!(
-                        r#"ALTER TABLE "{relation}" ADD COLUMN IF NOT EXISTS {}"#,
-                        column_ddl(f)?
-                    ),
+                    format!(r#"ALTER TABLE "{relation}" ADD COLUMN {}"#, column_ddl(f)?),
                     [relation.as_str(), f.name().as_str()],
                 )?)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await
-                .map_err(pg)?;
+                .map_err(|e| pg_ddl(relation, "add column", self.ddl_lock_timeout, e))?;
             }
         }
-        tx.commit().await.map_err(pg)?;
         Ok(())
     }
 
@@ -1713,17 +1778,28 @@ impl PostgresHot {
 
     /// Open the guarded single-tier write on the writer's own connection.
     ///
-    /// A window without a partition gets one first, in a transaction of its own
-    /// that commits before the write opens. Inside the write it would hold the
-    /// partition's creation lock until the write commits — its application
-    /// statements included — and every other writer into that window, whatever
-    /// its MaLo, would queue behind it and time out. The same connection, used
-    /// in sequence, because a writer holding one checkout while waiting for a
-    /// second strands the pool.
+    /// **The guard is the parent's own table lock.** Detaching a partition needs
+    /// `ACCESS EXCLUSIVE` on it, and archival detaches a window before it
+    /// publishes one. So under the `ROW EXCLUSIVE` lock any insert takes, held to
+    /// the commit, a window seen attached is still the hot tier's when the write
+    /// commits. PostgreSQL queues the two fairly: steady writers cannot starve
+    /// the detach, and the detach holds up only writes that arrive while it waits.
     ///
-    /// The watermark is read before anything is created, so no partition lands
-    /// in a window archival has published; the write re-reads it under the
-    /// archive guard.
+    /// Taken before the first query, because a serializable snapshot is fixed by
+    /// that query: one fixed before the lock would show a window that a detach
+    /// has since taken.
+    ///
+    /// A window without a partition gets one first, each in a transaction of its
+    /// own that commits before the write opens. Inside the write it would hold
+    /// the creation lock until the write commits, its application statements
+    /// included, and every other writer into that window would queue behind it.
+    /// Two windows in one transaction could deadlock: attaching the first holds
+    /// a lock on the parent that whoever is creating the second needs. The same
+    /// connection throughout, because a writer holding one checkout while waiting
+    /// for a second strands the pool.
+    ///
+    /// The watermark is read before anything is created, so a row archival has
+    /// published past is refused rather than given a partition.
     async fn begin_single_tier<'c>(
         &self,
         conn: &'c mut sqlx::PgConnection,
@@ -1735,34 +1811,26 @@ impl PostgresHot {
         use sqlx::Connection as _;
 
         let first = *starts.iter().min().expect("nonempty batch");
-        let last = *starts.iter().max().expect("nonempty batch");
-        let below = |watermark: TieringWatermark| {
-            Error::boundary_moved(
+        let watermark = cold.watermark(table).await?;
+        if first < watermark.get() {
+            return Err(Error::boundary_moved(
                 table,
                 "write",
                 format!("single-tier append starts at {first}, below {watermark}"),
-            )
-        };
-
-        let mut missing = Vec::new();
-        let mut start = crate::watermark::align_to_step(first, step)?;
-        while start <= last {
-            let id = PartitionId::new(table, start);
-            if !relation_exists_in(conn, &id.relation_name()).await? {
-                missing.push(id);
-            }
-            start += step;
+            ));
         }
-        if !missing.is_empty() {
-            let watermark = cold.watermark(table).await?;
-            if first < watermark.get() {
-                return Err(below(watermark));
+
+        let windows: Vec<PartitionId> = crate::watermark::windows_of(starts.iter().copied(), step)?
+            .into_iter()
+            .map(|start| PartitionId::new(table, start))
+            .collect();
+        for id in &windows {
+            if relation_exists_in(conn, &id.relation_name()).await? {
+                continue;
             }
             let mut ddl = conn.begin().await.map_err(pg)?;
             self.set_lock_timeout(&mut ddl).await?;
-            for id in &missing {
-                self.create_partition_in(&mut ddl, table, id, step).await?;
-            }
+            self.create_partition_in(&mut ddl, table, id, step).await?;
             ddl.commit().await.map_err(pg)?;
         }
 
@@ -1772,21 +1840,31 @@ impl PostgresHot {
             .execute(&mut *tx)
             .await
             .map_err(pg)?;
-        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
-            .bind(lock_key("archive", table))
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(pg)?;
-        if !acquired {
-            return Err(Error::LockTimeout {
-                relation: table.to_string(),
-                operation: "single-tier append during archival".to_string(),
-                waited_ms: Some(0),
-            });
-        }
-        let watermark = cold.watermark(table).await?;
-        if first < watermark.get() {
-            return Err(below(watermark));
+        sqlx::query(checked(
+            format!(r#"LOCK TABLE ONLY "{table}" IN ROW EXCLUSIVE MODE"#),
+            [table],
+        )?)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| pg_ddl(table, "write", self.ddl_lock_timeout, e))?;
+
+        let names: Vec<String> = windows.iter().map(PartitionId::relation_name).collect();
+        let attached: i64 = sqlx::query_scalar(
+            r#"SELECT count(*) FROM pg_inherits i
+                 JOIN pg_class c ON c.oid = i.inhrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = current_schema() AND c.relname = ANY($1)"#,
+        )
+        .bind(&names)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(pg)?;
+        if attached != names.len() as i64 {
+            return Err(Error::boundary_moved(
+                table,
+                "write",
+                "archival has taken a window this write reaches",
+            ));
         }
         Ok(tx)
     }
@@ -1813,6 +1891,9 @@ impl PostgresHot {
 /// ([`full_jitter`](crate::backoff::full_jitter)) to separate them, and bounded,
 /// because past a few attempts the contention is not transient.
 const WRITE_ATTEMPTS: u32 = 5;
+
+/// How long a start waits for another process that is creating the tables.
+const PEER_CREATION_WAIT: SignedDuration = SignedDuration::from_secs(60);
 
 /// The first [`WRITE_ATTEMPTS`] backoff ceiling, doubled per attempt.
 const WRITE_BACKOFF_MS: u64 = 10;
@@ -1884,6 +1965,22 @@ async fn relation_exists_in(conn: &mut sqlx::PgConnection, name: &str) -> Result
           WHERE c.relname = $1 AND n.nspname = current_schema())",
     )
     .bind(name)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(pg)
+}
+
+/// Whether a relation has a column of this name.
+async fn has_column(conn: &mut sqlx::PgConnection, relation: &str, column: &str) -> Result<bool> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute a
+           JOIN pg_class c ON c.oid = a.attrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE c.relname = $1 AND n.nspname = current_schema()
+            AND a.attname = $2 AND a.attnum > 0 AND NOT a.attisdropped)",
+    )
+    .bind(relation)
+    .bind(column)
     .fetch_one(&mut *conn)
     .await
     .map_err(pg)
@@ -2584,6 +2681,15 @@ fn pg(e: sqlx::Error) -> Error {
              Run `create_tables` (`meterstore create`) to add it to both tiers",
             db.message()
         )),
+        // `insufficient_privilege`. A grant is missing, and only an operator can
+        // add it: answered as transient, a supervisor would restart forever.
+        Some("42501") => Error::config(format!(
+            "{}: the role this store connects as lacks a privilege it needs. \
+             The getting-started guide lists the grants per operation",
+            db.message()
+        )),
+        // Class 22, data exception: the value is wrong, and stays wrong.
+        Some(code) if code.starts_with("22") => Error::encode("a stored value", db.message()),
         _ => Error::Storage(e.to_string()),
     }
 }
@@ -2711,13 +2817,15 @@ impl HotStore for PostgresHot {
         table: &str,
     ) -> Result<Box<dyn crate::tiering::store::TableLease>> {
         let key = lock_key("cold-append", table);
-        let mut connection = self.pool.acquire().await.map_err(pg)?;
-        clear_leaked_locks(&mut connection).await?;
 
         // Spun rather than taken with the blocking `pg_advisory_lock`, so a
         // caller waits for a bounded time and gets an error naming the contention
-        // instead of hanging on a connection that may never be released.
+        // instead of hanging on a connection that may never be released. The
+        // connection goes back between attempts: waiters that kept theirs would
+        // drain the pool the holder needs to finish.
         for attempt in 0..COLD_APPEND_LEASE_ATTEMPTS {
+            let mut connection = self.pool.acquire().await.map_err(pg)?;
+            clear_leaked_locks(&mut connection).await?;
             let acquired = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
                 .bind(key)
                 .fetch_one(&mut *connection)
@@ -2731,6 +2839,7 @@ impl HotStore for PostgresHot {
                     purpose: "cold-append",
                 }));
             }
+            drop(connection);
             tokio::time::sleep(std::time::Duration::from_millis(25 << attempt.min(5))).await;
         }
 
@@ -2760,19 +2869,26 @@ impl HotStore for PostgresHot {
             .map_err(|e| Error::encode("outcome", e.to_string()))?;
 
         // Durable first, in its own transaction: whatever happens to the one
-        // below, recovery finds this row.
+        // below, recovery finds this row. Recorded while its subjects are held,
+        // so an erasure of one sees it.
+        let mut tx = self.pool.begin().await.map_err(pg)?;
+        crate::erasure::hold_subjects(&mut tx, &intent.namespace, &intent.subjects).await?;
         sqlx::query(
-            r#"INSERT INTO meterstore_intents (commit_id, "table", base_snapshot, statements, outcome)
-               VALUES ($1, $2, $3, $4::text::jsonb, $5::text::jsonb)"#,
+            r#"INSERT INTO meterstore_intents
+                   (commit_id, "table", base_snapshot, statements, outcome, namespace, subjects)
+               VALUES ($1, $2, $3, $4::text::jsonb, $5::text::jsonb, $6, $7)"#,
         )
         .bind(&intent.commit_id)
         .bind(&intent.table)
         .bind(intent.base_snapshot)
         .bind(&intent.statements)
         .bind(&intent.outcome)
-        .execute(&self.pool)
+        .bind(&intent.namespace)
+        .bind(&intent.subjects)
+        .execute(&mut *tx)
         .await
         .map_err(pg)?;
+        tx.commit().await.map_err(pg)?;
 
         let staged = async {
             let mut tx = self.pool.begin().await.map_err(pg)?;
@@ -2801,7 +2917,7 @@ impl HotStore for PostgresHot {
             return Ok(Vec::new());
         }
         let rows = sqlx::query(
-            r#"SELECT commit_id, base_snapshot, statements::text, outcome::text
+            r#"SELECT commit_id, base_snapshot, statements::text, outcome::text, namespace, subjects
                  FROM meterstore_intents WHERE "table" = $1 ORDER BY created_at, commit_id"#,
         )
         .bind(table)
@@ -2816,6 +2932,8 @@ impl HotStore for PostgresHot {
                     base_snapshot: row.try_get(1).map_err(pg)?,
                     statements: row.try_get(2).map_err(pg)?,
                     outcome: row.try_get(3).map_err(pg)?,
+                    namespace: row.try_get(4).map_err(pg)?,
+                    subjects: row.try_get(5).map_err(pg)?,
                 })
             })
             .collect()
@@ -3019,13 +3137,18 @@ impl HotStore for PostgresHot {
         self.create_table_for(config).await
     }
 
+    async fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        let mut conn = self.pool.acquire().await.map_err(pg)?;
+        has_column(&mut conn, table, column).await
+    }
+
     async fn append_single_tier(
         &self,
         config: &crate::ValidatedTableConfig,
         batch: &RecordBatch,
         cold: &dyn ColdStore,
         expected: Option<&[crate::ScopedVersion]>,
-        statements: &[crate::ApplicationStatement],
+        beside: crate::ApplicationRows<'_>,
     ) -> Result<Vec<crate::session::Displacement>> {
         self.insert_reporting(
             config.name(),
@@ -3033,7 +3156,7 @@ impl HotStore for PostgresHot {
             batch,
             Some((config.archival_step(), cold)),
             expected,
-            statements,
+            beside,
         )
         .await
     }
@@ -3047,7 +3170,7 @@ impl HotStore for PostgresHot {
         let mut out = Vec::new();
         for batch in batches {
             out.extend(
-                self.insert_reporting(table, merge_key, batch, None, None, &[])
+                self.insert_reporting(table, merge_key, batch, None, None, Default::default())
                     .await?,
             );
         }
@@ -3108,10 +3231,17 @@ impl HotStore for PostgresHot {
         // absent in exactly the same way, and refusing that would break every
         // deployment that ever went quiet. What tells them apart is the record
         // `drop_partition` writes in the transaction it drops in.
-        if let Some(from) = range.start()
-            && let Some(reclaimed_below) = self.reclaimed_below(table).await?
-            && from < reclaimed_below
+        //
+        // An open start asks for everything, so any reclaimed window is one it
+        // cannot get: a plan has no lower bound only where nothing had been
+        // archived when it was made.
+        if let Some(reclaimed_below) = self.reclaimed_below(table).await?
+            && range.start().is_none_or(|from| from < reclaimed_below)
         {
+            let from = match range.start() {
+                Some(from) => from.to_string(),
+                None => "the beginning".to_string(),
+            };
             return Err(Error::boundary_moved(
                 table,
                 "scan",
@@ -3272,6 +3402,19 @@ impl HotStore for PostgresHot {
                            meterstore_reclaimed.reclaimed_below,
                            EXCLUDED.reclaimed_below
                        )"#,
+        )
+        .bind(partition.table())
+        .bind(PgTimestamp(reclaimed_below))
+        .execute(&mut *tx)
+        .await
+        .map_err(pg)?;
+
+        // And closed to creation: a writer that read the boundary before
+        // archival moved it would otherwise create the window again after its
+        // own look at the mark above, and its rows would be read by no query.
+        sqlx::query(
+            r#"UPDATE meterstore_creation SET closed_below = GREATEST(closed_below, $2)
+                WHERE "table" = $1"#,
         )
         .bind(partition.table())
         .bind(PgTimestamp(reclaimed_below))

@@ -141,29 +141,49 @@ async fn gas_may_be_stored_on_either_side_of_the_brennwert_conversion() {
 fn a_unit_the_commodity_cannot_have_is_refused_at_the_write() {
     // The check that makes the column worth reading. Without it a water series
     // labelled KWH would sum straight into an electricity total.
-    let workload = MeteringWorkload::new(START)
-        .sparte(Sparte::Wasser)
-        .in_unit(Unit::KiloWattHour)
-        .malo_ids(1)
-        .days(1);
-    let series = workload.generate().expect("generating is not what fails");
-
-    let err =
-        meterstore::encode::to_record_batch(&series).expect_err("water cannot be expressed in kWh");
-    let msg = err.to_string();
-    assert!(msg.contains("WASSER"), "{msg}");
-    assert!(msg.contains("KWH"), "{msg}");
-    assert!(
-        msg.contains("M3"),
-        "the message must name the unit that would have been right: {msg}"
+    let workload = |sparte, unit| {
+        MeteringWorkload::new(START)
+            .sparte(sparte)
+            .in_unit(unit)
+            .malo_ids(1)
+            .days(1)
+            .generate()
+            .expect("generating is not what fails")
+    };
+    let refused = |series: &[_], names: &[&str]| {
+        let msg = meterstore::encode::to_record_batch(series)
+            .expect_err("mislabelled")
+            .to_string();
+        for name in names {
+            assert!(msg.contains(name), "the message must name {name}: {msg}");
+        }
+    };
+    refused(
+        &workload(Sparte::Wasser, Unit::KiloWattHour),
+        &["8-0:1.0.0", "KWH", "M3"],
     );
+
+    // The code decides where the commodity admits both: a gas volume is not kWh,
+    // and gas energy is not m³.
+    let mut volume = workload(Sparte::Gas, Unit::CubicMetre);
+    volume[0].unit = Unit::KiloWattHour;
+    refused(&volume, &["7-0:3.0.0", "KWH", "M3"]);
+    let mut energy = workload(Sparte::Gas, Unit::KiloWattHour);
+    energy[0].unit = Unit::CubicMetre;
+    refused(&energy, &["7-20:99.33.17", "KWH", "M3"]);
+
+    // Heat and electricity share kWh, so only the code tells them apart.
+    let mut heat = workload(Sparte::Waerme, Unit::KiloWattHour);
+    heat[0].sparte = Sparte::Strom;
+    refused(&heat, &["6-0:1.0.0", "WAERME", "STROM"]);
 }
 
 #[test]
 fn every_sparte_admits_its_own_measured_and_billing_units() {
     // The rule is `metering`'s, not ours. This pins that we enforce exactly
     // it — no narrower, which would reject legitimate gas m³, and no wider,
-    // which would let anything through.
+    // which would let anything through. The generator's code is the one of the
+    // commodity and unit where there is one.
     for sparte in Sparte::ALL {
         for unit in Unit::ALL {
             let admissible = unit == sparte.measured_unit() || unit == sparte.billing_unit();
@@ -253,7 +273,7 @@ fn gas_quarter(from: Timestamp, value: i64) -> metering::series::interval::Meter
         metering::QualityFlag::Measured,
     )
     .expect("a non-empty interval")
-    .with_obis("7-1:99.33.0".parse().unwrap())
+    .with_obis("7-20:99.33.17".parse().unwrap())
 }
 
 /// A gas delivery covering `[from, to)` at the quarter-hour.
@@ -266,7 +286,7 @@ fn gas_series(malo: &str, from: Timestamp, to: Timestamp, value: i64) -> StoredS
 
     let mut series = meterstore::delivery::MeasurementSeries::new(
         malo.parse().expect("a valid MaLo-ID"),
-        "7-1:99.33.0".parse().ok(),
+        "7-20:99.33.17".parse().ok(),
         intervals,
         meterstore::delivery::MeasurementSource::Mscons {
             pid: 13_005,
