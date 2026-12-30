@@ -344,9 +344,9 @@ into the neighbouring Bilanzierungstag, with totals that still look plausible.
 
 ```sql
 -- Right for a mixed table, and for a single-commodity one.
-SELECT sparte, meter_balancing_day("from", sparte) AS day, SUM(value)
+SELECT sparte, unit, meter_balancing_day("from", sparte) AS day, SUM(value)
 FROM readings
-GROUP BY 1, 2;
+GROUP BY 1, 2, 3;
 ```
 
 `meter_balancing_day` reads `sparte` **per row**; `meter_gas_day` is the direct
@@ -377,11 +377,11 @@ of Gastage rather than a calendar month shifted.
 `meter_local_month` is the *calendar* month for every row.
 
 ```sql
-SELECT sparte,
+SELECT sparte, unit,
        meter_balancing_month("from", sparte) AS bilanzierungsmonat,
        SUM(value)
 FROM readings
-GROUP BY 1, 2;
+GROUP BY 1, 2, 3;
 ```
 
 An interval at 02:00 local on 1 March belongs to **February** for gas and to

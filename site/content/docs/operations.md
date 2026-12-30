@@ -28,15 +28,12 @@ still refresh `system.tables`, so an invariant violation is seen everywhere.
 Neither contention nor `deferred` ([locks](#locks-and-why-ddl-gives-up)) is a
 failure.
 
-The lease is a session-scoped advisory lock on a connection the lease owns, and
-lasts exactly as long as that PostgreSQL session. It is lost when
-`idle_session_timeout` ends the session while the run is busy in Iceberg, or when
-`pg_terminate_backend` or a restarted proxy cuts it, and it excludes nothing
-behind a transaction-pooling PgBouncer — **connect the archiver directly or
-through session pooling.** A lost lease lets a second archiver take the same
-window; the commit guard refuses the duplicate commit as `AlreadyArchived`, the run
-is reported `lease_contended`, and its detached partition is reclaimed later like
-any archived window.
+The lease is a session-scoped advisory lock and lasts exactly as long as its
+PostgreSQL session. `idle_session_timeout`, `pg_terminate_backend` or a restarted
+proxy ends it, and it excludes nothing behind a transaction-pooling PgBouncer:
+**connect the archiver directly or through session pooling.** If a second
+archiver takes the same window after a lost lease, the commit guard refuses the
+duplicate as `AlreadyArchived` and the run is reported `lease_contended`.
 
 **One loop, however many tables.** A [catalogue](@/docs/querying.md#several-tables-in-one-session)
 maintains all of its tables from one schedule:
@@ -148,6 +145,7 @@ failures itself before `ConcurrentWrite` reaches you.
 | `CorrectionUnsettled` | yes | An erasure found a cold correction whose application rows name the subject and are not settled. Nothing was erased. If it persists after a maintenance cycle, the cycle's `failure` names what holds it up |
 | `AlreadyArchived` | no | Another archiver committed this window first. The archiver reports it as a contended run, not a failure |
 | `DataFusion` | *depends* | The engine's own errors: a statement that will not plan is not retried, a warehouse that could not be reached is |
+| `Config` | no | The configuration, a missing grant, or a table behind its declaration. An operator acts; where `create_tables` is the remedy, the message says so |
 | `IntegrityViolation` | no | The store refused a delivery. The delivery has to change |
 | `InvariantViolated` | no | The store's own state is wrong. **An operator has to look** |
 | `Quarantined` | no | An incompatible schema change. An operator has to resolve it |
@@ -213,7 +211,8 @@ the settings that *interact* side by side — a `settlement_lag` shorter than an
 Instruments use the **OpenTelemetry API, not an SDK**: until your application
 installs a meter provider, recording is a no-op. Every instrument carries a
 `table` attribute and scan metrics add `tier`, except the two registry counters,
-`subjects_erased` and `registrations_suppressed`, which aggregate all registries using the instrument. Use the registry audit for tenant-specific evidence.
+`subjects_erased` and `registrations_suppressed`, which aggregate
+all registries. Use the registry audit for tenant-specific evidence.
 
 | Instrument | Why it exists |
 |---|---|
@@ -224,7 +223,7 @@ installs a meter provider, recording is a no-op. Every instrument carries a
 | `meterstore.archival.deferred` | Cycles that stopped because a lock was not available. **Not a failure** — nothing changed and the next cycle retries. Explains lag; do not alert on it. |
 | `meterstore.archival.windows` / `meterstore.partitions.reclaimed` | Not fault signals. Windows committed to the cold tier, and archived partitions actually dropped (past `reader_grace`, pinned by no reader). The second trailing the first by about `reader_grace` is normal; a widening gap is a pin or a lock holding the space. |
 | `meterstore.partitions.reclaim_held` | Reclamations a live query's pin deferred. **Not a failure**; explains a widening gap above. |
-| `meterstore.tiering.boundary_moved` | Plans, scans, writes and empty archival reservations that met the boundary mid-move, by `where` (`plan`, `scan`, `write`, `archive`). Retry an `archive` conflict on the next cycle. Only `write` is retried by the crate; a `plan` or `scan` refusal needs the caller's retry (Flight `UNAVAILABLE`, CLI exit 75). Archival makes a trickle; a rate that does not fall is a query outliving `max_pin_age` or a writer holding a stale boundary. |
+| `meterstore.tiering.boundary_moved` | Plans, scans, writes and empty archival reservations that met the boundary mid-move, by `where` (`plan`, `scan`, `write`, `archive`). The crate retries only `write`; `plan` and `scan` need the caller's retry. Archival makes a trickle; a rate that does not fall is a query outliving `max_pin_age` or a writer holding a stale boundary. |
 | `meterstore.write.rows` / `.rows_deduplicated` / `.late_corrections` | Ingest volume, the redelivery rate (expected to be non-zero), and corrections arriving after their interval was archived. |
 | `meterstore.query.rows_scanned` | Rows read, by `tier` — recorded by the hot scan only, so it carries `tier=hot` and no cold figure. |
 | `meterstore.query.plan_duration` / `.scan_duration` | Planning (a slow catalogue) and scanning (a slow query), kept apart. |
@@ -234,7 +233,7 @@ installs a meter provider, recording is a no-op. Every instrument carries a
 
 ## Schema evolution
 
-**MeterStore applies one kind of change and refuses the rest.** It compares the
+**MeterStore applies one kind of schema change and refuses the rest.** It compares the
 schema it is configured to write against the one the cold table has — at `build`
 and before every archival run — and `create_tables` (`meterstore create`,
 `Deployment::store`) adds a **nullable** column the configuration declares to
@@ -245,6 +244,7 @@ for it.
 | Change | What happens | Rewrite? |
 |---|---|---|
 | Add a **nullable** column | Applied by `create_tables`. Until then a build refuses, archival refuses and a write naming it refuses — each with a configuration error naming `create_tables`, never a retryable storage error | No |
+| Change a column's `values` or `check` | Applied to the hot table by `create_tables`, for rows written from then on — see [changing a vocabulary](@/docs/storage-model.md#changing-a-vocabulary). The cold tier holds no check | No |
 | Stop declaring a **nullable** column | Both tiers keep it. Archival carries the values rows already hold; rows written from then on leave it null | No |
 | Make a column **nullable**, or **NOT NULL** | **Quarantine** — the Iceberg field stays required and this crate cannot relax it; make the column optional out of band in both tiers | — |
 | Add a **NOT NULL** column, drop a required one, retype a column | **Quarantine** | — |
@@ -280,7 +280,7 @@ archived into a layout nobody agreed on.
 | Crash post-commit | Detached partition — data intact, and exactly the state a *successful* run leaves | A later cycle reclaims it, once past the reader grace and unheld by any live plan |
 | Hot partitions exhausted | **Inserts fail** | Alert on `partitions_ahead`; pre-creation is automatic but monitored |
 | Object store unavailable | Archival backpressures; cold queries fail loudly | Automatic |
-| Postgres unavailable | Writes and archival fail, and the next cycle retries; a query whose range reaches the hot window fails loudly; a query entirely below the watermark is unaffected — except under the `sql` catalogue, whose Iceberg metadata lives in the PostgreSQL its `uri` names, usually the same server: if that one is down, every load of the table fails and cold-only queries fail with it | Automatic once the database is back |
+| Postgres unavailable | Writes, archival and queries reaching the hot window fail. A query entirely below the watermark is unaffected, unless the `sql` catalogue keeps its Iceberg metadata on the same server | Automatic once the database is back |
 | Iceberg commit conflict | The commit lands only on the snapshot its checks ran against; a table that moved is reloaded and the commit re-derived, up to four attempts. A commit that already landed is recognised by its `meterstore.commit_id` and reported as landed | Automatic |
 | Cold commit with no answer — a timeout, a reset connection, a 5xx | The table's history is searched for the commit's `meterstore.commit_id`: found, it is reported as landed; not found, its data files are left in place, because deleting one a landed snapshot references destroys settled history | Out-of-band orphan removal reclaims the space; see [compaction](#compaction) |
 | A query outliving `max_pin_age` | Its reader pin expires, reclamation may drop a window it still reads, and the query fails with a retryable `BoundaryMoved` naming that window | Retry — a fresh plan reads the window in the cold tier; raise `max_pin_age` above the longest query |
@@ -293,6 +293,7 @@ archived into a layout nobody agreed on.
 | A DDL lock held by a long query | Statement gives up; the run is a reported no-op (`deferred`) | Automatic; alert on lag, not on deferral |
 | Incompatible schema change | Table quarantined; rows stay correctable in PostgreSQL | Operator resolves |
 | A declared column not yet applied | Build, archival and writes refuse with a configuration error naming `create_tables` | Run `create_tables` (`meterstore create`) |
+| A table's check older than the declaration, after an upgrade or a changed vocabulary | The write refuses with a configuration error naming the check and `create_tables` | Run `create_tables` (`meterstore create`) |
 | As-of read against an expired snapshot | Fails naming the snapshot | Pick another from `system.snapshots` |
 | Clock skew | Routing is unaffected — it is on `from`, a data value — but when a window becomes eligible moves by the skew, and a process clock behind the database's shortens every reader pin by the skew | Keep the process and database clocks synchronised |
 | DST transition | Handled by `metering` | By design |

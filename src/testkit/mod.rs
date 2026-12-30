@@ -153,10 +153,15 @@ pub struct MeteringWorkload {
 pub fn channel_code(sparte: Sparte, unit: Unit) -> metering::ObisCode {
     match (sparte, unit) {
         (Sparte::Gas, Unit::CubicMetre) => "7-0:3.0.0",
+        (Sparte::Gas, Unit::Dimensionless) => "7-0:52.0.22",
+        (Sparte::Gas, Unit::KiloWattHourPerCubicMetre) => "7-0:54.0.22",
         // Hourly energy, converted with the Abrechnungsbrennwert.
         (Sparte::Gas, _) => "7-20:99.33.17",
         (Sparte::Waerme, _) => "6-0:1.0.0",
         (Sparte::Wasser, _) => "8-0:1.0.0",
+        (Sparte::Strom, Unit::KiloVarHour) => "1-0:3.8.0",
+        (Sparte::Strom, Unit::KiloWatt) => "1-0:1.6.0",
+        (Sparte::Strom, Unit::KiloVar) => "1-0:3.6.0",
         _ => "1-0:1.8.0",
     }
     .parse()

@@ -22,7 +22,7 @@ calls.
 | | |
 |---|---|
 | `init` `check` | Write a starter configuration; validate it, connecting to nothing |
-| `create` | Both tiers, every declared table. Idempotent |
+| `create` | Both tiers, every declared table. Idempotent; run it after an upgrade or a changed declaration |
 | `status` | Boundary, lag, write runway, health. Non-zero exit when unhealthy |
 | `archive` `maintain` | One-shot for cron; foreground loop for a sidecar |
 | `reassert-watermark` | Restate the boundary before a foreign tool expires snapshots |
@@ -41,7 +41,7 @@ Every command takes `-c/--config` (or `METERSTORE_CONFIG`) and defaults to
 tables**: `create`, `archive`, `maintain` and `reassert-watermark` create any
 declared table that does not exist yet. The verbs that read — `status`, `query`,
 `explain`, `completeness`, `audit`, `export`, `snapshots`, `retention-preview`,
-`erasures`, `serve` — open what exists and create nothing; a table nobody has created is an error
+`erasures`, `serve` — open what exists; a table nobody has created is an error
 naming `meterstore create`. A verb that reads recent rows still registers a reader
 pin, so its role needs the [grants a query needs](@/docs/getting-started.md#requirements).
 
@@ -133,10 +133,10 @@ re-stamps before its own expiry.
 ## Asking what the store holds
 
 ```bash
-meterstore query "SELECT meter_balancing_day(\"from\", sparte) AS day, SUM(value)
+meterstore query "SELECT meter_balancing_day(\"from\", sparte) AS day, unit, SUM(value)
                   FROM readings
                   WHERE malo_id = '41373559241'
-                  GROUP BY 1 ORDER BY 1"
+                  GROUP BY 1, 2 ORDER BY 1"
 ```
 
 ```text

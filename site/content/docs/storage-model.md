@@ -1,10 +1,10 @@
 +++
 title = "Storage model"
-description = "Understand interval and register readings, measurement identity, correction versions and the columns stored in both tiers."
+description = "The columns, units and merge key of stored meter readings: kWh, kvarh, kW and m³ under their OBIS codes, with every MSCONS version kept."
 weight = 3
 
 [extra]
-seo_title = "Storage model: columns, merge key and MSCONS versions"
+seo_title = "Storage model: columns, units, merge key and MSCONS versions"
 +++
 
 ## Physical columns
@@ -57,7 +57,7 @@ shift that SQL dialects spell differently, so it is applied once at write time f
 engines reading the Iceberg files directly:
 
 ```sql
-SELECT balancing_day, SUM(value) FROM readings GROUP BY 1;
+SELECT balancing_day, unit, SUM(value) FROM readings GROUP BY 1, 2;
 ```
 
 Only the encoder sets it, from `metering`'s calendar. The column is `NOT NULL`
@@ -83,15 +83,15 @@ filter on `source_kind = 'ENERGY_SHARING'` and read the agreement from `source_d
 {"ENERGY_SHARING":{"agreement_ref":"pool-7","agreement_version":"v2"}}
 ```
 
-Supply a nonblank, opaque identifier and revision. In the application, retain
-the immutable agreement revision with its plant order, member lists,
-distribution keys and rounding policy. If you also archive the settlement
-output, deserialize it as `metering::allocation::sharing::SharingAllocation`.
-Restoration checks quarter balances and rejects archived totals that disagree
-with the quarters. To reproduce the allocation itself, rerun `allocate` with
-the agreement and original input series: `collect_series()` reads each one as
-the `metering::Series` it takes, and `as_known_at` reads them as they were known
-when the allocation ran.
+Supply a nonblank, opaque identifier and revision, and keep the immutable
+agreement revision in the application: plant order, member lists, distribution
+keys and rounding policy. An archived settlement output deserializes as
+`metering::allocation::sharing::SharingAllocation`, which rejects totals that
+disagree with their quarters.
+
+To reproduce the allocation, rerun `allocate` with the agreement and the original
+input: `collect_series()` reads each series, and `as_known_at` reads it as it was
+known when the allocation ran.
 
 When a revised agreement changes a share, append a correction
 with the new revision. A read with `as_known_at` returns the agreement revision
@@ -159,13 +159,12 @@ inspect the raw text.
 ### Codes are stored canonically, and only canonically
 
 `sparte`, `unit`, `quality` and `resolution` hold exactly the string the domain
-writes. `metering`'s `FromStr` is lenient — it trims, ignores case and accepts
-aliases such as `WÄRME` — which is right at ingest and wrong for `GROUP BY` keys,
-where two spellings are two rows. The hot tier's `CHECK … IN (…)` is rendered
-from the canonical `CODES`; **Iceberg has no constraints**, so decoding enforces
-the same rule and a non-canonical spelling is a decode error naming the canonical
-one. A grid is whole minutes dividing the hour, an hour, a day, a month or a
-year: `PT15M`, never `PT900S`; `PT1M`, never `PT60S`.
+writes. `metering`'s `FromStr` is lenient (it accepts `WÄRME`), which is right at
+ingest and wrong for `GROUP BY` keys, where two spellings are two rows. The hot
+tier checks the canonical `CODES`; **Iceberg has no constraints**, so decoding
+enforces the same rule and names the canonical spelling. A grid is whole minutes
+dividing the hour, an hour, a day, a month or a year: `PT15M`, never `PT900S`;
+`PT1M`, never `PT60S`.
 
 ### `to` is null on a point table
 
@@ -208,6 +207,16 @@ with the Bilanzierungsbrennwert [Codeliste der OBIS-Kennzahlen 2.5c § 2.3]. Whe
 a code names no unit, the commodity's measured or billing unit is accepted. The
 rules are `metering`'s (`ObisCode::sparte`, `ObisCode::unit`,
 `Sparte::measured_unit`, `Sparte::billing_unit`).
+
+| `unit` | Counts | Example code |
+|---|---|---|
+| `KWH` | Active or thermal energy | `1-0:1.8.0`, `6-0:1.0.0` |
+| `KVARH` | Reactive energy | `1-0:3.8.0` |
+| `KW` | Active power maximum | `1-0:1.6.0` |
+| `KVAR` | Reactive power maximum | `1-0:3.6.0` |
+| `M3` | Gas or water volume | `7-0:3.0.0`, `8-0:1.0.0` |
+| `KWH_PER_M3` | Gas Brennwert | `7-0:54.0.22` |
+| `ONE` | Gas Zustandszahl | `7-0:52.0.22` |
 
 A read is wider: a stored row whose unit fits its commodity or its code comes back
 with the labels it carries.
@@ -253,12 +262,9 @@ and the **sender** of the message assigns it — usually the Messstellenbetreibe
 ### The month is the Bilanzierungsmonat, and gas cuts it at 06:00
 
 It is a *local* month: an interval starting `2026-07-31T23:00Z` is already August
-in Berlin. For gas it is not the calendar month at all. EDI@Energy *Allgemeine Festlegungen*
-v6.1d, Kap. 3.1 spells out the Bilanzierungsmonat Juni 2021 as 01.06 00:00 to
-01.07 00:00 for Strom and 01.06 **06:00** to 01.07 **06:00** for Gas — the Gastag
-boundary carries all the way up, so a gas month is a whole number of Gastage
-rather than a calendar month shifted. An interval at 02:00 local on 1 March
-belongs to *February's* gas scope.
+in Berlin. For gas it runs from 06:00 on the first to 06:00 on the next first, a
+whole number of Gastage [EDI@Energy *Allgemeine Festlegungen* v6.1d, Kap. 3.1].
+An interval at 02:00 local on 1 March belongs to *February's* gas scope.
 
 So `VersionScope::for_interval` and `covers` take a `Sparte`:
 
@@ -386,13 +392,6 @@ to PostgreSQL by something else gets the shape check and not the arithmetic.
 
 `check` and `values` are mutually exclusive.
 
-> **A DB constraint is created with the table.** `create_tables` is
-> `CREATE TABLE IF NOT EXISTS`, so adding `values` or `check` to a column of a
-> table that already exists starts the write-path validation and does not add the
-> `CHECK`. Add it with `ALTER TABLE … ADD CONSTRAINT`, or recreate the table.
-> Schema evolution does not flag it: the declaration rides in Arrow field
-> metadata, which comparison ignores so that a vocabulary is not a schema change.
-
 #### Which *kind* of EIC — `EIC:X` and the rest
 
 A Bilanzkreis and a Bilanzierungsgebiet differ only at **position 3**, the
@@ -419,6 +418,32 @@ find the rows it would reject.
 `eic_regelzone(code)` reads a Bilanzierungsgebiet's **Regelzone** off position 4 —
 the grouping key of a MaBiS Summenzeitreihe.
 [Querying →](@/docs/querying.md#the-other-stored-identifier)
+
+### Changing a vocabulary
+
+Edit the declaration and run `create_tables` (`meterstore create`). It brings
+every check the store declares on the hot table to the declaration, the ones on
+the built-in columns included, so an upgrade that knows a new unit or code needs
+no SQL of yours either:
+
+| Declaration | On an existing table |
+|---|---|
+| A code added | Admitted from then on |
+| A code removed | Refused from then on; rows that carry it stay, and still read |
+| `values` or `check` added to a column | The check is added |
+| `values` or `check` removed | The check is dropped |
+
+No stored row is read or changed, and a table whose checks already match is not
+locked. A change needs a brief exclusive lock and gives up after
+`ddl_lock_timeout` with a retryable error. PostgreSQL shows a replaced check as
+`NOT VALID`: it holds for every row written since, and partitions created later
+carry it validated.
+
+Until `create_tables` has run, a write the table's old check refuses fails with a
+configuration error naming the check and `create_tables`.
+
+A check you add yourself is left alone. Avoid the names `<column>_known` and
+`<column>_shape` for a declared column; those belong to the store.
 
 ## The Messlokation may be part of the identity
 

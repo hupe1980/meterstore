@@ -72,6 +72,9 @@ impl ReplayField {
 /// whatever set the caller supplies. Pass to
 /// [`TableConfig::attribute_column`](TableConfig::attribute_column).
 ///
+/// The set may change later: `create_tables` replaces the check on an existing
+/// table, for rows written from then on. Rows holding a withdrawn code stay.
+///
 /// Codes are the domain's stable strings (e.g. `"MSCONS"`); a code must not
 /// contain a comma, which delimits the set in the field metadata.
 ///

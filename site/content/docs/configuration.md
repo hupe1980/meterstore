@@ -120,7 +120,8 @@ are refused. This scopes mappings, suppression, retention and audit history
 independently of the Iceberg namespace.
 [Choosing a registry namespace](@/docs/privacy.md#tenants-sharing-a-registry)
 
-This section also supplies the erasure keys and any `erasure_cascade` statements. `Settings::connect()` builds one
+This section also supplies the erasure keys and any `erasure_cascade` statements.
+`Settings::connect()` builds one
 subject registry for the selected namespace whenever a table declares a
 `subject_column` or the database already holds `meterstore_subject_map` (a
 deployment that stopped declaring one still owes the retention sweep). Two tables

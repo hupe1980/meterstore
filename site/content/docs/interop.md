@@ -65,7 +65,7 @@ electricity, heat and water, the **Gastag** (06:00 to 06:00 local, GaBi Gas,
 Art. 3 Nr. 16 VO (EU) 2017/459) for gas. Group by it:
 
 ```sql
-SELECT balancing_day, SUM(value) FROM readings GROUP BY 1;
+SELECT balancing_day, unit, SUM(value) FROM readings GROUP BY 1, 2;
 ```
 
 `date_trunc('day', "from")` is wrong twice over: `"from"` is UTC, so the Berlin
@@ -82,9 +82,9 @@ the stored column:
 
 ```sql
 -- Right for gas and for electricity, on every engine.
-SELECT date_trunc('month', balancing_day) AS bilanzierungsmonat, SUM(value)
+SELECT date_trunc('month', balancing_day) AS bilanzierungsmonat, unit, SUM(value)
 FROM readings
-GROUP BY 1;
+GROUP BY 1, 2;
 ```
 
 `date_trunc('month', "from")` is wrong for the same two reasons as the daily one.

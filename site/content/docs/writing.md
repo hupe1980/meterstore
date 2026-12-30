@@ -83,11 +83,9 @@ producers. Publish a changed price at a higher version.
 Routing uses a boundary read *before* the write, and archival advances it in
 Iceberg, which shares no transaction with the insert. An insert into a window
 being archived finds its partition detached, writes nothing, and fails with the
-retryable `BoundaryMoved`. After the drop, the PostgreSQL hot tier refuses to
-recreate a partition below the table's mark in `meterstore_reclaimed` — same
-error — because a recreated partition would put the row where the watermark has
-claimed the range for the cold tier: not lost, but **invisible**. A hot tier that
-keeps no reclaimed mark cannot refuse it.
+retryable `BoundaryMoved`. After the drop, the hot tier refuses with the same
+error to recreate a partition below its mark in `meterstore_reclaimed`: a row
+there would be **invisible**, because the cold tier answers for that range.
 
 - `append` and `append_readings` absorb it: they wait (50 ms, doubling), re-read
   the boundary and route afresh, up to five rounds, then return `BoundaryMoved`
@@ -176,11 +174,10 @@ An authored value is always written **conditional on what its author saw**:
 each series carries, as its `version`, the predecessor of its slots — the
 version `collect_deliveries()` returned, or `Version::ABSENT` for a slot that
 held nothing. The store writes the successor and no other version: `1` over an
-empty slot, `V + 1` over `V`, in the predecessor's own scope. So an authored
-value ranks directly above what it replaced and below anything the sender
-issues afterwards. A measured value delivered after a substitute supersedes it,
-and one that arrived before the write refuses it: the store never makes an
-authored value outrank data its author did not see.
+empty slot, `V + 1` over `V`, in the predecessor's own scope.
+
+A measured value delivered afterwards supersedes it, and one that arrived before
+the write refuses it.
 
 ### One day's substitutes {#substitutes}
 
@@ -234,14 +231,12 @@ If archival moves the slot during a hot write (`BoundaryMoved`) or another
 Iceberg commit advances the snapshot (`ConcurrentWrite`), retry with the same
 approved predecessor. The next attempt checks it against the current tier.
 
-**A retry is the recovery.** A correction whose acknowledgement was lost — a
-timeout, a crash — is submitted again unchanged. A slot whose history holds the
-correction's successor with the same values is answered `Duplicate` and written
-nothing, even if a later correction has superseded it since; only `Superseded`
-or `Inserted` says this call made the transition. A successor with other values
-is someone else's correction and refused with `PredecessorMismatch`. The
-successor — the reading and the version the store derived — is the operation's
-durable reference, in both tiers.
+**A retry is the recovery.** Submit a correction whose acknowledgement was lost
+again, unchanged. A slot that already holds its successor with the same values
+answers `Duplicate` and writes nothing, even if a later correction has superseded
+it since; only `Superseded` or `Inserted` says this call made the transition. A
+successor with other values is someone else's correction and is refused with
+`PredecessorMismatch`.
 
 ### Committing the application's own rows {#application-rows}
 
@@ -317,16 +312,15 @@ or a configuration error, and archival advancing past it meanwhile is the
 retryable `BoundaryMoved`.
 
 **Below the watermark.** `correct_if_current_with` takes statements on either
-tier. Iceberg shares no transaction with PostgreSQL, so the store records an
-intent in PostgreSQL, holds the statements' transaction open across the Iceberg
-commit and commits it afterwards; a failing statement refuses the correction
-before anything is published. After a crash between the two commits, the next
-cold correction, the next maintenance cycle (`TableMaintenance::intents_resolved`)
-or `MeterStore::resolve_intents` settles the intent under the table's
-cold-append lease: the statements run once if the commit is in the table's
-history and are dropped once it can no longer get there. A commit the catalogue
-never answered may still be applied, so settling it can publish an empty snapshot
-that moves the table past it.
+tier. The store records an intent in PostgreSQL, holds the statements'
+transaction open across the Iceberg commit and commits it afterwards; a failing
+statement refuses the correction before anything is published.
+
+After a crash between the two commits, the next maintenance cycle
+(`TableMaintenance::intents_resolved`) or `MeterStore::resolve_intents` settles
+the intent: the statements run once if the commit is in the table's history and
+are dropped once it can never get there. Settling a commit the catalogue never
+answered can publish an empty snapshot, which rules out that it lands later.
 
 An intent that cannot be settled — its statement now violates a `CHECK`, or its
 snapshot has expired, which is `InvariantViolated` — stays in

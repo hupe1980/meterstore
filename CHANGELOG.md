@@ -2,6 +2,39 @@
 
 MeterStore is pre-1.0. Releases can change the Rust API and SQL schema.
 
+## [0.28.0] — 2026-12-30
+
+Run `meterstore create` once after upgrading, unless your start already calls
+`create_tables`.
+
+### Breaking changes
+
+- A write refused by one of the store's own checks on the hot table is
+  `Error::Config` naming `create_tables`, not `IntegrityViolation`: the table is
+  behind the store's declaration and the delivery is valid.
+- `encode::schema::stored_unit_codes` is removed. Use `metering::Unit::CODES`.
+- `testkit::channel_code` names a reactive, maximum or gas-quality code for those
+  units, so `MeteringWorkload::in_unit` generates storable series for them.
+
+### Fixes
+
+- **Every unit an OBIS code names can be stored.** 0.27.0 requires `KVARH` under
+  `1-0:3.8.0`, and the hot table refused it, as it did `KW`, `KVAR`, `KWH_PER_M3`
+  and `ONE`.
+- **`create_tables` updates the checks of an existing table.** A code added to a
+  column's `values`, or a `check` declared later, needed a hand-written
+  `ALTER TABLE`. Checks are replaced where they differ, detached partitions
+  included, without reading stored rows.
+
+### Documentation
+
+- Aggregation examples group by `unit`: a sum across kWh, kvarh and m³ is not a
+  quantity.
+
+### Platform
+
+- 1225 tests pass (631 unit, 554 integration and 40 doc).
+
 ## [0.27.0] — 2026-12-29
 
 ### Security

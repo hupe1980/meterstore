@@ -13,6 +13,14 @@ by the DST-aware calendar and the Gastag, and reproduces a past settlement. It
 runs inside your Rust application or as a command-line tool.
 [Get started](@/docs/getting-started.md)
 
+## Which registers and units can I store?
+
+Every unit an OBIS code names: active and reactive energy (kWh, kvarh), maximum
+demand (kW, kvar), gas and water volume (m³), and the gas Brennwert and
+Zustandszahl. The code decides the unit, so kvarh under `1-0:3.8.0` cannot be
+stored as kWh and slip into an energy total.
+[Units and OBIS codes](@/docs/storage-model.md#the-quantity-column-carries-no-unit-in-its-name)
+
 ## How does one SQL query read both tiers?
 
 MeterStore splits the time range at the watermark. The `readings` view resolves

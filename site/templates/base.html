@@ -26,7 +26,11 @@
 <meta property="og:description" content="{{ page_desc }}">
 <meta property="og:url" content="{{ canonical | safe }}">
 <meta property="og:locale" content="en">
-<meta name="twitter:card" content="summary">
+<meta property="og:image" content="{{ get_url(path='og.png') }}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="MeterStore: Apache Iceberg before the watermark, PostgreSQL after it, one SQL query over both">
+<meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="{% if page_title %}{{ page_title }}{% else %}{{ config.title }} — {{ config.extra.tagline }}{% endif %}">
 <meta name="twitter:description" content="{{ page_desc }}">
 

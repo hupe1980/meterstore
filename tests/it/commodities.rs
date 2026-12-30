@@ -12,7 +12,7 @@
 //! 2. Gas can be stored on either side of the Brennwert conversion — m³ as
 //!    registered, kWh once converted — because both are true of real deliveries.
 //! 3. A unit the commodity cannot be expressed in is refused at the write, not
-//!    discovered in a bill.
+//!    discovered in a bill; every unit a code does name is stored.
 //! 4. A mixed-commodity table can be summed *per unit*, which is the query a
 //!    multi-Sparte operator actually runs.
 
@@ -23,7 +23,7 @@ use jiff::SignedDuration;
 use jiff::Timestamp;
 use metering::series::interval::{Sparte, Unit};
 use meterstore::encode::StoredSeries;
-use meterstore::testkit::{MeteringWorkload, Oracle, TestHarness};
+use meterstore::testkit::{MeteringWorkload, Oracle, TestHarness, channel_code};
 
 const START: Timestamp = Timestamp::constant(1784505600, 0); // 2026-07-20T00:00Z
 
@@ -178,15 +178,39 @@ fn a_unit_the_commodity_cannot_have_is_refused_at_the_write() {
     refused(&heat, &["6-0:1.0.0", "WAERME", "STROM"]);
 }
 
+/// The commodity whose OBIS codes name `unit`, with the code the generator uses.
+///
+/// Panics for a unit no code reaches, so a unit added to the vocabulary cannot
+/// pass the tests below by being skipped.
+fn commodity_of(unit: Unit) -> (Sparte, metering::ObisCode) {
+    Sparte::ALL
+        .into_iter()
+        .map(|sparte| (sparte, channel_code(sparte, unit)))
+        .find(|(sparte, code)| code.sparte() == Some(*sparte) && code.unit() == Some(unit))
+        .unwrap_or_else(|| panic!("no commodity has a code in {unit}"))
+}
+
 #[test]
-fn every_sparte_admits_its_own_measured_and_billing_units() {
-    // The rule is `metering`'s, not ours. This pins that we enforce exactly
-    // it — no narrower, which would reject legitimate gas m³, and no wider,
-    // which would let anything through. The generator's code is the one of the
-    // commodity and unit where there is one.
+fn a_commodity_admits_exactly_the_units_its_codes_name() {
+    // The rule is `metering`'s, not ours. This pins that we enforce exactly it:
+    // no narrower, which would reject gas m³ or kvarh, and no wider, which would
+    // let anything through.
     for sparte in Sparte::ALL {
         for unit in Unit::ALL {
-            let admissible = unit == sparte.measured_unit() || unit == sparte.billing_unit();
+            let named = match sparte {
+                Sparte::Strom => matches!(
+                    unit,
+                    Unit::KiloWattHour | Unit::KiloVarHour | Unit::KiloWatt | Unit::KiloVar
+                ),
+                Sparte::Gas => matches!(
+                    unit,
+                    Unit::KiloWattHour
+                        | Unit::CubicMetre
+                        | Unit::KiloWattHourPerCubicMetre
+                        | Unit::Dimensionless
+                ),
+                other => unit == other.measured_unit(),
+            };
             let series = MeteringWorkload::new(START)
                 .sparte(sparte)
                 .in_unit(unit)
@@ -196,11 +220,54 @@ fn every_sparte_admits_its_own_measured_and_billing_units() {
                 .expect("workload");
             assert_eq!(
                 meterstore::encode::to_record_batch(&series).is_ok(),
-                admissible,
+                named,
                 "{sparte} in {unit} should be {}",
-                if admissible { "accepted" } else { "refused" }
+                if named { "accepted" } else { "refused" }
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn every_unit_a_code_names_round_trips_through_both_tiers() {
+    // The encoder takes a value's unit from its code and the hot table checks
+    // the stored string. A unit only the first admits is refused on insert, and
+    // a check on the encoder alone cannot see it.
+    for unit in Unit::ALL {
+        let (sparte, code) = commodity_of(unit);
+        let workload = MeteringWorkload::new(START)
+            .sparte(sparte)
+            .in_unit(unit)
+            .malo_ids(1)
+            .days(3);
+        let (_h, store, oracle) = split_store(&workload).await;
+        let (from, to) = workload.range();
+        let boundary = store.watermark().await.expect("watermark").get();
+        assert!(
+            from < boundary && boundary < to,
+            "{unit}: both tiers hold rows"
+        );
+
+        for (tier, bound) in [("cold", "<"), ("hot", ">=")] {
+            let rows = scalar(
+                &store,
+                &format!(
+                    "SELECT COUNT(*) FROM readings WHERE unit = '{unit}' \
+                     AND obis_code = '{code}' AND \"from\" {bound} TIMESTAMP '{boundary}'"
+                ),
+            )
+            .await;
+            assert_ne!(rows, "0", "{unit} under {code}: no row in the {tier} tier");
+        }
+        assert_eq!(
+            scalar(
+                &store,
+                &format!("SELECT COUNT(*) FROM readings WHERE unit = '{unit}'")
+            )
+            .await,
+            oracle.row_count(from, to).to_string(),
+            "{unit} under {code}"
+        );
     }
 }
 

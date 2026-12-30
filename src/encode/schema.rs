@@ -82,26 +82,6 @@ pub const VERSION_SCALE: i8 = 0;
 /// components from upstream systems.
 pub const TS_UNIT: TimeUnit = TimeUnit::Microsecond;
 
-/// The units a stored value may be in: what some commodity is measured or
-/// billed in.
-///
-/// Derived from the commodities rather than taken from the unit vocabulary,
-/// because the vocabulary also names power, reactive power and dimensionless
-/// quantities, and `value` is energy or volume. The hot tier's `CHECK` is
-/// rendered from this, so the database refuses what the encoder refuses.
-#[must_use]
-pub fn stored_unit_codes() -> Vec<&'static str> {
-    let mut codes: Vec<&'static str> = Vec::new();
-    for sparte in metering::Sparte::ALL {
-        for unit in [sparte.measured_unit(), sparte.billing_unit()] {
-            if !codes.contains(&unit.as_str()) {
-                codes.push(unit.as_str());
-            }
-        }
-    }
-    codes
-}
-
 /// Column names, in schema order.
 pub mod col {
     /// 11-digit Marktlokations-ID.

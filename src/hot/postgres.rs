@@ -174,36 +174,20 @@ impl PostgresHot {
             false => "",
         };
 
-        // An interval table keeps `NOT NULL` and the forward check; a point table
-        // has neither, because an instant has no end to check.
+        // An instant has no end, so on a point table the column stays null.
         let to_ddl = match time_model.has_interval_end() {
-            true => {
-                "      NOT NULL\n                    CONSTRAINT interval_forward CHECK (\"to\" > \"from\")"
-            }
+            true => "      NOT NULL",
             false => "",
         };
+        let checks = declared_checks(config);
 
         let ddl = format!(
             r#"
             CREATE TABLE IF NOT EXISTS "{table}" (
                 malo_id       TEXT             NOT NULL,
                 melo_id       TEXT{melo_ddl},
-                -- Canonical OBIS only. This column is part of the merge key,
-                -- so two spellings of one channel would let a correction fail
-                -- to supersede the value it corrects. The canonical form omits
-                -- the storage group when it is unused (255), and keeps it when
-                -- it carries information, so `*255` is the one suffix that must
-                -- never appear. Failing the write beats resolving wrongly later.
-                obis_code     TEXT             NOT NULL
-                    CONSTRAINT obis_code_canonical CHECK (
-                        obis_code ~ '^[0-9]+-[0-9]+:[0-9]+\.[0-9]+\.[0-9]+(\*[0-9]+)?$'
-                        AND obis_code !~ '\*255$'
-                    ),
-                -- Commodity and unit are checked against `metering`'s own code
-                -- lists, rendered below rather than spelled out here: a second
-                -- copy of the domain's vocabulary in DDL is a copy that drifts.
-                sparte        TEXT             NOT NULL
-                    CONSTRAINT sparte_known CHECK (sparte IN ({sparte_codes})),
+                obis_code     TEXT             NOT NULL,
+                sparte        TEXT             NOT NULL,
                 "from"        TIMESTAMPTZ      NOT NULL,
                 -- On an interval table: the span's exclusive end, present and
                 -- after the start. On a point table there is no end — a
@@ -215,31 +199,14 @@ impl PostgresHot {
                 -- Water is m³ and gas may be either side of the Brennwert
                 -- conversion, so the number's dimension is stored, never implied
                 -- by the column name.
-                unit          TEXT             NOT NULL
-                    CONSTRAINT unit_known CHECK (unit IN ({unit_codes})),
-                -- Quality is checked against `metering`'s own code list, rendered
-                -- below like sparte/unit: the stored value is the resolved reading's
-                -- quality, and a drifting literal must fail the write, not read back
-                -- as an unknown flag on the authoritative store.
-                quality       TEXT             NOT NULL
-                    CONSTRAINT quality_known CHECK (quality IN ({quality_codes})),
+                unit          TEXT             NOT NULL,
+                quality       TEXT             NOT NULL,
                 resolution    TEXT,
                 source_kind   TEXT             NOT NULL,
                 source_detail TEXT,
                 provenance    TEXT,
                 version       NUMERIC({VERSION_PRECISION},{VERSION_SCALE}) NOT NULL,
-                -- Canonical `<Marktpartner-ID>:<YYYY-MM>` only. The operator
-                -- half is a `metering::BdewCode` — thirteen digits, what MSCONS
-                -- carries in NAD+MS — so it cannot hold the separator that the
-                -- one-operator exclusion below reads it back with
-                -- (`split_part(version_scope, ':', 1)`).
-                --
-                -- The check digit is the write path's half: it must satisfy
-                -- BDEW's procedure or GS1's, which no pattern can express.
-                version_scope TEXT             NOT NULL
-                    CONSTRAINT version_scope_canonical CHECK (
-                        version_scope ~ '^[0-9]{{13}}:[0-9]{{4}}-(0[1-9]|1[0-2])$'
-                    ),
+                version_scope TEXT             NOT NULL,
                 recorded_at   TIMESTAMPTZ      NOT NULL,
                 -- The day this reading is balanced on: the Berlin calendar day,
                 -- or the 06:00-06:00 Gastag for gas. Derived by the encoder from
@@ -249,13 +216,16 @@ impl PostgresHot {
                 -- the very thing being avoided.
                 balancing_day DATE             NOT NULL,
                 {extra_ddl}
+                {checks},
                 PRIMARY KEY ({pk})
             ) PARTITION BY RANGE ("from")
             "#,
             extra_ddl = extra_ddl,
-            sparte_codes = sql_code_list(metering::Sparte::CODES),
-            unit_codes = sql_code_list(&crate::encode::schema::stored_unit_codes()),
-            quality_codes = sql_code_list(metering::QualityFlag::CODES),
+            checks = checks
+                .iter()
+                .map(DeclaredCheck::ddl)
+                .collect::<Vec<_>>()
+                .join(",\n                "),
             pk = merge_key
                 .iter()
                 .map(|c| format!("{c:?}"))
@@ -302,10 +272,12 @@ impl PostgresHot {
 
         // `CREATE TABLE IF NOT EXISTS` is a no-op on an existing table, which is
         // what makes `create_tables` safe to call on every start — and what
-        // makes a *changed* declaration silent. Both of the things this DDL
-        // encodes are therefore read back and compared.
+        // makes a *changed* declaration silent. Everything this DDL encodes is
+        // therefore read back and compared: what cannot change is refused, and
+        // columns and checks are brought to the declaration.
         Self::verify_declaration(&mut tx, table, merge_key, time_model, value_scale).await?;
         self.add_declared_columns(&mut tx, table, extra).await?;
+        self.reconcile_checks(&mut tx, table, extra, checks).await?;
 
         // The dominant read is one meter over a time range. Looked up first:
         // `CREATE INDEX IF NOT EXISTS` locks the table against writes before it
@@ -1744,6 +1716,114 @@ impl PostgresHot {
         Ok(())
     }
 
+    /// Make the value checks of an existing table those the store declares, on
+    /// the parent and on every detached partition.
+    ///
+    /// The write path validates a value against the declaration, so a table
+    /// still holding an earlier vocabulary refuses deliveries the store accepts.
+    ///
+    /// **`NOT VALID`**: PostgreSQL enforces the rule on every row written from
+    /// here on and reads none already stored. Validating would scan the hot
+    /// window under `ACCESS EXCLUSIVE`, and a code withdrawn from a vocabulary
+    /// would fail on rows that were right when they were written. A partition
+    /// created later carries the check validated.
+    ///
+    /// **Compared as PostgreSQL renders them.** It rewrites `IN` lists and casts
+    /// literals, so declared and stored text never match as written. The
+    /// declared checks are installed on an empty table and read back the same
+    /// way. That table lives and dies inside this transaction; a temporary one
+    /// would make `TEMP` a privilege every start needs. A relation that already
+    /// matches is not locked, because this runs on every start.
+    ///
+    /// Detached partitions take the change too: one that differs from the parent
+    /// could not be attached again.
+    async fn reconcile_checks(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        table: &str,
+        extra: &[crate::arrow::datatypes::Field],
+        mut checks: Vec<DeclaredCheck>,
+    ) -> Result<()> {
+        // A required column declared later is not in the table, and the
+        // quarantine is what reports it.
+        for f in extra {
+            if !has_column(&mut *conn, table, f.name()).await? {
+                checks.retain(|c| c.column != *f.name());
+            }
+        }
+
+        const DECLARED: &str = "meterstore_declared_checks";
+        let ddl = format!(
+            r#"CREATE TABLE {DECLARED} (LIKE "{table}", {})"#,
+            checks
+                .iter()
+                .map(DeclaredCheck::ddl)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let identifiers = std::iter::once(table).chain(checks.iter().map(|c| c.name.as_str()));
+        sqlx::query(checked(ddl, identifiers)?)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| pg_ddl(table, "compare checks", self.ddl_lock_timeout, e))?;
+        let declared = stored_checks(&mut *conn, DECLARED).await?;
+        sqlx::query(checked(format!("DROP TABLE {DECLARED}"), [DECLARED])?)
+            .execute(&mut *conn)
+            .await
+            .map_err(pg)?;
+        // The names a declared column's check would have, had it one.
+        let withdrawn: Vec<String> = extra
+            .iter()
+            .flat_map(|f| [known_check(f.name()), shape_check(f.name())])
+            .filter(|name| !declared.contains_key(name))
+            .collect();
+
+        let mut relations = vec![table.to_string()];
+        for partition in partitions_of(&mut *conn, table, Attachment::Detached).await? {
+            relations.push(partition.relation_name());
+        }
+        for relation in &relations {
+            let stored = stored_checks(&mut *conn, relation).await?;
+            let outdated: Vec<&DeclaredCheck> = checks
+                .iter()
+                .filter(|c| stored.get(&c.name) != declared.get(&c.name))
+                .collect();
+            let changed: Vec<&str> = outdated
+                .iter()
+                .map(|c| c.name.as_str())
+                .chain(
+                    withdrawn
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|name| stored.contains_key(*name)),
+                )
+                .collect();
+            if changed.is_empty() {
+                continue;
+            }
+            // Dropped and added in one statement, so no writer meets the table
+            // without the check.
+            let edits: Vec<String> = changed
+                .iter()
+                .filter(|name| stored.contains_key(**name))
+                .map(|name| format!(r#"DROP CONSTRAINT "{name}""#))
+                .chain(
+                    outdated
+                        .iter()
+                        .map(|c| format!("ADD {} NOT VALID", c.ddl())),
+                )
+                .collect();
+            let ddl = format!(r#"ALTER TABLE "{relation}" {}"#, edits.join(", "));
+            let identifiers = std::iter::once(relation.as_str()).chain(changed.iter().copied());
+            sqlx::query(checked(ddl, identifiers)?)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| pg_ddl(relation, "replace checks", self.ddl_lock_timeout, e))?;
+            info!(relation, checks = ?changed, "value checks brought to the declaration");
+        }
+        Ok(())
+    }
+
     /// Begin a transaction with this store's `lock_timeout` applied.
     ///
     /// `SET LOCAL`, so the setting dies with the transaction. A bare `SET` would
@@ -2125,13 +2205,6 @@ fn value_check_pattern(kind: &str) -> &'static str {
         .map_or("$^", crate::config::ValueCheck::shape_pattern)
 }
 
-/// Render a domain code list as a SQL `IN` list.
-///
-/// The codes come from `metering` rather than being spelled out in the DDL, so a
-/// Sparte added upstream widens the constraint on the next `CREATE TABLE` instead
-/// of rejecting rows the domain considers valid. The codes are compile-time
-/// constants of this crate's own dependency, so there is no injection surface —
-/// but they are still quoted properly rather than pasted.
 /// Hand a built statement to `sqlx`, having checked every identifier in it.
 ///
 /// An identifier cannot be bound, so a table, partition or column name reaches
@@ -2165,6 +2238,8 @@ where
     Ok(sqlx::AssertSqlSafe(sql))
 }
 
+/// Render a vocabulary as a SQL `IN` list, each code quoted as a literal: a
+/// deployment's own codes may hold any character but a comma.
 fn sql_code_list(codes: &[&str]) -> String {
     codes
         .iter()
@@ -2658,6 +2733,19 @@ fn pg(e: sqlx::Error) -> Error {
             "write",
             db.message(),
         ),
+        // The encoder applies every declared rule before a row reaches
+        // PostgreSQL, so a refusal by one of these checks is no property of the
+        // delivery: the table holds an earlier declaration. Sending it back to
+        // the producer would ask them to correct a valid reading.
+        Some("23514") if db.constraint().is_some_and(is_declared_check) => {
+            let check = db.constraint().unwrap_or_default();
+            Error::config(format!(
+                "{}: the store accepts this value and the table's check {check:?} is older \
+                 than the store's declaration. Run `create_tables` (`meterstore create`) to \
+                 bring it up to date",
+                db.message()
+            ))
+        }
         // Class 23 — integrity constraint violation. Every one of these is a
         // delivery the store refused on purpose, and none of them succeeds on a
         // retry, so they must not read as a transient storage failure.
@@ -3527,52 +3615,154 @@ impl HotStore for PostgresHot {
     }
 }
 
-/// One deployment column's definition: name, type, nullability and the check
-/// its declaration carries. Shared by table creation and by
-/// [`PostgresHot::add_declared_columns`], so a column added later is the column
-/// a fresh table would have had.
+/// One deployment column's definition: name, type and nullability. Its check, if
+/// it declares one, is among [`declared_checks`].
 fn column_ddl(f: &crate::arrow::datatypes::Field) -> Result<String> {
-    // A coded column (declared via `config::coded_column`) carries its
-    // allowed-value set in field metadata; render it as a CHECK so the
-    // deployment's vocabulary is enforced at the DB layer like sparte/
-    // unit/quality, not only by the application that writes the column.
-    let check = f
-        .metadata()
-        .get(crate::config::CHECK_VALUES_KEY)
-        .map(|vals| {
-            let codes: Vec<&str> = vals.split(',').collect();
-            format!(
-                " CONSTRAINT {constraint:?} CHECK ({col:?} IN ({list}))",
-                constraint = format!("{}_known", f.name()),
-                col = f.name(),
-                list = sql_code_list(&codes),
-            )
-        })
-        // A checked-identifier column (`config::checked_column`) gets
-        // the half of its rule a regular expression can carry: the
-        // shape. Whatever arithmetic the scheme has — an EIC check
-        // character, a MaLo check digit — is a function of the other
-        // characters, so the write path enforces that half; a row
-        // PostgreSQL accepts from another writer is well-shaped, not
-        // necessarily well-formed.
-        .or_else(|| {
-            crate::config::declared_value_check(f).map(|kind| {
-                format!(
-                    " CONSTRAINT {constraint:?} CHECK ({col:?} ~ '{pattern}')",
-                    constraint = format!("{}_shape", f.name()),
-                    col = f.name(),
-                    pattern = value_check_pattern(kind),
-                )
-            })
-        })
-        .unwrap_or_default();
     Ok(format!(
-        "{:?} {} {}{}",
+        "{:?} {}{}",
         f.name(),
         pg_type(f.data_type())?,
-        if f.is_nullable() { "" } else { "NOT NULL" },
-        check,
+        if f.is_nullable() { "" } else { " NOT NULL" },
     ))
+}
+
+/// A `CHECK` this store puts on the hot table.
+struct DeclaredCheck {
+    name: String,
+    column: String,
+    expression: String,
+}
+
+impl DeclaredCheck {
+    fn new(name: impl Into<String>, column: &str, expression: String) -> Self {
+        Self {
+            name: name.into(),
+            column: column.to_string(),
+            expression,
+        }
+    }
+
+    /// A column whose values are a closed vocabulary.
+    fn vocabulary(column: &str, codes: &[&str]) -> Self {
+        Self::new(
+            known_check(column),
+            column,
+            format!("{column:?} IN ({})", sql_code_list(codes)),
+        )
+    }
+
+    fn ddl(&self) -> String {
+        format!(r#"CONSTRAINT "{}" CHECK ({})"#, self.name, self.expression)
+    }
+}
+
+/// The name of a vocabulary check, as PostgreSQL stores it.
+fn known_check(column: &str) -> String {
+    constraint_name(column, "_known")
+}
+
+/// The name of an identifier-shape check, as PostgreSQL stores it.
+fn shape_check(column: &str) -> String {
+    constraint_name(column, "_shape")
+}
+
+/// `<column><suffix>`, cut at the 63 bytes PostgreSQL silently truncates an
+/// identifier to: a longer name would never be found again in the catalogue.
+/// The cut falls in the column, so the two suffixes stay distinct.
+fn constraint_name(column: &str, suffix: &str) -> String {
+    let head: String = column.chars().take(63 - suffix.len()).collect();
+    format!("{head}{suffix}")
+}
+
+/// The names of the checks on built-in columns that are not a vocabulary's.
+const OBIS_CANONICAL: &str = "obis_code_canonical";
+const SCOPE_CANONICAL: &str = "version_scope_canonical";
+const INTERVAL_FORWARD: &str = "interval_forward";
+
+/// Every `CHECK` the hot table carries for this configuration.
+///
+/// The one list: table creation renders it and
+/// [`PostgresHot::reconcile_checks`] compares an existing table with it.
+///
+/// The vocabularies are `metering`'s own. Whether a commodity and a unit fit an
+/// OBIS code is a rule about the row, and the write path's: a narrower list here
+/// would refuse what the encoder requires, such as `KVARH` under `1-0:3.8.0`.
+fn declared_checks(config: &crate::ValidatedTableConfig) -> Vec<DeclaredCheck> {
+    let mut checks = vec![
+        // Canonical OBIS only. The column is part of the merge key, so two
+        // spellings of one channel would let a correction fail to supersede the
+        // value it corrects. The canonical form omits the storage group when it
+        // is unused (255) and keeps it when it carries information, so `*255` is
+        // the one suffix that must never appear.
+        DeclaredCheck::new(
+            OBIS_CANONICAL,
+            col::OBIS_CODE,
+            r"obis_code ~ '^[0-9]+-[0-9]+:[0-9]+\.[0-9]+\.[0-9]+(\*[0-9]+)?$' AND obis_code !~ '\*255$'"
+                .to_string(),
+        ),
+        DeclaredCheck::vocabulary(col::SPARTE, metering::Sparte::CODES),
+        DeclaredCheck::vocabulary(col::UNIT, metering::Unit::CODES),
+        DeclaredCheck::vocabulary(col::QUALITY, metering::QualityFlag::CODES),
+        // Canonical `<Marktpartner-ID>:<YYYY-MM>` only. The operator half is a
+        // `metering::BdewCode`, thirteen digits, so it cannot hold the separator
+        // the one-operator exclusion splits it at. Its check digit is the write
+        // path's half: BDEW's procedure or GS1's, which no pattern can express.
+        DeclaredCheck::new(
+            SCOPE_CANONICAL,
+            col::VERSION_SCOPE,
+            "version_scope ~ '^[0-9]{13}:[0-9]{4}-(0[1-9]|1[0-2])$'".to_string(),
+        ),
+    ];
+    if config.time_model().has_interval_end() {
+        checks.push(DeclaredCheck::new(
+            INTERVAL_FORWARD,
+            col::TO,
+            r#""to" > "from""#.to_string(),
+        ));
+    }
+    for f in &config.extra_columns() {
+        if let Some(codes) = f.metadata().get(crate::config::CHECK_VALUES_KEY) {
+            // A coded column: the deployment's own vocabulary.
+            let codes: Vec<&str> = codes.split(',').collect();
+            checks.push(DeclaredCheck::vocabulary(f.name(), &codes));
+        } else if let Some(kind) = crate::config::declared_value_check(f) {
+            // A checked identifier, for the half of its rule a regular
+            // expression can carry: the shape. The arithmetic — an EIC check
+            // character, a MaLo check digit — is the write path's, so a row from
+            // another writer is well-shaped, not necessarily well-formed.
+            checks.push(DeclaredCheck::new(
+                shape_check(f.name()),
+                f.name(),
+                format!("{:?} ~ '{}'", f.name(), value_check_pattern(kind)),
+            ));
+        }
+    }
+    checks
+}
+
+/// Whether a constraint PostgreSQL reported is one [`declared_checks`] names.
+fn is_declared_check(constraint: &str) -> bool {
+    matches!(
+        constraint,
+        OBIS_CANONICAL | SCOPE_CANONICAL | INTERVAL_FORWARD
+    ) || constraint.ends_with("_known")
+        || constraint.ends_with("_shape")
+}
+
+/// The `CHECK`s on a relation, by name, as PostgreSQL renders their expression.
+async fn stored_checks(
+    conn: &mut sqlx::PgConnection,
+    relation: &str,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT conname::text, pg_get_expr(conbin, conrelid) FROM pg_constraint \
+          WHERE conrelid = $1::regclass AND contype = 'c'",
+    )
+    .bind(format!("\"{relation}\""))
+    .fetch_all(conn)
+    .await
+    .map_err(pg)?;
+    Ok(rows.into_iter().collect())
 }
 
 /// The Unix epoch as a date, the origin `Date32` counts from.
@@ -3922,6 +4112,28 @@ mod tests {
             "version_scope_canonical",
         ] {
             assert_eq!(rule_name(name), name);
+        }
+    }
+
+    #[test]
+    fn every_declared_check_is_recognised_when_it_refuses() {
+        // A declared check missing from `is_declared_check` would report an
+        // outdated table as a refused delivery.
+        let long = "c".repeat(63);
+        let config = crate::TableConfig::new("readings")
+            .attribute_column(crate::coded_column("source", &["A"], true))
+            .attribute_column(crate::checked_column("malo", crate::ValueCheck::Malo, true))
+            .attribute_column(crate::coded_column(&long, &["A"], true))
+            .build()
+            .unwrap();
+        let checks = declared_checks(&config);
+        assert!(checks.len() > 6, "{}", checks.len());
+        for check in &checks {
+            assert!(is_declared_check(&check.name), "{}", check.name);
+            assert!(check.name.len() <= 63, "{}", check.name);
+        }
+        for other in ["no_blocked", "readings_pkey"] {
+            assert!(!is_declared_check(other), "{other}");
         }
     }
 

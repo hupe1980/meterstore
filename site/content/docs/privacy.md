@@ -78,12 +78,12 @@ the same measuring point.
 
 **References are checked for shape and refused when they are identifiers.**
 `register_subject` draws 128 bits from the OS CSPRNG. `SubjectRef::new`, for a
-deployment minting its own, requires `s<year>_<token>` with the year spelled
-canonically and a token of 22–128 characters from `A-Z a-z 0-9 . _ -`, and refuses
-a token that **parses** as a MaLo-ID, a Messlokation, an EIC or a BDEW code. It
-cannot tell a keyed hash from an unkeyed one — `s2026_<sha256 of an email>` passes
-and survives erasure as a re-identification path — so it does not certify that a
-reference you minted is unlinkable.
+deployment minting its own, requires `s<year>_<token>` with a token of 22–128
+characters from `A-Z a-z 0-9 . _ -`, and refuses one that **parses** as a
+MaLo-ID, a Messlokation, an EIC or a BDEW code.
+
+It cannot tell a keyed hash from an unkeyed one: `s2026_<sha256 of an email>`
+passes and survives erasure as a re-identification path.
 
 ## The unit of erasure is a collection year
 
@@ -197,13 +197,12 @@ does not filter measurement queries or select a PostgreSQL schema.
 
 ## Keeping a subject erased
 
-After erasure, **nothing distinguishes an erased identifier from one never seen**,
-so a broker replaying a batch from before the erasure would register the
-identifier again and rebuild the link. `with_erasure_secret` therefore records a
-**keyed hash** of the namespace and erased identifier, and `register` refuses anything that
-matches. Keyed, because identifiers come from small structured spaces an unkeyed
-hash could be enumerated over. `SubjectRegistry::new` omits the secret, and replay
-then defeats erasure — wrong for anything fed by a message broker.
+After erasure, **nothing distinguishes an erased identifier from one never
+seen**, so a broker replaying an old batch would register it again and rebuild
+the link. `with_erasure_secret` therefore records a **keyed hash** of the
+namespace and identifier, and `register` refuses a match. An unkeyed hash could
+be enumerated, because identifiers come from small structured spaces. Do not use
+`SubjectRegistry::new`, which omits the secret, behind a message broker.
 
 Match `meterstore::Error::SubjectSuppressed` to discard a suppressed delivery.
 The refusal is non-retryable and carries no subject data. Matching the error

@@ -47,13 +47,12 @@ WHERE NOT complete OR NOT measurable;
 ```
 
 A bare date is the start of that day **in Berlin**: `'2026-03-01'` is
-23:00 UTC on 28 February, so the range above is the electricity month. A gas
-range starts at 06:00 and is written as instants (`'2026-03-01T05:00:00Z'`); a
-typed `TIMESTAMP` is taken as the instant it is. Over a
-[catalog](@/docs/querying.md) with several tables the first argument names the
-table — `meter_completeness('readings', '2026-03-01', '2026-04-01')` — and a
-call without one is refused rather than answered about whichever table a default
-would pick. The result's boundary and tiers are that table's.
+23:00 UTC on 28 February, so the range above is the electricity month. Write a
+gas range as instants, because it starts at 06:00 (`'2026-03-01T05:00:00Z'`).
+
+Over a [catalog](@/docs/querying.md) with several tables, name the table first:
+`meter_completeness('readings', '2026-03-01', '2026-04-01')`. A call without one
+is refused.
 
 `OR NOT measurable` matters: a channel with no fixed daily expectation is
 `complete` (`missing = 0`, `surplus = 0`), so `WHERE NOT complete` alone drops

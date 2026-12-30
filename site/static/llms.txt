@@ -6,7 +6,7 @@
 
 - [Getting started](https://hupe1980.github.io/meterstore/docs/getting-started/): Install the library or CLI and configure a store.
 - [Architecture](https://hupe1980.github.io/meterstore/docs/architecture/): How the watermark splits a query and how archival survives a crash.
-- [Storage model](https://hupe1980.github.io/meterstore/docs/storage-model/): Interpret interval identity, correction versions and energy-sharing provenance.
+- [Storage model](https://hupe1980.github.io/meterstore/docs/storage-model/): Look up columns, the unit each OBIS code requires, the merge key and correction versions, and change a column's vocabulary.
 - [Writing readings](https://hupe1980.github.io/meterstore/docs/writing/): Append deliveries, publish Ersatzwerte and corrections conditionally, and commit the application's own rows in the same transaction.
 - [Querying](https://hupe1980.github.io/meterstore/docs/querying/): Read resolved measurements, see which tiers contributed and export a location's history as Parquet or CSV.
 - [Completeness](https://hupe1980.github.io/meterstore/docs/completeness/): Find missing and surplus intervals per channel and per balancing day, DST and Gastag included.
